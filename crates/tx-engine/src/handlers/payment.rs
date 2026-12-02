@@ -404,6 +404,12 @@ impl Transactor for PaymentTransactor {
                         return Err(TransactionResult::TecPathDry);
                     }
                     if ctx.tx.get("Paths").is_none() {
+                        if helpers::get_flags(ctx.tx)
+                            & rxrpl_protocol::flags::payment::TF_NO_RIPPLE_DIRECT
+                            != 0
+                        {
+                            return Err(TransactionResult::TemRippleRedundant);
+                        }
                         let source_id = decode_account_id(account_str)
                             .map_err(|_| TransactionResult::TemInvalidAccountId)?;
                         if source_book_step_blocked(ctx.view, &source_id, send_max) {
@@ -477,25 +483,9 @@ impl Transactor for PaymentTransactor {
                             .and_then(Value::as_array)
                             .is_some_and(|paths| paths.len() == 1)
                         && flow_strands_have_amm(ctx.view, ctx.tx, send_max, &ctx.tx["Amount"]);
-                    // Either native boundary can mix AMM and CLOB liquidity.
-                    // The single-swap shortcut spends all SendMax in the AMM
-                    // before the book gets a turn (105501273, IOU -> XRP).
-                    // Partial payments without DeliverMin have the same mixed
-                    // strand (105504120, IOU -> XRP).
-                    let direct_native_amm_book = account_str == destination_str
-                        && (send_max.is_string() || ctx.tx["Amount"].is_string())
-                        && (ctx.tx.get("DeliverMin").is_some()
-                            || helpers::get_flags(ctx.tx)
-                                & rxrpl_protocol::flags::payment::TF_PARTIAL_PAYMENT
-                                != 0)
-                        && ctx.tx.get("Paths").is_none()
-                        && direct_pair_has_amm_and_clob(
-                            ctx,
-                            account_str,
-                            send_max,
-                            &ctx.tx["Amount"].clone(),
-                        )?;
-                    if direct_native_amm_book
+                    let default_book_with_amm = ctx.tx.get("Paths").is_none()
+                        && flow_strands_have_amm(ctx.view, ctx.tx, send_max, &ctx.tx["Amount"]);
+                    if default_book_with_amm
                         || single_native_amm_strand
                         || single_iou_to_native_amm_strand
                         || single_iou_mixed_amm_strand
@@ -1463,19 +1453,9 @@ fn apply_conversion(
             }
         }
     }
-    // Use the direct constant-product quote when an AMM exists. It mirrors the
-    // single synthetic AMM offer selected by BookStep and, unlike the generic
-    // CLOB fallback, can represent a capacity-limited partial AMM delivery.
-    let delivered = match try_amm_conversion(ctx, &src_id, &mut acct, &dst_id, &amount, &send_max)?
-    {
-        Some(delivered) => delivered,
-        None => {
-            crate::handlers::offer_create::cross_book_payment(
-                ctx, &src_id, &mut acct, &dst_id, &amount, &send_max,
-            )?
-            .0
-        }
-    };
+    let (delivered, _) = crate::handlers::offer_create::cross_book_payment(
+        ctx, &src_id, &mut acct, &dst_id, &amount, &send_max,
+    )?;
 
     // rippled: a cross-currency payment that delivers exactly zero is dry and
     // returns tecPATH_DRY EVEN under tfPartialPayment (StrandFlow.h:803-806) —
@@ -1993,6 +1973,9 @@ fn flow_strands_have_amm(
     send_max: &serde_json::Value,
     amount: &serde_json::Value,
 ) -> bool {
+    if tx.get("DomainID").is_some() {
+        return false;
+    }
     if helpers::get_flags(tx) & rxrpl_protocol::flags::payment::TF_NO_RIPPLE_DIRECT == 0 {
         if let (Some((_, in_cur, in_iss)), Some((_, out_cur, out_iss))) =
             (amm_asset_of(send_max), amm_asset_of(amount))
@@ -2034,104 +2017,6 @@ fn flow_strands_have_amm(
         }
     }
     false
-}
-
-/// Whether the implicit direct strand has both AMM and funded CLOB liquidity.
-/// Such a strand must use Flow's per-quality interleave; the direct AMM shortcut
-/// cannot split one input budget across both liquidity sources.
-fn direct_pair_has_amm_and_clob(
-    ctx: &mut ApplyContext<'_>,
-    account: &str,
-    send_max: &serde_json::Value,
-    amount: &serde_json::Value,
-) -> Result<bool, TransactionResult> {
-    if helpers::get_flags(ctx.tx) & rxrpl_protocol::flags::payment::TF_NO_RIPPLE_DIRECT != 0
-        || !flow_strands_have_amm(ctx.view, ctx.tx, send_max, amount)
-    {
-        return Ok(false);
-    }
-    let taker = decode_account_id(account).map_err(|_| TransactionResult::TemInvalidAccountId)?;
-    let (Some((_, in_cur, in_iss)), Some((out_xrp, out_cur, out_iss))) =
-        (amm_asset_of(send_max), amm_asset_of(amount))
-    else {
-        return Ok(false);
-    };
-    let Some(book_quality) =
-        best_book_dir_quality(ctx, &taker, &in_cur, &in_iss, &out_cur, &out_iss, out_xrp)?
-    else {
-        return Ok(false);
-    };
-    if ctx.tx.get("DeliverMin").is_some() {
-        return Ok(true);
-    }
-
-    // Without DeliverMin, keep the existing book-first conversion when its
-    // first funded offer beats the pool (105502386). Flow is needed only when
-    // the pool takes the first quality band (105504120).
-    let Some((in_xrp, _, _)) = amm_asset_of(send_max) else {
-        return Ok(false);
-    };
-    let amm_key = keylet::amm(&in_cur, &in_iss, &out_cur, &out_iss);
-    let Some(amm_bytes) = ctx.view.read(&amm_key) else {
-        return Ok(false);
-    };
-    let Ok(amm): Result<serde_json::Value, _> = serde_json::from_slice(&amm_bytes) else {
-        return Ok(false);
-    };
-    let Some(pool_id) = amm
-        .get("Account")
-        .and_then(|v| v.as_str())
-        .and_then(|s| decode_account_id(s).ok())
-    else {
-        return Ok(false);
-    };
-    let pool_in = amm_pool_balance(ctx, &pool_id, in_xrp, &in_cur, &in_iss);
-    let pool_out = amm_pool_balance(ctx, &pool_id, out_xrp, &out_cur, &out_iss);
-    if pool_in.is_zero() || pool_out.is_zero() {
-        return Ok(false);
-    }
-    let fee = amm.get("TradingFee").and_then(|v| v.as_u64()).unwrap_or(0) as u16;
-    Ok(amm_spot_beats_book(
-        &pool_in,
-        &pool_out,
-        fee,
-        in_xrp,
-        out_xrp,
-        book_quality,
-    ))
-}
-
-fn amm_spot_beats_book(
-    pool_in: &rxrpl_amount::number::Number,
-    pool_out: &rxrpl_amount::number::Number,
-    fee: u16,
-    in_xrp: bool,
-    out_xrp: bool,
-    book_quality: u64,
-) -> bool {
-    let q_iou = |n: &rxrpl_amount::number::Number, is_xrp: bool| {
-        if is_xrp {
-            rxrpl_amount::IOUAmount::from_decimal_string(&n.to_xrp_drops().to_string())
-                .unwrap_or(rxrpl_amount::IOUAmount::ZERO)
-        } else {
-            n.to_iou()
-        }
-    };
-    let one_minus_fee = rxrpl_amount::IOUAmount::divide(
-        &rxrpl_amount::IOUAmount::from_decimal_string(&(100_000u32 - u32::from(fee)).to_string())
-            .unwrap_or(rxrpl_amount::IOUAmount::ZERO),
-        &rxrpl_amount::IOUAmount::from_decimal_string("100000")
-            .unwrap_or(rxrpl_amount::IOUAmount::ZERO),
-    )
-    .unwrap_or(rxrpl_amount::IOUAmount::ZERO);
-    let out_q = q_iou(pool_out, out_xrp);
-    let out_adj = rxrpl_amount::IOUAmount::multiply(&out_q, &one_minus_fee).unwrap_or(out_q);
-    if let Ok(spot_quality) = rxrpl_amount::get_rate(&q_iou(pool_in, in_xrp), &out_adj) {
-        rxrpl_amount::is_better_quality(spot_quality, book_quality)
-            && !rxrpl_amount::within_relative_distance(spot_quality, book_quality)
-    } else {
-        true
-    }
 }
 
 /// Whether rippled's terminal `DirectStep` from an IOU issuer to the payment
@@ -2330,6 +2215,7 @@ fn apply_paths_payment_multi(
         .ok_or(TransactionResult::TerNoAccount)?;
     let mut acct: serde_json::Value =
         serde_json::from_slice(&bytes).map_err(|_| TransactionResult::TefInternal)?;
+    let default_book = ctx.tx.get("Paths").is_none();
     let source_xrp_before = send_max.is_string().then(|| helpers::get_balance(&acct));
     let output_holding_before = amm_asset_of(&amount).and_then(|(is_xrp, currency, issuer)| {
         (!is_xrp && dst_id != issuer).then(|| {
@@ -2449,10 +2335,7 @@ fn apply_paths_payment_multi(
             && strands.len() == 1
             && strands[0].terminal_has_amm()
             && ctx.tx.get("Paths").is_none();
-        if preserve_exact_zero_balance {
-            delivered_iou_override = exact_iou_holding(ctx.view, &dst_id, &issuer, &currency);
-            preserve_output_ulp = true;
-        } else {
+        if !preserve_exact_zero_balance {
             let after =
                 crate::amm_helpers::iou_holding_number(ctx.view, &dst_id, &issuer, &currency);
             let credited = after.sub(&before).to_iou();
@@ -2522,12 +2405,15 @@ fn apply_paths_payment_multi(
         serde_json::Value::String(delivered_num.to_xrp_drops().to_string())
     } else {
         let mut delivered_iou = delivered_iou_override.unwrap_or_else(|| {
+            if default_book {
+                return delivered_num.to_iou();
+            }
             let _round = rxrpl_amount::number::RoundModeGuard::new(
                 rxrpl_amount::number::RoundingMode::Downward,
             );
             delivered_num.to_iou()
         });
-        if !preserve_output_ulp && delivered_iou.mantissa() > 0 {
+        if !default_book && !preserve_output_ulp && delivered_iou.mantissa() > 0 {
             delivered_iou = rxrpl_amount::IOUAmount::from_parts(
                 delivered_iou.mantissa() - 1,
                 delivered_iou.exponent(),
@@ -2546,16 +2432,24 @@ fn apply_paths_payment_multi(
     // delivered; with it, the delivery must reach DeliverMin (when present).
     const TF_PARTIAL_PAYMENT: u32 = rxrpl_protocol::flags::payment::TF_PARTIAL_PAYMENT;
     let partial = helpers::get_flags(ctx.tx) & TF_PARTIAL_PAYMENT != 0;
-    if !partial {
-        if !delivered_meets_target(&delivered, &amount) {
-            return Err(TransactionResult::TecPathPartial);
-        }
-    } else if let Some(target) = ctx.tx.get("DeliverMin") {
-        if !delivered_meets_target(&delivered, target) {
+    let actual = value_to_number(&delivered);
+    if default_book && !num_le(&actual, &deliver_req) {
+        return Err(TransactionResult::TefException);
+    }
+    if let Some(minimum) = if partial {
+        ctx.tx.get("DeliverMin")
+    } else {
+        Some(&amount)
+    } {
+        let meets_minimum = if default_book {
+            num_le(&value_to_number(minimum), &actual)
+        } else {
+            delivered_meets_target(&delivered, minimum)
+        };
+        if !meets_minimum {
             return Err(TransactionResult::TecPathPartial);
         }
     }
-    let _ = Number::ZERO;
 
     // rippled Payment::doApply: record sfDeliveredAmount when delivered differs
     // from the requested Amount (partial or path-limited delivery).
@@ -2583,6 +2477,7 @@ fn amm_asset_of(v: &serde_json::Value) -> Option<(bool, [u8; 20], rxrpl_primitiv
     Some((false, cur_b, iss_id))
 }
 
+#[cfg(test)]
 fn exact_iou_holding(
     view: &dyn ReadView,
     account: &rxrpl_primitives::AccountId,
@@ -2605,51 +2500,6 @@ fn num_le(a: &rxrpl_amount::number::Number, b: &rxrpl_amount::number::Number) ->
     d.is_zero() || d.negative()
 }
 
-/// Apply an IOU delta using modern STAmount/Number round-to-nearest semantics.
-///
-/// AMM swap helpers intentionally return a 16-digit `Number` produced under
-/// the Small mantissa scale. Adding that representation directly to a pool
-/// balance represented at the Large scale can round twice around `i64::MAX`.
-/// Balance mutation happens on the IOU asset grid in rippled, so canonicalize
-/// both operands to `IOUAmount` before adding and convert the final value back.
-fn add_iou_number_round(
-    balance: &rxrpl_amount::number::Number,
-    delta: &rxrpl_amount::number::Number,
-) -> Result<rxrpl_amount::number::Number, TransactionResult> {
-    use rxrpl_amount::number::Number;
-
-    let value = IOUAmount::add_round(&balance.to_iou(), &delta.to_iou())
-        .map_err(|_| TransactionResult::TefInternal)?;
-    Ok(Number::from_iou(&value))
-}
-
-/// Apply the terminal DirectStep transfer rate to an AMM's gross output.
-/// rippled performs this division in `Number` and only then projects the net
-/// delivery onto the 16-digit IOU grid; a directed IOU division can undershoot
-/// by one ULP.
-fn terminal_amm_output(
-    gross: &rxrpl_amount::number::Number,
-    rate: Option<IOUAmount>,
-    number_switchover: bool,
-) -> rxrpl_amount::number::Number {
-    use rxrpl_amount::number::Number;
-
-    let one = IOUAmount::from_parts(1_000_000_000, -9, false).unwrap_or(IOUAmount::ZERO);
-    match rate {
-        Some(rate) if rate > one && number_switchover => {
-            let _scale = rxrpl_amount::number::MantissaScaleGuard::new(
-                rxrpl_amount::number::MantissaScale::Large,
-            );
-            Number::from_iou(&gross.to_iou()).div(&Number::from_iou(&rate))
-        }
-        Some(rate) if rate > one => Number::from_iou(&gross.to_iou()).div(&Number::from_iou(&rate)),
-        _ => *gross,
-    }
-}
-
-/// XRP that Flow may spend after the transaction fee has already been charged.
-/// `accountHolds(..., fhZERO_IF_FROZEN)` delegates native funds to `xrpLiquid`,
-/// which excludes the reserve for the account's current owner count.
 fn xrp_flow_funds(account: &serde_json::Value, fees: &crate::fees::FeeSettings) -> u64 {
     helpers::get_balance(account)
         .saturating_sub(fees.account_reserve(helpers::get_owner_count(account)))
@@ -2657,31 +2507,6 @@ fn xrp_flow_funds(account: &serde_json::Value, fees: &crate::fees::FeeSettings) 
 
 /// The AMM pool's holding of one asset as a `Number`: the pseudo-account's XRP
 /// AccountRoot balance for XRP, or its issuer trust-line balance for an IOU.
-fn amm_pool_balance(
-    ctx: &ApplyContext<'_>,
-    pool: &rxrpl_primitives::AccountId,
-    is_xrp: bool,
-    cur: &[u8; 20],
-    iss: &rxrpl_primitives::AccountId,
-) -> rxrpl_amount::number::Number {
-    use rxrpl_amount::number::Number;
-    if is_xrp {
-        let key = keylet::account(pool);
-        let bal = ctx
-            .view
-            .read(&key)
-            .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
-            .map(|a| helpers::get_balance(&a))
-            .unwrap_or(0);
-        Number::from_int(bal as i64)
-    } else {
-        crate::amm_helpers::iou_holding_number(ctx.view, pool, iss, cur)
-    }
-}
-
-/// Maximum additional IOU balance `account` may receive before reaching its
-/// own trust limit. The RippleState balance is stored from the low account's
-/// perspective, while the applicable limit belongs to the holder side.
 fn iou_receive_capacity(
     ctx: &ApplyContext<'_>,
     account: &rxrpl_primitives::AccountId,
@@ -2728,372 +2553,6 @@ fn iou_receive_room(
 
     let room = limit.sub(holding);
     if room.negative() { Number::ZERO } else { room }
-}
-
-/// Attempt to satisfy a cross-currency conversion through an AMM pool. Returns
-/// `Ok(Some(delivered))` with the pool and the user's (= destination, for a
-/// conversion) balances mutated byte-exactly, or `Ok(None)` when there is no AMM
-/// for the `(send_max, amount)` pair (or it can deliver nothing), leaving the
-/// caller to fall back to the order book.
-///
-/// Quality (book-directory `in/out` rate) of the best resting offer a conversion
-/// crossing `in -> out` would hit: the first funded, non-self offer walking the
-/// book best-price-first. `None` when the book has no such offer. Gates the AMM
-/// swap in [`try_amm_conversion`] — rippled's `BookStep` crosses whichever of the
-/// AMM synthetic offer / CLOB tip is better, so an AMM whose fee-adjusted spot
-/// does not beat this must defer to the CLOB.
-fn best_book_dir_quality(
-    ctx: &mut ApplyContext<'_>,
-    taker: &rxrpl_primitives::AccountId,
-    in_cur: &[u8; 20],
-    in_iss: &rxrpl_primitives::AccountId,
-    out_cur: &[u8; 20],
-    out_iss: &rxrpl_primitives::AccountId,
-    out_xrp: bool,
-) -> Result<Option<u64>, TransactionResult> {
-    let book = keylet::book_dir(in_cur, in_iss, out_cur, out_iss);
-    let book_prefix = book.as_bytes()[0..24].to_vec();
-    let mut probe = crate::handlers::offer_create::book_dir_with_quality(&book, 0);
-    while let Some(dir_key) = ctx.view.succ(&probe) {
-        if dir_key.as_bytes()[0..24] != book_prefix[..] {
-            break;
-        }
-        probe = dir_key;
-        let dir_quality = u64::from_be_bytes(dir_key.as_bytes()[24..32].try_into().unwrap());
-        let Some(dir_bytes) = ctx.view.read(&dir_key) else {
-            continue;
-        };
-        let Ok(dir) = serde_json::from_slice::<serde_json::Value>(&dir_bytes) else {
-            continue;
-        };
-        let Some(indexes) = dir.get("Indexes").and_then(|v| v.as_array()) else {
-            continue;
-        };
-        for idx in indexes {
-            let Some(h) = idx
-                .as_str()
-                .and_then(|s| s.parse::<rxrpl_primitives::Hash256>().ok())
-            else {
-                continue;
-            };
-            let Some(eb) = ctx.view.read(&h) else {
-                continue;
-            };
-            let Ok(entry) = serde_json::from_slice::<serde_json::Value>(&eb) else {
-                continue;
-            };
-            if entry.get("LedgerEntryType").and_then(|v| v.as_str()) != Some("Offer") {
-                continue;
-            }
-            let Some(owner) = entry
-                .get("Account")
-                .and_then(|v| v.as_str())
-                .and_then(|s| decode_account_id(s).ok())
-            else {
-                continue;
-            };
-            if &owner == taker {
-                continue;
-            }
-            if entry
-                .get("Expiration")
-                .and_then(|v| v.as_u64())
-                .is_some_and(|exp| exp <= ctx.view.parent_close_time() as u64)
-            {
-                crate::handlers::offer_create::reap_offer(ctx, &owner, &h, &dir_key)?;
-                continue;
-            }
-            let funded = if out_xrp {
-                ctx.view
-                    .read(&keylet::account(&owner))
-                    .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
-                    .map(|a| helpers::get_balance(&a) > 0)
-                    .unwrap_or(false)
-            } else {
-                let h = crate::amm_helpers::iou_holding_number(ctx.view, &owner, out_iss, out_cur);
-                !h.is_zero() && !h.negative()
-            };
-            if !funded {
-                // FlowOfferStream permanently removes an offer found unfunded
-                // while probing the book, even if the AMM wins the swap.
-                crate::handlers::offer_create::reap_offer(ctx, &owner, &h, &dir_key)?;
-                continue;
-            }
-            return Ok(Some(dir_quality));
-        }
-    }
-    Ok(None)
-}
-
-/// Mirrors rippled's single-path AMM offer in a `BookStep`: the delivered/spent
-/// amounts come from `swapAssetIn`/`swapAssetOut` on the live pool reserves. The
-/// trade is output-limited (deliver the full `Amount`) when the required input
-/// fits the budget, otherwise input-limited (spend the whole budget — the
-/// SendMax capped by the source's funds). The transaction fee was already
-/// charged on `user_acct`; XRP legs move through that working copy (the caller
-/// writes it back), IOU legs through the trust lines directly.
-///
-/// The `spent` input leg is debited from `user_id` (the source), the `delivered`
-/// output leg is credited to `dst_id` (the destination) — they coincide for a
-/// same-account conversion but differ for a cross-account payment, where the
-/// output must land on the destination's line, not the source's.
-fn try_amm_conversion(
-    ctx: &mut ApplyContext<'_>,
-    user_id: &rxrpl_primitives::AccountId,
-    user_acct: &mut serde_json::Value,
-    dst_id: &rxrpl_primitives::AccountId,
-    amount: &serde_json::Value,
-    send_max: &serde_json::Value,
-) -> Result<Option<serde_json::Value>, TransactionResult> {
-    use rxrpl_amount::number::Number;
-    use rxrpl_protocol::flags::payment::{
-        TF_LIMIT_QUALITY, TF_NO_RIPPLE_DIRECT, TF_PARTIAL_PAYMENT,
-    };
-
-    let (out_xrp, out_cur, out_iss) = match amm_asset_of(amount) {
-        Some(a) => a,
-        None => return Ok(None),
-    };
-    let (in_xrp, in_cur, in_iss) = match amm_asset_of(send_max) {
-        Some(a) => a,
-        None => return Ok(None),
-    };
-
-    // Locate the AMM SLE for the pair; absent ⇒ no AMM liquidity.
-    let amm_key = keylet::amm(&in_cur, &in_iss, &out_cur, &out_iss);
-    let Some(amm_bytes) = ctx.view.read(&amm_key) else {
-        return Ok(None);
-    };
-    let Ok(amm): Result<serde_json::Value, _> = serde_json::from_slice(&amm_bytes) else {
-        return Ok(None);
-    };
-    let Some(pool_str) = amm.get("Account").and_then(|v| v.as_str()) else {
-        return Ok(None);
-    };
-    let Ok(pool_id) = decode_account_id(pool_str) else {
-        return Ok(None);
-    };
-    let tfee = amm.get("TradingFee").and_then(|v| v.as_u64()).unwrap_or(0) as u16;
-
-    // Live pool reserves (rippled `ammAccountHolds`).
-    let pool_in = amm_pool_balance(ctx, &pool_id, in_xrp, &in_cur, &in_iss);
-    let pool_out = amm_pool_balance(ctx, &pool_id, out_xrp, &out_cur, &out_iss);
-    if pool_in.is_zero() || pool_out.is_zero() {
-        return Ok(None);
-    }
-
-    // Keep book-first payments on the shared crossing when the funded tip
-    // beats the AMM's fee-adjusted spot price.
-    let book_quality =
-        best_book_dir_quality(ctx, user_id, &in_cur, &in_iss, &out_cur, &out_iss, out_xrp)?;
-    if book_quality.is_some_and(|quality| {
-        !amm_spot_beats_book(&pool_in, &pool_out, tfee, in_xrp, out_xrp, quality)
-    }) {
-        return Ok(None);
-    }
-
-    // Target output (Amount).
-    let mut target_out = if out_xrp {
-        Number::from_int(
-            amount
-                .as_str()
-                .and_then(|s| s.parse::<u64>().ok())
-                .unwrap_or(0) as i64,
-        )
-    } else {
-        Number::from_iou(&crate::amm_helpers::parse_iou_value(
-            amount.get("value").and_then(|v| v.as_str()).unwrap_or("0"),
-        ))
-    };
-    if !out_xrp && dst_id != &out_iss {
-        let capacity = iou_receive_capacity(ctx, dst_id, &out_iss, &out_cur);
-        if num_le(&capacity, &target_out) {
-            target_out = capacity;
-        }
-    }
-    if target_out.is_zero() || target_out.negative() {
-        return Ok(None);
-    }
-
-    // Budget input (SendMax), capped at the source's spendable funds.
-    let (budget_in, src_in_funds) = if in_xrp {
-        let send = send_max
-            .as_str()
-            .and_then(|s| s.parse::<u64>().ok())
-            .unwrap_or(0);
-        let avail = xrp_flow_funds(user_acct, ctx.fees);
-        (Number::from_int(send.min(avail) as i64), Number::ZERO)
-    } else {
-        let send = Number::from_iou(&crate::amm_helpers::parse_iou_value(
-            send_max
-                .get("value")
-                .and_then(|v| v.as_str())
-                .unwrap_or("0"),
-        ));
-        let funds = crate::amm_helpers::iou_holding_number(ctx.view, user_id, &in_iss, &in_cur);
-        let budget = if num_le(&send, &funds) { send } else { funds };
-        (budget, funds)
-    };
-    if budget_in.is_zero() || budget_in.negative() {
-        return Ok(None);
-    }
-
-    // The source budget is GROSS when a third-party issuer charges a transfer
-    // fee, while the constant-product swap is priced on the NET amount that
-    // reaches the pool. Keep both amounts: the source is debited gross and the
-    // pool reserve grows only by net (105500246 3583375C).
-    let input_rate = (!in_xrp && in_iss != *user_id && in_iss != pool_id)
-        .then(|| crate::handlers::offer_create::transfer_rate(ctx, &in_iss));
-    let pool_budget = crate::handlers::offer_create::flow_net_input(&budget_in, input_rate);
-    let output_rate = (!out_xrp && out_iss != pool_id && out_iss != *dst_id)
-        .then(|| crate::handlers::offer_create::transfer_rate(ctx, &out_iss));
-    let pool_target_out = crate::handlers::offer_create::flow_gross_input(&target_out, output_rate);
-
-    // Choose the binding limit. Output-limited when the input needed for the
-    // full target fits the budget; otherwise input-limited (spend the budget).
-    let in_needed =
-        crate::amm_helpers::swap_asset_out(&pool_in, &pool_out, &pool_target_out, tfee, in_xrp);
-    let (pool_spent, source_spent, pool_delivered) = match in_needed {
-        Some(needed) if num_le(&needed, &pool_budget) => {
-            let gross = crate::handlers::offer_create::flow_gross_input(&needed, input_rate);
-            (needed, gross, pool_target_out)
-        }
-        _ => (
-            pool_budget,
-            budget_in,
-            crate::amm_helpers::swap_asset_in(&pool_in, &pool_out, &pool_budget, tfee, out_xrp),
-        ),
-    };
-    if pool_delivered.is_zero() || pool_spent.is_zero() || source_spent.is_zero() {
-        return Ok(None);
-    }
-
-    // BookStep caps the synthetic AMM offer at the funded book tip. Switch to
-    // the shared book crossing when both limits leave room to trade past it.
-    let flags = helpers::get_flags(ctx.tx);
-    if !in_xrp
-        && !out_xrp
-        && user_id == dst_id
-        && flags & (TF_PARTIAL_PAYMENT | TF_NO_RIPPLE_DIRECT | TF_LIMIT_QUALITY)
-            == TF_PARTIAL_PAYMENT
-        && ctx.rules.enabled(&feature_id("fixAMMv1_1"))
-        && ctx.rules.enabled(&feature_id("fixReducedOffersV2"))
-        && let Some(quality) = book_quality
-        && let Some((cap_in, cap_out)) = crate::amm_helpers::change_spot_price_quality(
-            &pool_in, &pool_out, quality, tfee, in_xrp, out_xrp,
-        )
-        && !num_le(&pool_budget, &cap_in)
-        && !num_le(&pool_target_out, &cap_out)
-    {
-        let mut capped_amount = amount.clone();
-        capped_amount["value"] = serde_json::Value::String(target_out.to_iou().to_decimal_string());
-        let (delivered, _) = crate::handlers::offer_create::cross_book_payment(
-            ctx,
-            user_id,
-            user_acct,
-            dst_id,
-            &capped_amount,
-            send_max,
-        )?;
-        return Ok(Some(delivered));
-    }
-
-    let delivered = {
-        let _number_scale = crate::amm_helpers::amm_number_scale_guard(ctx.rules);
-        terminal_amm_output(
-            &pool_delivered,
-            output_rate,
-            ctx.rules.enabled(&feature_id("fixUniversalNumber")),
-        )
-    };
-
-    // --- Apply: debit gross from the user and move net into the pool. ---
-    if in_xrp {
-        let drops = source_spent.to_xrp_drops();
-        let ubal = helpers::get_balance(user_acct);
-        helpers::set_balance(user_acct, ubal.saturating_sub(drops));
-        let pkey = keylet::account(&pool_id);
-        let pbytes = ctx.view.read(&pkey).ok_or(TransactionResult::TecNoEntry)?;
-        let mut pacct: serde_json::Value =
-            serde_json::from_slice(&pbytes).map_err(|_| TransactionResult::TefInternal)?;
-        let pbal = helpers::get_balance(&pacct);
-        helpers::set_balance(&mut pacct, pbal + drops);
-        let pd = serde_json::to_vec(&pacct).map_err(|_| TransactionResult::TefInternal)?;
-        ctx.view
-            .update(pkey, pd)
-            .map_err(|_| TransactionResult::TefInternal)?;
-    } else {
-        let source_after = add_iou_number_round(&src_in_funds, &source_spent.negate())?;
-        crate::amm_helpers::set_iou_holding(ctx.view, user_id, &in_iss, &in_cur, &source_after)?;
-        // rippled's rippleCredit deletes a line drained to zero in the default
-        // state (trustDelete); fires inline after the debit.
-        crate::handlers::trust_set::maybe_delete_drained_trust_line(
-            ctx, user_id, user_acct, &in_iss, &in_cur,
-        )?;
-        let pool_after = add_iou_number_round(&pool_in, &pool_spent)?;
-        crate::amm_helpers::set_iou_holding(ctx.view, &pool_id, &in_iss, &in_cur, &pool_after)?;
-    }
-
-    // --- Apply: move `delivered` out from the pool to the destination. ---
-    let dst_is_src = dst_id.as_bytes() == user_id.as_bytes();
-    if out_xrp {
-        let drops = pool_delivered.to_xrp_drops();
-        let pkey = keylet::account(&pool_id);
-        let pbytes = ctx.view.read(&pkey).ok_or(TransactionResult::TecNoEntry)?;
-        let mut pacct: serde_json::Value =
-            serde_json::from_slice(&pbytes).map_err(|_| TransactionResult::TefInternal)?;
-        let pbal = helpers::get_balance(&pacct);
-        helpers::set_balance(&mut pacct, pbal.saturating_sub(drops));
-        let pd = serde_json::to_vec(&pacct).map_err(|_| TransactionResult::TefInternal)?;
-        ctx.view
-            .update(pkey, pd)
-            .map_err(|_| TransactionResult::TefInternal)?;
-        if dst_is_src {
-            let ubal = helpers::get_balance(user_acct);
-            helpers::set_balance(user_acct, ubal + drops);
-        } else {
-            let dkey = keylet::account(dst_id);
-            let dbytes = ctx.view.read(&dkey).ok_or(TransactionResult::TecNoEntry)?;
-            let mut dacct: serde_json::Value =
-                serde_json::from_slice(&dbytes).map_err(|_| TransactionResult::TefInternal)?;
-            let dbal = helpers::get_balance(&dacct);
-            helpers::set_balance(&mut dacct, dbal + drops);
-            let dd = serde_json::to_vec(&dacct).map_err(|_| TransactionResult::TefInternal)?;
-            ctx.view
-                .update(dkey, dd)
-                .map_err(|_| TransactionResult::TefInternal)?;
-        }
-    } else {
-        let pool_after = add_iou_number_round(&pool_out, &pool_delivered.negate())?;
-        crate::amm_helpers::set_iou_holding(ctx.view, &pool_id, &out_iss, &out_cur, &pool_after)?;
-        // Delivering the output IOU to its own issuer redeems it: the pool's
-        // holding decrease above already reflects the burn, and the issuer holds
-        // no trust line to itself, so there is no destination balance to credit.
-        if dst_id.as_bytes() != out_iss.as_bytes() {
-            let dst_out =
-                crate::amm_helpers::iou_holding_number(ctx.view, dst_id, &out_iss, &out_cur);
-            let destination_after = add_iou_number_round(&dst_out, &delivered)?;
-            crate::amm_helpers::set_iou_holding(
-                ctx.view,
-                dst_id,
-                &out_iss,
-                &out_cur,
-                &destination_after,
-            )?;
-        }
-    }
-
-    // Delivered amount in the Amount asset's JSON shape (for the partial gate).
-    let delivered_value = if out_xrp {
-        serde_json::Value::String(delivered.to_xrp_drops().to_string())
-    } else {
-        serde_json::json!({
-            "currency": amount.get("currency").cloned().unwrap_or_default(),
-            "issuer": amount.get("issuer").cloned().unwrap_or_default(),
-            "value": delivered.to_iou().to_decimal_string(),
-        })
-    };
-    Ok(Some(delivered_value))
 }
 
 /// Whether `delivered` reaches `target` (gate only — f64 comparison is fine for
