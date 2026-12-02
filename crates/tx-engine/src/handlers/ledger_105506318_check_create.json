@@ -1,0 +1,53 @@
+{
+  "ledger": 105506318,
+  "txid": "F8A647F7655AF9515EBF42063D896A8CF79FFAB627A04D8643E113541235CE91",
+  "tx": {
+    "Account": "rEnA1bxXXjxkWXKLoBMEW2P7B8R6LyZACy",
+    "Destination": "r9EFydQg8FSPd2Zgt8fh8s4mQYWYM2ZEXK",
+    "Fee": "12",
+    "LastLedgerSequence": 105506336,
+    "Memos": [
+      {
+        "Memo": {
+          "MemoData": "0A",
+          "MemoFormat": "746578742F706C61696E",
+          "MemoType": "4465736372697074696F6E"
+        }
+      }
+    ],
+    "SendMax": {
+      "currency": "5553444200000000000000000000000000000000",
+      "issuer": "rB3y9EPnq1ZrZP3aXgfyfdXQThzdXMrLMc",
+      "value": "121974"
+    },
+    "Sequence": 96625010,
+    "SigningPubKey": "02406A344B5BB3AFD6B2A2C21960C9AB9A4766C42E8C0DB38F6303EB59CA7C5321",
+    "TransactionType": "CheckCreate",
+    "TxnSignature": "304402204D7269DEF28FA1CAF2CE8BB505154478E8508F9403E9D49A30519779E298AF5402206F2246E198D4E1F6D9B61028D56B8354B6D3BEA32A89F294993E8339172771DA"
+  },
+  "oracle_meta": {
+    "AffectedNodes": [
+      {
+        "ModifiedNode": {
+          "FinalFields": {
+            "Account": "rEnA1bxXXjxkWXKLoBMEW2P7B8R6LyZACy",
+            "Balance": "7907290",
+            "Flags": 0,
+            "OwnerCount": 1,
+            "Sequence": 96625011
+          },
+          "LedgerEntryType": "AccountRoot",
+          "LedgerIndex": "F82F074381F3E7AC6CD318429CB053AA27AEAD8D76B936AB7C43FD2A40259FE5",
+          "PreviousFields": {
+            "Balance": "7907302",
+            "Sequence": 96625010
+          },
+          "PreviousTxnID": "6D8684A64B2E989C3E4DC98189F70BF88D8A62692BC711A9D946C683C1EF57CD",
+          "PreviousTxnLgrSeq": 105489829
+        }
+      }
+    ],
+    "TransactionIndex": 76,
+    "TransactionResult": 143
+  }
+}

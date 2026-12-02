@@ -508,6 +508,12 @@ impl IOUAmount {
     /// normalization loop, matching rippled's STAmount parsing for the values
     /// stored in trust-line balances.
     pub fn from_decimal_string(s: &str) -> Result<IOUAmount, AmountError> {
+        Self::from_scaled_decimal_string(s, 0)
+    }
+
+    /// Parse a decimal coefficient multiplied by 10 to the given exponent,
+    /// applying the exponent before normalizing the amount.
+    pub fn from_scaled_decimal_string(s: &str, exponent: i32) -> Result<IOUAmount, AmountError> {
         let s = s.trim();
         let negative = s.starts_with('-');
         let body = s.trim_start_matches(['-', '+']);
@@ -532,7 +538,12 @@ impl IOUAmount {
         let kept = &trimmed[..trimmed.len().min(17)];
         let dropped = trimmed.len() - kept.len();
         let mantissa: u64 = kept.parse().map_err(|_| AmountError::Overflow)?;
-        let exponent = -(frac_part.len() as i32) + dropped as i32;
+        let exponent = i64::from(exponent) - frac_part.len() as i64 + dropped as i64;
+        // A 17-digit mantissa can raise the exponent by at most one during normalization.
+        if exponent < i64::from(MIN_EXPONENT - 1) {
+            return Ok(IOUAmount::ZERO);
+        }
+        let exponent = i32::try_from(exponent).map_err(|_| AmountError::Overflow)?;
         IOUAmount::from_parts(mantissa, exponent, negative)
     }
 
