@@ -1,6 +1,9 @@
+use std::collections::BTreeSet;
+
 use rxrpl_amendment::Rules;
 use rxrpl_amendment::feature::feature_id;
 use rxrpl_codec::address::classic::decode_account_id;
+use rxrpl_primitives::Hash256;
 use rxrpl_protocol::{TransactionResult, TransactionType, keylet};
 use serde_json::Value;
 
@@ -24,6 +27,7 @@ fn retain_permanent_offer_deletions(
     rules: &Rules,
     fees: &FeeSettings,
     expired_nft_offers: bool,
+    stream_removals: &BTreeSet<Hash256>,
 ) -> Result<(), TxEngineError> {
     let entry_type = if expired_nft_offers {
         "NFTokenOffer"
@@ -32,6 +36,8 @@ fn retain_permanent_offer_deletions(
     };
     let mut keys: Vec<_> = changes.deletes.keys().copied().collect();
     keys.sort_unstable();
+    let flow_crossing = rules.enabled(&feature_id("FlowCross"));
+    let mut offers_removed = 0;
     for key in keys {
         let Some(bytes) = sandbox.read(&key) else {
             continue;
@@ -67,19 +73,34 @@ fn retain_permanent_offer_deletions(
         else {
             continue;
         };
-        let expired = offer
-            .get("Expiration")
-            .and_then(Value::as_u64)
-            .is_some_and(|exp| exp <= ctx.view.parent_close_time() as u64);
-        if !expired
-            && !crate::handlers::offer_create::is_permanently_unfunded_or_tiny_offer(
-                &mut ctx, &offer, &owner, &book_dir,
-            )
-        {
-            continue;
+        if flow_crossing {
+            // OfferCreate commits the cancel view on a kill. The engine
+            // reapplies only deletions whose TakerPays was never consumed.
+            if !stream_removals.contains(&key)
+                || serde_json::from_slice::<Value>(&changes.deletes[&key])
+                    .is_ok_and(|deleted| deleted["TakerPays"] != offer["TakerPays"])
+            {
+                continue;
+            }
+        } else {
+            let expired = offer
+                .get("Expiration")
+                .and_then(Value::as_u64)
+                .is_some_and(|exp| exp <= ctx.view.parent_close_time() as u64);
+            if !expired
+                && !crate::handlers::offer_create::is_permanently_unfunded_or_tiny_offer(
+                    &mut ctx, &offer, &owner, &book_dir,
+                )
+            {
+                continue;
+            }
         }
         crate::handlers::offer_create::reap_offer(&mut ctx, &owner, &key, &book_dir)
             .map_err(TxEngineError::TransactionFailed)?;
+        offers_removed += 1;
+        if offers_removed == 1000 {
+            break;
+        }
     }
     Ok(())
 }
@@ -568,6 +589,7 @@ impl TxEngine {
             // Capture the delivered amount (if the handler set one) before the
             // child is consumed, so metadata can carry sfDeliveredAmount.
             node_delivered = child.take_delivered_amount();
+            let stream_removals = child.take_permanent_offer_removals();
             // Consume child to release borrow on sandbox
             let child_changes = child.into_changes();
 
@@ -607,7 +629,13 @@ impl TxEngine {
                     if expired_escrow_credentials {
                         // EscrowFinish checks credentials before changing the escrow.
                         sandbox.merge_child_changes(child_changes);
-                    } else if tx_type == TransactionType::OfferCreate || expired_nft_offers {
+                    } else if (tx_type == TransactionType::OfferCreate
+                        && matches!(
+                            result,
+                            TransactionResult::TecKilled | TransactionResult::TecOversize
+                        ))
+                        || expired_nft_offers
+                    {
                         retain_permanent_offer_deletions(
                             tx,
                             &mut sandbox,
@@ -615,6 +643,7 @@ impl TxEngine {
                             rules,
                             fees,
                             expired_nft_offers,
+                            &stream_removals,
                         )?;
                     }
                     // tec: keep the fee and permanent offer removals.

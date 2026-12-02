@@ -27,8 +27,8 @@ use rxrpl_amount::{
     Amount, IOUAmount, from_rate, get_rate, is_better_quality, within_relative_distance,
 };
 
-/// rippled `AMMContext::kMaxIterations` — an AMM may contribute at most 30 fib
-/// chunks across the whole multi-path payment.
+/// rippled `AMMContext::kMaxIterations` — at most 30 winning iterations may
+/// consume AMM liquidity, including single-strand flow.
 pub const MAX_AMM_ITERATIONS: u16 = 30;
 
 /// `AMMLiquidity::kFib` (AMMLiquidity.cpp:79-82): the fibonacci multipliers
