@@ -4379,6 +4379,225 @@ fn run_direct_iou_to_xrp_conversion_splits_amm_and_book(
     assert_eq!(holder_balance(&sandbox, ALICE, ISSUER, "USD"), 0.0);
 }
 
+#[test]
+fn ledger_105507208_payment_interleaves_amm_and_book_with_input_transfer_fee() {
+    const SOURCE: &str = "raRBY29mxKf8oADemdUg5618xL6m5RhMLP";
+    const EVR: &str = "ra9g3LAJm9xJu8Awe7oWzR6VXFB1mpFtSe";
+    const XAH: &str = "rswh1fvyLqHizBS2awu1vs6QcmwTBd9qiv";
+    const POOL: &str = "rDxbTwZFZmNXwQixGKJbbHrGYkwvRE5PGC";
+    const MAKER: &str = "rHV5aW53h8LkdyWErZQDzBEcrPEyWXePjT";
+    const SECOND_MAKER: &str = "rNXuZrzmCQLxCNiFJLsKhZbDq3maZ1uEkU";
+    const NO_ACCOUNT: &str = "rrrrrrrrrrrrrrrrrrrrBZbvji";
+
+    let id = |address| decode_account_id(address).unwrap();
+    let evr = helpers::currency_to_bytes("EVR");
+    let xah = helpers::currency_to_bytes("XAH");
+    let mut ledger = Ledger::genesis();
+    put_account(&mut ledger, EVR, "99510005", Some(1_002_000_000));
+    put_account(&mut ledger, XAH, "99550844", None);
+    for account in [POOL, MAKER, SECOND_MAKER] {
+        put_account(&mut ledger, account, "100000000", None);
+    }
+
+    let source_key = keylet::account(&id(SOURCE));
+    let source = serde_json::json!({
+        "LedgerEntryType": "AccountRoot", "Account": SOURCE, "Balance": "263233844",
+        "Sequence": 103583421, "OwnerCount": 402, "Flags": 0,
+    });
+    ledger
+        .put_state(source_key, serde_json::to_vec(&source).unwrap())
+        .unwrap();
+    let amm = serde_json::json!({
+        "LedgerEntryType": "AMM", "Account": POOL, "TradingFee": 113, "Flags": 0,
+        "Asset": {"currency": "EVR", "issuer": EVR},
+        "Asset2": {"currency": "XAH", "issuer": XAH},
+        "LPTokenBalance": iou("03BA6236B9FAA2CE5EE17121085109FCF979F68A", POOL, "18093.59884996688"),
+    });
+    ledger
+        .put_state(
+            keylet::amm(&evr, &id(EVR), &xah, &id(XAH)),
+            serde_json::to_vec(&amm).unwrap(),
+        )
+        .unwrap();
+
+    let read = |ledger: &Ledger, key: &Hash256| {
+        rxrpl_ledger::sle_codec::decode_state(ledger.get_state(key).unwrap()).unwrap()
+    };
+    let mut expected_balances = Vec::new();
+    let mut put_line = |holder, (currency, issuer), flags, limit, (before, after)| {
+        assert!(id(issuer).as_bytes() < id(holder).as_bytes());
+        let line = serde_json::json!({
+            "LedgerEntryType": "RippleState", "Flags": flags,
+            "Balance": iou(currency, NO_ACCOUNT, before),
+            "LowLimit": iou(currency, issuer, "0"), "HighLimit": iou(currency, holder, limit),
+            "LowNode": "0", "HighNode": "0",
+        });
+        let key = keylet::trust_line(
+            &id(holder),
+            &id(issuer),
+            &helpers::currency_to_bytes(currency),
+        );
+        ledger
+            .put_state(key, serde_json::to_vec(&line).unwrap())
+            .unwrap();
+        expected_balances.push((key, iou(currency, NO_ACCOUNT, after)));
+    };
+    // Use the source EVR balance immediately before this payment.
+    put_line(
+        SOURCE,
+        ("EVR", EVR),
+        131072,
+        "999999999999999",
+        ("-67.81704887728543", "0"),
+    );
+    put_line(
+        SOURCE,
+        ("XAH", XAH),
+        131072,
+        "1000000000",
+        ("0", "-417.5973552042471"),
+    );
+    put_line(
+        POOL,
+        ("EVR", EVR),
+        16908288,
+        "0",
+        ("-8357.242227256099", "-8395.602951126776"),
+    );
+    put_line(
+        POOL,
+        ("XAH", XAH),
+        16908288,
+        "0",
+        ("-51936.84030459186", "-51699.80030424505"),
+    );
+    put_line(
+        MAKER,
+        ("EVR", EVR),
+        2228224,
+        "1000000000",
+        ("-0.470062379446", "-29.79102401504202"),
+    );
+    put_line(
+        MAKER,
+        ("XAH", XAH),
+        2228224,
+        "1000000000",
+        ("-20856.14259990121", "-20675.58524504377"),
+    );
+    put_line(
+        SECOND_MAKER,
+        ("XAH", XAH),
+        0,
+        "1000000000",
+        ("-0.00000010221", "-0.00000010221"),
+    );
+
+    let mut expected_offers = Vec::new();
+    for (owner, seq, quality, pays, gets, pays_after, gets_after, owner_node) in [
+        (
+            MAKER,
+            16959,
+            "0.1623914",
+            "3410.2194",
+            "21000",
+            "3380.898438364404",
+            "20819.44264514256",
+            "0",
+        ),
+        (
+            SECOND_MAKER,
+            56883532,
+            "0.1935",
+            "4035.663593080884",
+            "20856.14259990121",
+            "4035.663593080884",
+            "20856.14259990121",
+            "1",
+        ),
+    ] {
+        let book = keylet::book_dir(&evr, &id(EVR), &xah, &id(XAH));
+        let rate = rxrpl_amount::get_rate(
+            &IOUAmount::from_decimal_string(quality).unwrap(),
+            &IOUAmount::from_decimal_string("1").unwrap(),
+        )
+        .unwrap();
+        let directory = crate::handlers::offer_create::book_dir_with_quality(&book, rate);
+        let key = keylet::offer(&id(owner), seq);
+        let offer = serde_json::json!({
+            "LedgerEntryType": "Offer", "Account": owner, "Sequence": seq, "Flags": 131072,
+            "TakerPays": iou("EVR", EVR, pays), "TakerGets": iou("XAH", XAH, gets),
+            "BookDirectory": directory.to_string(), "BookNode": "0", "OwnerNode": owner_node,
+        });
+        let dir = serde_json::json!({
+            "LedgerEntryType": "DirectoryNode", "RootIndex": directory.to_string(),
+            "Indexes": [key.to_string()], "Flags": 0,
+        });
+        ledger
+            .put_state(key, serde_json::to_vec(&offer).unwrap())
+            .unwrap();
+        ledger
+            .put_state(directory, serde_json::to_vec(&dir).unwrap())
+            .unwrap();
+        expected_offers.push((
+            key,
+            iou("EVR", EVR, pays_after),
+            iou("XAH", XAH, gets_after),
+        ));
+    }
+
+    let tx = serde_json::json!({
+        "TransactionType": "Payment", "Account": SOURCE, "Destination": SOURCE,
+        "Amount": iou("XAH", XAH, "1000000000000"), "SendMax": iou("EVR", EVR, "69.1731131614562"),
+        "Sequence": 103583421, "Fee": "12", "Flags": 131072,
+    });
+    let rules = Rules::from_enabled(
+        [
+            "AMM",
+            "Flow",
+            "FlowCross",
+            "FlowSortStrands",
+            "SortedDirectories",
+            "fixUniversalNumber",
+            "fixAMMv1_1",
+            "fixAMMv1_2",
+            "fixAMMv1_3",
+            "fixCleanup3_1_3",
+            "fixReducedOffersV1",
+            "fixReducedOffersV2",
+        ]
+        .map(feature_id),
+    );
+    let mut registry = crate::registry::TransactorRegistry::new();
+    crate::handlers::register_phase_a(&mut registry);
+    let engine = crate::engine::TxEngine::new_without_sig_check(registry);
+    assert_eq!(
+        engine
+            .apply(&tx, &mut ledger, &rules, &FeeSettings::default())
+            .unwrap(),
+        TransactionResult::TesSuccess
+    );
+    let source = read(&ledger, &source_key);
+    assert_eq!(source["Balance"], "263233832");
+    assert_eq!(source["Sequence"], 103583422);
+    assert_eq!(source["OwnerCount"], 402);
+    for (key, balance) in expected_balances {
+        assert_eq!(read(&ledger, &key)["Balance"], balance, "trust line {key}");
+    }
+    for (key, pays, gets) in expected_offers {
+        let offer = read(&ledger, &key);
+        assert_eq!(offer["TakerPays"], pays, "offer {key}");
+        assert_eq!(offer["TakerGets"], gets, "offer {key}");
+    }
+    let tx_hash = rxrpl_protocol::tx::compute_tx_hash(&tx).unwrap();
+    let (_, metadata) =
+        rxrpl_codec::binary::decode_tx_leaf(ledger.tx_map.get(&tx_hash).unwrap()).unwrap();
+    assert_eq!(
+        metadata["DeliveredAmount"],
+        iou("XAH", XAH, "417.5973552042471")
+    );
+}
+
 /// A book that satisfies part of the target leaves the remainder to
 /// the AMM. The MM offer sells 20 GBP for 20 USD; the strand needs
 /// 30 GBP total, so 10 GBP comes from the constant-product pool.

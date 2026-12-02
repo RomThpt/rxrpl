@@ -4247,6 +4247,7 @@ fn cross_book_hop_with_reaps(
     let mut delivered_parts: Vec<Number> = Vec::new();
     let mut balance_delivered_parts: Vec<Number> = Vec::new();
     let mut took_self_offer = false;
+    let mut consumed_amm = false;
     let mut spent = leg_from_magnitude(&IOUAmount::ZERO, budget_in);
     spent.drops = 0;
     // A rollback-only reverse quote retains OfferStream's permanent removals.
@@ -4365,6 +4366,7 @@ fn cross_book_hop_with_reaps(
                 )?;
                 match amm_quote {
                     AmmHopResult::Filled(amm_out, amm_spent) => {
+                        consumed_amm = true;
                         remaining_out = leg_sub_round(&remaining_out, &amm_out);
                         remaining_in = leg_sub_round(&remaining_in, &amm_spent);
                         delivered = leg_add(&delivered, &amm_out);
@@ -4585,7 +4587,25 @@ fn cross_book_hop_with_reaps(
             // net TakerPays (`order_in`), while the source budget/funds are gross
             // of the input issuer's transfer fee (`step_in`). Price the offer
             // against the net amount that the remaining gross budget can fund.
-            let net_remaining_in = net_book_payment_input(&remaining_in, source_input_rate);
+            let net_remaining_in = if direct_payment_demand
+                && consumed_amm
+                && taker == dest
+                && !offer_in.is_xrp
+                && !offer_out.is_xrp
+                && source_input_rate > 1_000_000_000
+                && helpers::get_flags(ctx.tx) & rxrpl_protocol::flags::payment::TF_PARTIAL_PAYMENT
+                    != 0
+                && ctx.rules.enabled(&feature_id("fixAMMv1_1"))
+                && ctx.rules.enabled(&feature_id("fixReducedOffersV2"))
+            {
+                // limitStepIn applies IOU mulRatio to the residual gross input.
+                // Retain its guard digits through normalization before pricing.
+                let mut net = remaining_in.clone();
+                net.iou = book_net_transfer_amount(&remaining_in.iou, source_input_rate);
+                net
+            } else {
+                net_book_payment_input(&remaining_in, source_input_rate)
+            };
             let budget_out = out_for_in(&net_remaining_in, &eff_rate, &offer_out);
             let mut take_out = leg_min(&remaining_out_cap, &avail_out);
             // rippled forks on the INPUT side (StrandFlow reverse-then-forward,
@@ -10135,11 +10155,11 @@ fn should_credit_full_take_owner_ulp(
         && matches!(owner_rounding, BalanceRounding::Legacy)
 }
 
-/// Positive IOU `mulRatio(gross, QUALITY_ONE, rate, false)` for a BookStep
-/// output. rippled retains ratio digits up to its signed 64-bit intermediate
+/// Positive IOU `mulRatio(gross, QUALITY_ONE, rate, false)` for a BookStep.
+/// rippled retains ratio digits up to its signed 64-bit intermediate
 /// before IOUAmount normalizes through Number. Truncating the quotient at the
 /// original 16-digit mantissa loses the guard digits needed for that rounding.
-fn book_output_net_ratio(gross: &IOUAmount, rate: u32) -> IOUAmount {
+fn book_net_transfer_amount(gross: &IOUAmount, rate: u32) -> IOUAmount {
     if gross.is_zero() {
         return *gross;
     }
@@ -10223,7 +10243,7 @@ fn pay_out_gross(
                     )
                     .unwrap_or(amount.iou),
                 TransferFeeRounding::BookStepRatio => {
-                    book_output_net_ratio(&amount.iou, transfer_rate_value(ctx, &amount.issuer))
+                    book_net_transfer_amount(&amount.iou, transfer_rate_value(ctx, &amount.issuer))
                 }
                 TransferFeeRounding::Nearest if round => {
                     let _scale = rxrpl_amount::number::MantissaScaleGuard::new(
@@ -15465,12 +15485,12 @@ mod amm_transfer_fee_tests {
             .unwrap();
         assert_eq!(truncated.to_decimal_string(), "1065.071161179585");
         assert_eq!(
-            super::book_output_net_ratio(&gross, 1_002_000_000).to_decimal_string(),
+            super::book_net_transfer_amount(&gross, 1_002_000_000).to_decimal_string(),
             "1065.071161179586"
         );
         let max_gross = IOUAmount::from_parts(9_999_999_999_999_999, 0, false).unwrap();
         for rate in [1_000_000_001, u32::MAX] {
-            let net = super::book_output_net_ratio(&max_gross, rate);
+            let net = super::book_net_transfer_amount(&max_gross, rate);
             assert!(net > IOUAmount::ZERO && net <= max_gross);
         }
     }
