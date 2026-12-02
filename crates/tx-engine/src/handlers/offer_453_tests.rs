@@ -132,7 +132,7 @@ fn replay_crossing(
     replay_fixture(fixture, modify_tx)
 }
 
-fn replay_fixture(
+pub(super) fn replay_fixture(
     fixture: &Value,
     modify_tx: impl FnOnce(&mut Value),
 ) -> (TransactionResult, Value, Value) {
@@ -203,7 +203,7 @@ fn assert_crossing(sequence: u32) {
     assert_crossing_metadata(sequence, replay_crossing(sequence, |_| {}));
 }
 
-fn assert_crossing_metadata(sequence: u32, replay: (TransactionResult, Value, Value)) {
+pub(super) fn assert_crossing_metadata(sequence: u32, replay: (TransactionResult, Value, Value)) {
     let (result, actual, oracle) = replay;
     let expected = oracle["AffectedNodes"].as_array().unwrap();
     let index = |affected: &Value| {
