@@ -1,0 +1,141 @@
+{
+  "ledger": 105508683,
+  "txid": "F2638374756EC620917E16DCF0D1F5E70AD5712CB5158B1E4363D21F0654135E",
+  "tx": {
+    "Account": "raNvtDbfACju3wvu7P1Apm52bwv5rY2Zza",
+    "AssetClass": "5754522D434C4153532D545354",
+    "Fee": "12",
+    "Flags": 2147483648,
+    "LastLedgerSequence": 105508702,
+    "LastUpdateTime": 1783710811,
+    "OracleDocumentID": 49,
+    "PriceDataSeries": [
+      {
+        "PriceData": {
+          "AssetPrice": "00000000000009C4",
+          "BaseAsset": "NXS",
+          "QuoteAsset": "FLR",
+          "Scale": 3
+        }
+      },
+      {
+        "PriceData": {
+          "AssetPrice": "00000000000000FA",
+          "BaseAsset": "NXS",
+          "QuoteAsset": "PRV",
+          "Scale": 3
+        }
+      },
+      {
+        "PriceData": {
+          "AssetPrice": "0000000000000E93",
+          "BaseAsset": "NXS",
+          "QuoteAsset": "TOV",
+          "Scale": 3
+        }
+      }
+    ],
+    "Provider": "5754522D554B2D454E472D323032352D3030303035",
+    "Sequence": 100627964,
+    "SigningPubKey": "EDC4A558B965FC7BFDC3C064A2A9EA989E1A341ED1DF9160FF82BA5D550E34E3B6",
+    "TransactionType": "OracleSet",
+    "TxnSignature": "7999EF31467D8B1540CB2689C4E63FBDC0FEBD6F3F44B86025104B972EE5D83D0C4713D5589117EB257E86A271E575D47E871C46B2DF88986ECFC7695CCA2003"
+  },
+  "oracle_meta": {
+    "AffectedNodes": [
+      {
+        "ModifiedNode": {
+          "FinalFields": {
+            "AssetClass": "5754522D434C4153532D545354",
+            "Flags": 0,
+            "LastUpdateTime": 1783710811,
+            "OracleDocumentID": 49,
+            "Owner": "raNvtDbfACju3wvu7P1Apm52bwv5rY2Zza",
+            "OwnerNode": "0000000000000000",
+            "PriceDataSeries": [
+              {
+                "PriceData": {
+                  "AssetPrice": "00000000000009C4",
+                  "BaseAsset": "NXS",
+                  "QuoteAsset": "FLR",
+                  "Scale": 3
+                }
+              },
+              {
+                "PriceData": {
+                  "AssetPrice": "00000000000000FA",
+                  "BaseAsset": "NXS",
+                  "QuoteAsset": "PRV",
+                  "Scale": 3
+                }
+              },
+              {
+                "PriceData": {
+                  "AssetPrice": "0000000000000E93",
+                  "BaseAsset": "NXS",
+                  "QuoteAsset": "TOV",
+                  "Scale": 3
+                }
+              }
+            ],
+            "Provider": "5754522D554B2D454E472D323032352D3030303035"
+          },
+          "LedgerEntryType": "Oracle",
+          "LedgerIndex": "78338CDD3E83B27451498D4CF305B41C8E6F67C55456BD8F0F482E1518349B8C",
+          "PreviousFields": {
+            "LastUpdateTime": 1765226186,
+            "PriceDataSeries": [
+              {
+                "PriceData": {
+                  "AssetPrice": "0000000000000000",
+                  "BaseAsset": "NXS",
+                  "QuoteAsset": "FLR",
+                  "Scale": 3
+                }
+              },
+              {
+                "PriceData": {
+                  "AssetPrice": "0000000000000059",
+                  "BaseAsset": "NXS",
+                  "QuoteAsset": "PRV",
+                  "Scale": 3
+                }
+              },
+              {
+                "PriceData": {
+                  "AssetPrice": "0000000000000D99",
+                  "BaseAsset": "NXS",
+                  "QuoteAsset": "TOV",
+                  "Scale": 3
+                }
+              }
+            ]
+          },
+          "PreviousTxnID": "56C7237C6D4EE6EC93065C74B97391F9BDDD5CD9305202F5C252F64C66955A45",
+          "PreviousTxnLgrSeq": 100744924
+        }
+      },
+      {
+        "ModifiedNode": {
+          "FinalFields": {
+            "Account": "raNvtDbfACju3wvu7P1Apm52bwv5rY2Zza",
+            "Balance": "4068898",
+            "Flags": 0,
+            "OwnerCount": 8,
+            "Sequence": 100627965
+          },
+          "LedgerEntryType": "AccountRoot",
+          "LedgerIndex": "7934DB7C43C808F0C9C4A80CD425234DACF25DE7EFE631A18243BA0177F74C67",
+          "PreviousFields": {
+            "Balance": "4068910",
+            "Sequence": 100627964
+          },
+          "PreviousTxnID": "56C7237C6D4EE6EC93065C74B97391F9BDDD5CD9305202F5C252F64C66955A45",
+          "PreviousTxnLgrSeq": 100744924
+        }
+      }
+    ],
+    "TransactionIndex": 1,
+    "TransactionResult": 0
+  }
+}
