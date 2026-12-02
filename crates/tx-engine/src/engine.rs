@@ -500,6 +500,11 @@ impl TxEngine {
         };
         let preclaim_tec = match preclaim {
             Ok(()) => None,
+            Err(TransactionResult::TecOwners)
+                if tap_retry && tx_type == TransactionType::AccountSet =>
+            {
+                return Ok(TransactionResult::TerOwners);
+            }
             // Under tapRETRY a preclaim tec is deferred, not claimed: return it
             // before any sandbox/fee mutation so the ledger is untouched.
             Err(result) if result.is_claimed() => {

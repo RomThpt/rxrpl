@@ -1,18 +1,16 @@
+use rxrpl_amendment::feature::feature_id;
 use rxrpl_codec::address::classic::decode_account_id;
 use rxrpl_primitives::{AccountId, Hash256};
+use rxrpl_protocol::flags::mptoken::{
+    LSFT_MPT_AUTHORIZED, LSFT_MPT_LOCKED, LSFT_MPT_REQUIRE_AUTH, TF_MPT_UNAUTHORIZE,
+};
 use rxrpl_protocol::{TransactionResult, keylet};
 use serde_json::Value;
 
 use crate::helpers;
 use crate::transactor::{ApplyContext, PreclaimContext, PreflightContext, Transactor};
 
-// Transaction flags
-const TF_MPT_UNAUTHORIZE: u32 = 0x0001;
-
-// Ledger entry flags
-#[cfg(test)]
-const LSFT_MPT_REQUIRE_AUTH: u32 = 0x0004;
-const LSFT_MPT_AUTHORIZED: u32 = 0x0002;
+const TF_UNIVERSAL: u32 = 0xC000_0000;
 
 pub struct MPTokenAuthorizeTransactor;
 
@@ -35,68 +33,98 @@ pub(crate) fn parse_issuance_id(tx: &Value) -> Result<(Hash256, Vec<u8>), Transa
 
 impl Transactor for MPTokenAuthorizeTransactor {
     fn preflight(&self, ctx: &PreflightContext<'_>) -> Result<(), TransactionResult> {
-        if helpers::get_str_field(ctx.tx, "MPTokenIssuanceID").is_none() {
+        if !ctx.rules.enabled(&feature_id("MPTokensV1")) {
+            return Err(TransactionResult::TemDisabled);
+        }
+        if helpers::get_flags(ctx.tx) & !(TF_UNIVERSAL | TF_MPT_UNAUTHORIZE) != 0 {
+            return Err(TransactionResult::TemInvalidFlag);
+        }
+        let account = helpers::get_account(ctx.tx)?;
+        if helpers::get_str_field(ctx.tx, "Holder") == Some(account) {
             return Err(TransactionResult::TemMalformed);
         }
+        parse_issuance_id(ctx.tx)?;
         Ok(())
     }
 
     fn preclaim(&self, ctx: &PreclaimContext<'_>) -> Result<(), TransactionResult> {
-        let account_str = helpers::get_account(ctx.tx)?;
-        helpers::read_account_by_address(ctx.view, account_str)?;
+        let account = helpers::get_account(ctx.tx)?;
+        helpers::read_account_by_address(ctx.view, account)?;
+        let holder = helpers::get_str_field(ctx.tx, "Holder");
+        let (issuance_key, _) = parse_issuance_id(ctx.tx)?;
+        let holder_id = decode_account_id(holder.unwrap_or(account))
+            .map_err(|_| TransactionResult::TemInvalidAccountId)?;
+        let token_key = keylet::mptoken(issuance_key.as_bytes(), &holder_id);
 
-        let (issuance_key, _raw_id) = parse_issuance_id(ctx.tx)?;
-        let issuance_bytes = ctx
-            .view
-            .read(&issuance_key)
-            .ok_or(TransactionResult::TecNoEntry)?;
-        let issuance: Value =
-            serde_json::from_slice(&issuance_bytes).map_err(|_| TransactionResult::TefInternal)?;
+        if holder.is_none() && helpers::get_flags(ctx.tx) & TF_MPT_UNAUTHORIZE != 0 {
+            let bytes = ctx
+                .view
+                .read(&token_key)
+                .ok_or(TransactionResult::TecObjectNotFound)?;
+            let token: Value =
+                serde_json::from_slice(&bytes).map_err(|_| TransactionResult::TefInternal)?;
+            let issuance_exists = ctx.view.exists(&issuance_key);
+            if ["MPTAmount", "LockedAmount"]
+                .iter()
+                .any(|field| helpers::get_u64_str_field(&token, field).unwrap_or(0) != 0)
+            {
+                return Err(if issuance_exists {
+                    TransactionResult::TecHasObligations
+                } else {
+                    TransactionResult::TefInternal
+                });
+            }
 
-        let issuer_str = issuance["Issuer"]
-            .as_str()
-            .ok_or(TransactionResult::TefInternal)?;
-
-        let tx_flags = helpers::get_u32_field(ctx.tx, "Flags").unwrap_or(0);
-
-        if account_str != issuer_str {
-            // Holder flow
-            let holder_id = decode_account_id(account_str)
-                .map_err(|_| TransactionResult::TemInvalidAccountId)?;
-            let mptoken_key = keylet::mptoken(issuance_key.as_bytes(), &holder_id);
-
-            if tx_flags & TF_MPT_UNAUTHORIZE == 0 {
-                // Authorize (opt-in): MPToken must not already exist
-                if ctx.view.exists(&mptoken_key) {
-                    return Err(TransactionResult::TecDuplicate);
-                }
+            let check_locked = if ctx.rules.enabled(&feature_id("fixCleanup3_4_0")) {
+                issuance_exists
             } else {
-                // Unauthorize (opt-out): MPToken must exist with zero balance
-                let mptoken_bytes = ctx
-                    .view
-                    .read(&mptoken_key)
-                    .ok_or(TransactionResult::TecNoEntry)?;
-                let mptoken: Value = serde_json::from_slice(&mptoken_bytes)
-                    .map_err(|_| TransactionResult::TefInternal)?;
-                let amount = mptoken["MPTAmount"].as_str().unwrap_or("0");
-                if amount != "0" {
-                    return Err(TransactionResult::TecNoPermission);
-                }
+                ctx.rules.enabled(&feature_id("SingleAssetVault"))
+            };
+            if check_locked && helpers::get_flags(&token) & LSFT_MPT_LOCKED != 0 {
+                return Err(TransactionResult::TecNoPermission);
             }
-        } else {
-            // Issuer flow: Holder required, MPToken must exist
-            if helpers::get_str_field(ctx.tx, "Holder").is_none() {
-                return Err(TransactionResult::TemMalformed);
-            }
-            let holder_str = helpers::get_str_field(ctx.tx, "Holder").unwrap();
-            let holder_id = decode_account_id(holder_str)
-                .map_err(|_| TransactionResult::TemInvalidAccountId)?;
-            let mptoken_key = keylet::mptoken(issuance_key.as_bytes(), &holder_id);
-            if !ctx.view.exists(&mptoken_key) {
-                return Err(TransactionResult::TecNoEntry);
-            }
+            return Ok(());
         }
 
+        let holder_account = if let Some(address) = holder {
+            Some(
+                helpers::read_account_by_address(ctx.view, address)
+                    .map_err(|result| {
+                        if result == TransactionResult::TerNoAccount {
+                            TransactionResult::TecNoDst
+                        } else {
+                            result
+                        }
+                    })?
+                    .1,
+            )
+        } else {
+            None
+        };
+        let bytes = ctx
+            .view
+            .read(&issuance_key)
+            .ok_or(TransactionResult::TecObjectNotFound)?;
+        let issuance: Value =
+            serde_json::from_slice(&bytes).map_err(|_| TransactionResult::TefInternal)?;
+        let issuer =
+            helpers::get_str_field(&issuance, "Issuer").ok_or(TransactionResult::TefInternal)?;
+        if holder_account.is_some() != (issuer == account) {
+            return Err(TransactionResult::TecNoPermission);
+        }
+        if let Some(holder_account) = holder_account {
+            if helpers::get_flags(&issuance) & LSFT_MPT_REQUIRE_AUTH == 0 {
+                return Err(TransactionResult::TecNoAuth);
+            }
+            if !ctx.view.exists(&token_key) {
+                return Err(TransactionResult::TecObjectNotFound);
+            }
+            if super::escrow::is_pseudo_account(&holder_account) {
+                return Err(TransactionResult::TecNoPermission);
+            }
+        } else if ctx.view.exists(&token_key) {
+            return Err(TransactionResult::TecDuplicate);
+        }
         Ok(())
     }
 
@@ -106,28 +134,26 @@ impl Transactor for MPTokenAuthorizeTransactor {
             decode_account_id(account_str).map_err(|_| TransactionResult::TemInvalidAccountId)?;
 
         let (issuance_key, _raw_id) = parse_issuance_id(ctx.tx)?;
-        let issuance_bytes = ctx
-            .view
-            .read(&issuance_key)
-            .ok_or(TransactionResult::TecNoEntry)?;
-        let issuance: Value =
-            serde_json::from_slice(&issuance_bytes).map_err(|_| TransactionResult::TefInternal)?;
-
-        let issuer_str = issuance["Issuer"]
-            .as_str()
-            .ok_or(TransactionResult::TefInternal)?
-            .to_string();
-
         let tx_flags = helpers::get_u32_field(ctx.tx, "Flags").unwrap_or(0);
         let issuance_id_hex = helpers::get_str_field(ctx.tx, "MPTokenIssuanceID")
             .ok_or(TransactionResult::TemMalformed)?
             .to_string();
 
-        if account_str != issuer_str {
+        if helpers::get_str_field(ctx.tx, "Holder").is_none() {
             // Holder flow
             let holder_id = &account_id;
 
             if tx_flags & TF_MPT_UNAUTHORIZE == 0 {
+                let (acct_key, mut acct) = helpers::read_account_by_address(ctx.view, account_str)?;
+                let owner_count = helpers::get_owner_count(&acct);
+                // The first two objects are exempt. Use the pre-fee balance
+                // and the owner count after consuming any ticket.
+                let prior_balance =
+                    helpers::get_balance(&acct).saturating_add(helpers::get_fee(ctx.tx));
+                if owner_count >= 2 && prior_balance < ctx.fees.account_reserve(owner_count + 1) {
+                    return Err(TransactionResult::TecInsufficientReserve);
+                }
+
                 // Create MPToken entry (holder opt-in). MPTAmount defaults to 0
                 // and is omitted; rippled sets sfFlags to 0 and records the
                 // owner-directory page in the SoeRequired sfOwnerNode.
@@ -147,15 +173,6 @@ impl Transactor for MPTokenAuthorizeTransactor {
                     serde_json::to_vec(&mptoken).map_err(|_| TransactionResult::TefInternal)?;
                 ctx.view
                     .insert(mptoken_key, mptoken_data)
-                    .map_err(|_| TransactionResult::TefInternal)?;
-
-                // +1 owner count on holder
-                let acct_key = keylet::account(holder_id);
-                let acct_bytes = ctx
-                    .view
-                    .read(&acct_key)
-                    .ok_or(TransactionResult::TerNoAccount)?;
-                let mut acct: Value = serde_json::from_slice(&acct_bytes)
                     .map_err(|_| TransactionResult::TefInternal)?;
 
                 helpers::adjust_owner_count(&mut acct, 1);
@@ -219,21 +236,6 @@ impl Transactor for MPTokenAuthorizeTransactor {
                     .update(mptoken_key, mptoken_data)
                     .map_err(|_| TransactionResult::TefInternal)?;
             }
-
-            // Update issuer account sequence
-            let acct_key = keylet::account(&account_id);
-            let acct_bytes = ctx
-                .view
-                .read(&acct_key)
-                .ok_or(TransactionResult::TerNoAccount)?;
-            let acct: Value =
-                serde_json::from_slice(&acct_bytes).map_err(|_| TransactionResult::TefInternal)?;
-
-            let acct_data =
-                serde_json::to_vec(&acct).map_err(|_| TransactionResult::TefInternal)?;
-            ctx.view
-                .update(acct_key, acct_data)
-                .map_err(|_| TransactionResult::TefInternal)?;
         }
 
         Ok(TransactionResult::TesSuccess)
@@ -301,6 +303,112 @@ mod tests {
         let mut id = 1u32.to_be_bytes().to_vec();
         id.extend_from_slice(issuer.as_bytes());
         hex::encode(id).to_uppercase()
+    }
+
+    #[test]
+    fn holder_reserve_starts_at_two_owned_objects_and_uses_pre_fee_balance() {
+        let fees = FeeSettings::default();
+        let rules = Rules::from_enabled([feature_id("MPTokensV1")]);
+        let mut registry = crate::TransactorRegistry::new();
+        registry.register(
+            rxrpl_protocol::TransactionType::MPTokenAuthorize,
+            MPTokenAuthorizeTransactor,
+        );
+        let engine = crate::TxEngine::new_without_sig_check(registry);
+        let holder = decode_account_id(HOLDER).unwrap();
+        let account_key = keylet::account(&holder);
+        let reserve = fees.account_reserve(3);
+
+        for (owner_count, balance, expected) in [
+            (0, 12, TransactionResult::TesSuccess),
+            (1, 12, TransactionResult::TesSuccess),
+            (2, reserve - 1, TransactionResult::TecInsufficientReserve),
+            (2, reserve, TransactionResult::TesSuccess),
+            (3, reserve, TransactionResult::TecInsufficientReserve),
+        ] {
+            let (mut ledger, issuance_key) = setup_with_issuance();
+            let mut account: Value =
+                serde_json::from_slice(ledger.get_state(&account_key).unwrap()).unwrap();
+            account["OwnerCount"] = Value::from(owner_count);
+            helpers::set_balance(&mut account, balance);
+            ledger
+                .put_state(account_key, serde_json::to_vec(&account).unwrap())
+                .unwrap();
+            let tx = serde_json::json!({
+                "TransactionType": "MPTokenAuthorize",
+                "Account": HOLDER,
+                "MPTokenIssuanceID": issuance_id_hex(&issuance_key),
+                "Fee": "12",
+                "Sequence": 1,
+            });
+            let result = engine.apply(&tx, &mut ledger, &rules, &fees).unwrap();
+            assert_eq!(
+                result, expected,
+                "owner count {owner_count}, balance {balance}"
+            );
+            let created = result == TransactionResult::TesSuccess;
+            assert_eq!(
+                ledger.has_state(&keylet::mptoken(issuance_key.as_bytes(), &holder)),
+                created
+            );
+            assert_eq!(ledger.has_state(&keylet::owner_dir(&holder)), created);
+            let account =
+                rxrpl_ledger::sle_codec::decode_state(ledger.get_state(&account_key).unwrap())
+                    .unwrap();
+            assert_eq!(
+                helpers::get_owner_count(&account),
+                owner_count + u32::from(created)
+            );
+            assert_eq!(helpers::get_balance(&account), balance - 12);
+            assert_eq!(helpers::get_sequence(&account), 2);
+        }
+    }
+
+    #[test]
+    fn spent_ticket_reduces_the_owner_count_before_the_reserve_check() {
+        let (mut ledger, issuance_key) = setup_with_issuance();
+        let fees = FeeSettings::default();
+        let rules = Rules::from_enabled([feature_id("MPTokensV1"), feature_id("TicketBatch")]);
+        let mut registry = crate::TransactorRegistry::new();
+        crate::handlers::register_phase_a(&mut registry);
+        crate::handlers::register_phase_c3(&mut registry);
+        let engine = crate::TxEngine::new_without_sig_check(registry);
+        let holder = decode_account_id(HOLDER).unwrap();
+        let account_key = keylet::account(&holder);
+        let create = serde_json::json!({
+            "TransactionType": "TicketCreate", "Account": HOLDER,
+            "Sequence": 1, "TicketCount": 2, "Fee": "12",
+        });
+        assert_eq!(
+            engine.apply(&create, &mut ledger, &rules, &fees).unwrap(),
+            TransactionResult::TesSuccess
+        );
+
+        let read_account = |ledger: &Ledger| {
+            rxrpl_ledger::sle_codec::decode_state(ledger.get_state(&account_key).unwrap()).unwrap()
+        };
+        let mut account = read_account(&ledger);
+        assert_eq!(helpers::get_owner_count(&account), 2);
+        helpers::set_balance(&mut account, 12);
+        ledger
+            .put_state(account_key, serde_json::to_vec(&account).unwrap())
+            .unwrap();
+
+        let tx = serde_json::json!({
+            "TransactionType": "MPTokenAuthorize", "Account": HOLDER,
+            "MPTokenIssuanceID": issuance_id_hex(&issuance_key),
+            "Sequence": 0, "TicketSequence": 2, "Fee": "12",
+        });
+        assert_eq!(
+            engine.apply(&tx, &mut ledger, &rules, &fees).unwrap(),
+            TransactionResult::TesSuccess
+        );
+        assert!(!ledger.has_state(&keylet::ticket(&holder, 2)));
+        assert!(ledger.has_state(&keylet::ticket(&holder, 3)));
+        assert!(ledger.has_state(&keylet::mptoken(issuance_key.as_bytes(), &holder)));
+        let account = read_account(&ledger);
+        assert_eq!(helpers::get_owner_count(&account), 2);
+        assert_eq!(helpers::get_sequence(&account), 4);
     }
 
     #[test]
@@ -590,7 +698,7 @@ mod tests {
         };
         assert_eq!(
             MPTokenAuthorizeTransactor.preclaim(&ctx),
-            Err(TransactionResult::TecNoPermission)
+            Err(TransactionResult::TecHasObligations)
         );
     }
 
@@ -601,7 +709,7 @@ mod tests {
             "Account": HOLDER,
             "Fee": "12",
         });
-        let rules = Rules::new();
+        let rules = Rules::from_enabled([feature_id("MPTokensV1")]);
         let fees = FeeSettings::default();
         let ctx = PreflightContext {
             tx: &tx,

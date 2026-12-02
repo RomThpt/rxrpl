@@ -1,0 +1,43 @@
+{
+  "ledger": 105517405,
+  "txid": "FEF7F11EAAD999CD6A414C59435290341F56C4187B95CD3F6C44D4F73BB75D13",
+  "tx": {
+    "TransactionType": "AccountSet",
+    "Flags": 1048576,
+    "Sequence": 105517398,
+    "LastLedgerSequence": 105517423,
+    "SetFlag": 8,
+    "Fee": "12",
+    "SigningPubKey": "EDE1E226BF08BACFCA78BBB636A11D04518105202E73CEC52F5AF271B5E5EBC709",
+    "TxnSignature": "EDDC216460AA12A09F971BFE8A1E8DAF734C84EAE322F4C9DB0FFD148221BEDABCEF998F61671325325270DD93DF6E0711188AB7F5FC4F86EA9B6A64E6E0B004",
+    "Domain": "77346B687865786F637073676C62396C636D69782E746F6D6C2E66697273746C65646765722E6E6574",
+    "Account": "rssRs5rQ27sme3XYKuSiFrVhwThpiN3uph"
+  },
+  "oracle_meta": {
+    "TransactionIndex": 41,
+    "AffectedNodes": [
+      {
+        "ModifiedNode": {
+          "LedgerEntryType": "AccountRoot",
+          "PreviousTxnLgrSeq": 105517402,
+          "PreviousTxnID": "AF4BA4CE3868A6757C9E047616462E18EDF2815CFE7846EC1AF737F1DB7C5CFC",
+          "LedgerIndex": "C45F5BA8A25F7DC7C16E700BAEE940ED6429F342BCEABC89E33D44A2742447A0",
+          "PreviousFields": {
+            "Flags": 0,
+            "Sequence": 105517398,
+            "Balance": "15000002"
+          },
+          "FinalFields": {
+            "Flags": 8912896,
+            "Sequence": 105517399,
+            "OwnerCount": 0,
+            "Balance": "14999990",
+            "Domain": "77346B687865786F637073676C62396C636D69782E746F6D6C2E66697273746C65646765722E6E6574",
+            "Account": "rssRs5rQ27sme3XYKuSiFrVhwThpiN3uph"
+          }
+        }
+      }
+    ],
+    "TransactionResult": "tesSUCCESS"
+  }
+}

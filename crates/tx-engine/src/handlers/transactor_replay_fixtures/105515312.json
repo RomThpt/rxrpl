@@ -1,0 +1,49 @@
+{
+  "ledger": 105515312,
+  "txid": "213E14A69EAE34A5CD036A9D9A70CBB66ECF661113B755FED4EBCF93FEE16EB8",
+  "tx": {
+    "TransactionType": "MPTokenAuthorize",
+    "SourceTag": 42697468,
+    "Sequence": 105493166,
+    "LastLedgerSequence": 105515330,
+    "Fee": "12",
+    "SigningPubKey": "02A2092EC6EF8C8046FA112C7692CA4551A1F4E7CD5EF169CB568963F80C7B019E",
+    "TxnSignature": "3044022029BED194321A730CE38BBC54710D425822D7B788C3C9C2AF0C76E5A13B26C1C6022021EDCB7766F9C048A2F041159A7CB2C424F1EDFC431ED476713999DFE78A3F42",
+    "Account": "rKRQCkc9XWuCgYSY2nF5Hxhz6kTknZFz72",
+    "Memos": [
+      {
+        "Memo": {
+          "MemoData": "626974686F6D702E636F6D"
+        }
+      }
+    ],
+    "MPTokenIssuanceID": "063F0B532C28B1B9B5305AB5316904C14A5BB2DA09B430FE"
+  },
+  "oracle_meta": {
+    "TransactionIndex": 51,
+    "AffectedNodes": [
+      {
+        "ModifiedNode": {
+          "LedgerEntryType": "AccountRoot",
+          "PreviousTxnLgrSeq": 105514952,
+          "PreviousTxnID": "42998456C1CF3107242B0C3B1FD889B273ED09A78FE518A081312B9903F3833B",
+          "LedgerIndex": "4F7BD5245988DED9FEA0A22211B8C4373AF48B5F416374F343C80051EC04359C",
+          "PreviousFields": {
+            "Sequence": 105493166,
+            "Balance": "1366318"
+          },
+          "FinalFields": {
+            "Flags": 16777216,
+            "Sequence": 105493167,
+            "OwnerCount": 2,
+            "EmailHash": "522E730E1D500171311EB090F3793E4C",
+            "Balance": "1366306",
+            "Domain": "626974686F6D702E636F6D",
+            "Account": "rKRQCkc9XWuCgYSY2nF5Hxhz6kTknZFz72"
+          }
+        }
+      }
+    ],
+    "TransactionResult": "tecINSUFFICIENT_RESERVE"
+  }
+}
