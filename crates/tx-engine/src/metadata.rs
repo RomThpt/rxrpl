@@ -338,7 +338,12 @@ impl TxMeta {
                             fin.get("Account").and_then(serde_json::Value::as_str),
                             &nodes,
                         );
-                    let explicit_modify = self.force_final_fields == Some(n.key);
+                    // SignerList modifications come from replacing the SLE.
+                    // Its fresh thread makes it unequal before threadItem,
+                    // even when the signer settings and directory page match.
+                    let replaced_signer_list = n.ledger_entry_type == "SignerList";
+                    let explicit_modify =
+                        self.force_final_fields == Some(n.key) || replaced_signer_list;
                     if !is_threading_only(&prev, &fin) || trust_delete_owner || explicit_modify {
                         let finals = section_fields(&fin, SMD_ALWAYS | SMD_CHANGE_NEW, false);
                         if !finals.is_empty() {
@@ -347,7 +352,7 @@ impl TxMeta {
                         let prevs = changed_previous_fields(&prev, &fin);
                         if !prevs.is_empty() {
                             inner.insert("PreviousFields".into(), prevs.into());
-                        } else if has_added_field(&prev, &fin) {
+                        } else if !replaced_signer_list && has_added_field(&prev, &fin) {
                             // rippled still emits an (empty) PreviousFields when the
                             // node's only metadata-eligible changes are additions of
                             // fields that were previously at their default (absent)
