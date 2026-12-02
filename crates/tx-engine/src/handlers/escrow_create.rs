@@ -1,6 +1,12 @@
+use rxrpl_amendment::feature::feature_id;
 use rxrpl_codec::address::classic::decode_account_id;
+use rxrpl_protocol::flags::account_root::LSF_REQUIRE_DEST_TAG;
 use rxrpl_protocol::{TransactionResult, keylet};
+use serde_json::{Value, json};
 
+use super::escrow::{
+    self, IouAmount, PARITY_RATE, is_pseudo_account, read_entry, token_escrow, update_entry,
+};
 use crate::helpers;
 use crate::owner_dir::add_to_owner_dir;
 use crate::transactor::{ApplyContext, PreclaimContext, PreflightContext, Transactor};
@@ -9,192 +15,160 @@ pub struct EscrowCreateTransactor;
 
 impl Transactor for EscrowCreateTransactor {
     fn preflight(&self, ctx: &PreflightContext<'_>) -> Result<(), TransactionResult> {
-        // Amount must be positive XRP
-        let amount = helpers::get_xrp_amount(ctx.tx).ok_or(TransactionResult::TemBadAmount)?;
-        if amount == 0 {
-            return Err(TransactionResult::TemBadAmount);
+        match helpers::get_xrp_amount(ctx.tx) {
+            Some(0) => return Err(TransactionResult::TemBadAmount),
+            Some(_) => (),
+            None if token_escrow(ctx.rules) => {
+                IouAmount::parse(ctx.tx)?;
+            }
+            None => return Err(TransactionResult::TemBadAmount),
         }
-
-        // Destination must be present
         helpers::get_destination(ctx.tx)?;
 
-        // Must have at least FinishAfter or Condition
-        let has_finish_after = helpers::get_u32_field(ctx.tx, "FinishAfter").is_some();
-        let has_condition = helpers::get_str_field(ctx.tx, "Condition").is_some();
-        if !has_finish_after && !has_condition {
+        let cancel = helpers::get_u32_field(ctx.tx, "CancelAfter");
+        let finish = helpers::get_u32_field(ctx.tx, "FinishAfter");
+        if cancel.is_none() && finish.is_none()
+            || matches!((cancel, finish), (Some(cancel), Some(finish)) if cancel <= finish)
+        {
+            return Err(TransactionResult::TemBadExpiration);
+        }
+        if finish.is_none() && ctx.tx.get("Condition").is_none() {
             return Err(TransactionResult::TemMalformed);
         }
-
-        // If both CancelAfter and FinishAfter, CancelAfter must be > FinishAfter
-        if let (Some(cancel), Some(finish)) = (
-            helpers::get_u32_field(ctx.tx, "CancelAfter"),
-            helpers::get_u32_field(ctx.tx, "FinishAfter"),
-        ) {
-            if cancel <= finish {
-                return Err(TransactionResult::TemBadExpiration);
-            }
+        if let Some(condition) = ctx.tx.get("Condition")
+            && !condition.as_str().is_some_and(escrow::valid_condition)
+        {
+            return Err(TransactionResult::TemMalformed);
         }
-
         Ok(())
     }
 
     fn preclaim(&self, ctx: &PreclaimContext<'_>) -> Result<(), TransactionResult> {
-        let account_str = helpers::get_account(ctx.tx)?;
-        // The funded / reserve check lives in `apply` so its tec is CLAIMED (fee +
-        // sequence charged), matching rippled's EscrowCreate::doApply. rippled has
-        // no funds check in preclaim; only confirm the sender exists here.
-        helpers::read_account_by_address(ctx.view, account_str)?;
-
-        // RequireDestTag enforcement on destination.
-        let destination_str = helpers::get_destination(ctx.tx)?;
-        if let Ok((_, dst_account)) = helpers::read_account_by_address(ctx.view, destination_str) {
-            const LSF_REQUIRE_DEST_TAG: u32 = 0x00020000;
-            let dst_flags = dst_account
-                .get("Flags")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0) as u32;
-            if dst_flags & LSF_REQUIRE_DEST_TAG != 0
-                && helpers::get_u32_field(ctx.tx, "DestinationTag").is_none()
-            {
-                return Err(TransactionResult::TecDstTagNeeded);
-            }
+        let destination = helpers::get_destination(ctx.tx)?;
+        let dest =
+            decode_account_id(destination).map_err(|_| TransactionResult::TemInvalidAccountId)?;
+        let dest_account =
+            read_entry(ctx.view, &keylet::account(&dest))?.ok_or(TransactionResult::TecNoDst)?;
+        if is_pseudo_account(&dest_account) {
+            return Err(TransactionResult::TecNoPermission);
         }
 
+        if helpers::get_xrp_amount(ctx.tx).is_none() {
+            if !token_escrow(ctx.rules) {
+                return Err(TransactionResult::TemDisabled);
+            }
+            let owner = escrow::account_field(ctx.tx, "Account")?;
+            IouAmount::parse(ctx.tx)?.check_lock(ctx.view, ctx.rules, &owner, &dest)?;
+        }
         Ok(())
     }
 
     fn apply(&self, ctx: &mut ApplyContext<'_>) -> Result<TransactionResult, TransactionResult> {
+        let now = ctx.view.parent_close_time();
+        if ["CancelAfter", "FinishAfter"]
+            .iter()
+            .any(|field| helpers::get_u32_field(ctx.tx, field).is_some_and(|time| now > time))
+        {
+            return Err(TransactionResult::TecNoPermission);
+        }
+
         let account_str = helpers::get_account(ctx.tx)?;
         let destination_str = helpers::get_destination(ctx.tx)?;
-        let amount = helpers::get_xrp_amount(ctx.tx).ok_or(TransactionResult::TemBadAmount)?;
-
         let src_id =
             decode_account_id(account_str).map_err(|_| TransactionResult::TemInvalidAccountId)?;
-
-        // Read and update source account
         let src_key = keylet::account(&src_id);
-        let src_bytes = ctx
-            .view
-            .read(&src_key)
-            .ok_or(TransactionResult::TerNoAccount)?;
-        let mut src_account: serde_json::Value =
-            serde_json::from_slice(&src_bytes).map_err(|_| TransactionResult::TefInternal)?;
+        let mut src_account =
+            read_entry(ctx.view, &src_key)?.ok_or(TransactionResult::TefInternal)?;
 
-        // Funded / reserve check (rippled EscrowCreate::doApply): the new Escrow
-        // both locks `amount` XRP and adds one owned object, so the creator's
-        // spendable balance must cover accountReserve(OwnerCount + 1) for the new
-        // object PLUS the locked amount. rippled reads sfBalance — already reduced
-        // by the fee in Transactor::apply — and returns tecINSUFFICIENT_RESERVE
-        // when it can't cover the reserve, else tecUNFUNDED when it can't also
-        // cover the amount. Both are CLAIMED tecs (fee + sequence charged, no
-        // escrow); the engine consumed the fee centrally before apply, so
-        // get_balance here is rippled's post-fee `balance`.
         let reserve = ctx
             .fees
             .account_reserve(helpers::get_owner_count(&src_account) + 1);
-        let post_fee_balance = helpers::get_balance(&src_account);
-        if post_fee_balance < reserve {
+        let balance = helpers::get_balance(&src_account);
+        if balance < reserve {
             return Err(TransactionResult::TecInsufficientReserve);
         }
-        if post_fee_balance < reserve.saturating_add(amount) {
+        let drops = helpers::get_xrp_amount(ctx.tx);
+        if drops.is_some_and(|drops| balance - reserve < drops) {
             return Err(TransactionResult::TecUnfunded);
         }
 
-        let src_balance = helpers::get_balance(&src_account);
-        helpers::set_balance(
-            &mut src_account,
-            src_balance
-                .checked_sub(amount)
-                .ok_or(TransactionResult::TecUnfundedPayment)?,
-        );
-        helpers::adjust_owner_count(&mut src_account, 1);
-
-        let src_data =
-            serde_json::to_vec(&src_account).map_err(|_| TransactionResult::TefInternal)?;
-        ctx.view
-            .update(src_key, src_data)
-            .map_err(|_| TransactionResult::TefInternal)?;
-
-        // Create Escrow ledger entry. The Escrow's keylet/Sequence is the TX
-        // seq-proxy value (the engine already consumed the sender's
-        // Sequence/Ticket centrally).
-        let tx_seq = helpers::tx_seq_proxy_value(ctx.tx);
-        let escrow_key = keylet::escrow(&src_id, tx_seq);
-
         let dst_id = decode_account_id(destination_str)
             .map_err(|_| TransactionResult::TemInvalidAccountId)?;
+        let dst_key = keylet::account(&dst_id);
+        let dest_account = read_entry(ctx.view, &dst_key)?.ok_or(TransactionResult::TecNoDst)?;
+        if helpers::get_flags(&dest_account) & LSF_REQUIRE_DEST_TAG != 0
+            && helpers::get_u32_field(ctx.tx, "DestinationTag").is_none()
+        {
+            return Err(TransactionResult::TecDstTagNeeded);
+        }
 
-        // Link the escrow into the creator's owner directory (the resulting page
-        // is the SoeRequired sfOwnerNode) and, when the destination differs from
-        // the creator, into the destination's owner directory (the SoeOptional
-        // sfDestinationNode). Both page hints are serialized onto the SLE; rippled
-        // creates the SLE from the ledger-entry template, so even the default
-        // sfFlags=0 (a SoeRequired common field) is written.
-        let owner_node = add_to_owner_dir(ctx.view, &src_id, &escrow_key)?;
-        let dest_node = if dst_id != src_id {
-            Some(add_to_owner_dir(ctx.view, &dst_id, &escrow_key)?)
+        let iou = if drops.is_none() {
+            Some(IouAmount::parse(ctx.tx)?)
         } else {
             None
         };
-
-        let mut escrow = serde_json::json!({
+        let tx_seq = helpers::tx_seq_proxy_value(ctx.tx);
+        let escrow_key = keylet::escrow(&src_id, tx_seq);
+        let mut entry = json!({
             "LedgerEntryType": "Escrow",
             "Account": account_str,
             "Destination": destination_str,
-            "Amount": amount.to_string(),
-            // Originating tx Sequence; consumed by EscrowFinish/Cancel
-            // via OfferSequence and surfaced through account_objects.
-            "Sequence": tx_seq,
-            // Default sfFlags is serialized (SoeRequired common field).
-            "Flags": 0u32,
-            // Owner-directory page hint (SoeRequired).
-            "OwnerNode": format!("{owner_node:016X}"),
-            // Placeholder filled by the engine's central PreviousTxnID stamping.
+            "Amount": ctx.tx["Amount"],
+            "Flags": 0,
             "PreviousTxnID": "0000000000000000000000000000000000000000000000000000000000000000",
             "PreviousTxnLgrSeq": 0,
         });
-        if let Some(dest_node) = dest_node {
-            escrow["DestinationNode"] = serde_json::Value::String(format!("{dest_node:016X}"));
+        if ctx.rules.enabled(&feature_id("fixIncludeKeyletFields")) {
+            entry["Sequence"] = Value::from(tx_seq);
         }
-
-        if let Some(finish_after) = helpers::get_u32_field(ctx.tx, "FinishAfter") {
-            escrow["FinishAfter"] = serde_json::Value::from(finish_after);
+        for field in [
+            "FinishAfter",
+            "CancelAfter",
+            "Condition",
+            "SourceTag",
+            "DestinationTag",
+        ] {
+            if let Some(value) = ctx.tx.get(field) {
+                entry[field] = value.clone();
+            }
         }
-        if let Some(cancel_after) = helpers::get_u32_field(ctx.tx, "CancelAfter") {
-            escrow["CancelAfter"] = serde_json::Value::from(cancel_after);
-        }
-        if let Some(condition) = helpers::get_str_field(ctx.tx, "Condition") {
-            escrow["Condition"] = serde_json::Value::String(condition.to_string());
-        }
-        if let Some(source_tag) = helpers::get_u32_field(ctx.tx, "SourceTag") {
-            escrow["SourceTag"] = serde_json::Value::from(source_tag);
-        }
-        if let Some(destination_tag) = helpers::get_u32_field(ctx.tx, "DestinationTag") {
-            escrow["DestinationTag"] = serde_json::Value::from(destination_tag);
-        }
-
-        let escrow_data =
-            serde_json::to_vec(&escrow).map_err(|_| TransactionResult::TefInternal)?;
-        ctx.view
-            .insert(escrow_key, escrow_data)
-            .map_err(|_| TransactionResult::TefInternal)?;
-
-        // When the destination differs from the creator, rippled threads the
-        // destination AccountRoot's PreviousTxnID to this transaction (it lands
-        // in the modified set via the destination owner-directory link). Re-touch
-        // it with unchanged bytes so the engine's central PreviousTxnID stamping
-        // records this tx (only PreviousTxnID / PreviousTxnLgrSeq change; balance,
-        // owner count and sequence stay put — the escrow does not count against
-        // the destination's reserve).
-        if dst_id != src_id {
-            let dst_key = keylet::account(&dst_id);
-            if let Some(dst_bytes) = ctx.view.read(&dst_key) {
-                ctx.view
-                    .update(dst_key, dst_bytes)
-                    .map_err(|_| TransactionResult::TefInternal)?;
+        if let Some(iou) = &iou {
+            let rate = iou.current_rate(ctx.view)?;
+            if rate != PARITY_RATE {
+                entry["TransferRate"] = Value::from(rate);
             }
         }
 
+        let page = add_to_owner_dir(ctx.view, &src_id, &escrow_key)?;
+        entry["OwnerNode"] = Value::from(format!("{page:016X}"));
+        if dst_id != src_id {
+            let page = add_to_owner_dir(ctx.view, &dst_id, &escrow_key)?;
+            entry["DestinationNode"] = Value::from(format!("{page:016X}"));
+        }
+        if let Some(iou) = &iou {
+            if iou.issuer != src_id && iou.issuer != dst_id {
+                let page = add_to_owner_dir(ctx.view, &iou.issuer, &escrow_key)?;
+                entry["IssuerNode"] = Value::from(format!("{page:016X}"));
+            }
+        }
+
+        let bytes = serde_json::to_vec(&entry).map_err(|_| TransactionResult::TefInternal)?;
+        ctx.view
+            .insert(escrow_key, bytes)
+            .map_err(|_| TransactionResult::TefInternal)?;
+        if let Some(drops) = drops {
+            helpers::set_balance(&mut src_account, balance - drops);
+            helpers::adjust_owner_count(&mut src_account, 1);
+            update_entry(ctx.view, src_key, &src_account)?;
+        } else if let Some(iou) = &iou {
+            iou.lock(ctx, &src_id)?;
+            escrow::adjust_owner_count(ctx.view, &src_id, 1)?;
+        }
+        // The created escrow threads both its owner and its destination.
+        if dst_id != src_id {
+            let destination = read_entry(ctx.view, &dst_key)?.ok_or(TransactionResult::TecNoDst)?;
+            update_entry(ctx.view, dst_key, &destination)?;
+        }
         Ok(TransactionResult::TesSuccess)
     }
 }
@@ -215,24 +189,26 @@ mod tests {
 
     fn setup_ledger(address: &str, balance: u64) -> Ledger {
         let mut ledger = Ledger::genesis();
-        let account_id = decode_account_id(address).unwrap();
-        let key = keylet::account(&account_id);
-        let account = serde_json::json!({
-            "LedgerEntryType": "AccountRoot",
-            "Account": address,
-            "Balance": balance.to_string(),
-            "Sequence": 1,
-            "OwnerCount": 0,
-            "Flags": 0,
-        });
-        ledger
-            .put_state(key, serde_json::to_vec(&account).unwrap())
-            .unwrap();
+        for (address, balance) in [(address, balance), (DST, 100_000_000)] {
+            let account_id = decode_account_id(address).unwrap();
+            let key = keylet::account(&account_id);
+            let account = serde_json::json!({
+                "LedgerEntryType": "AccountRoot",
+                "Account": address,
+                "Balance": balance.to_string(),
+                "Sequence": 1,
+                "OwnerCount": 0,
+                "Flags": 0,
+            });
+            ledger
+                .put_state(key, serde_json::to_vec(&account).unwrap())
+                .unwrap();
+        }
         ledger
     }
 
     #[test]
-    fn preflight_missing_finish_and_condition() {
+    fn preflight_missing_both_timeouts() {
         let tx = serde_json::json!({
             "TransactionType": "EscrowCreate",
             "Account": SRC,
@@ -249,7 +225,7 @@ mod tests {
         };
         assert_eq!(
             EscrowCreateTransactor.preflight(&ctx),
-            Err(TransactionResult::TemMalformed)
+            Err(TransactionResult::TemBadExpiration)
         );
     }
 

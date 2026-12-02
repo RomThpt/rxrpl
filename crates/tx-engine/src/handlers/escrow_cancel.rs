@@ -1,120 +1,83 @@
-use rxrpl_codec::address::classic::decode_account_id;
+use rxrpl_amendment::feature::feature_id;
 use rxrpl_protocol::{TransactionResult, keylet};
 
+use super::escrow::{
+    IouAmount, PARITY_RATE, account_field, adjust_owner_count, apply_escrow, escrow_key,
+    read_entry, token_escrow, unlink_escrow, unlink_issuer, update_entry,
+};
 use crate::helpers;
-use crate::owner_dir::remove_from_owner_dir_keep_root;
 use crate::transactor::{ApplyContext, PreclaimContext, PreflightContext, Transactor};
 
 pub struct EscrowCancelTransactor;
 
 impl Transactor for EscrowCancelTransactor {
     fn preflight(&self, ctx: &PreflightContext<'_>) -> Result<(), TransactionResult> {
-        helpers::get_str_field(ctx.tx, "Owner").ok_or(TransactionResult::TemMalformed)?;
-        helpers::get_u32_field(ctx.tx, "OfferSequence").ok_or(TransactionResult::TemMalformed)?;
+        escrow_key(ctx.tx)?;
         Ok(())
     }
 
     fn preclaim(&self, ctx: &PreclaimContext<'_>) -> Result<(), TransactionResult> {
-        let owner_str =
-            helpers::get_str_field(ctx.tx, "Owner").ok_or(TransactionResult::TemMalformed)?;
-        let offer_seq = helpers::get_u32_field(ctx.tx, "OfferSequence")
-            .ok_or(TransactionResult::TemMalformed)?;
-
-        let owner_id =
-            decode_account_id(owner_str).map_err(|_| TransactionResult::TemInvalidAccountId)?;
-        let escrow_key = keylet::escrow(&owner_id, offer_seq);
-
-        let escrow_bytes = ctx
-            .view
-            .read(&escrow_key)
-            .ok_or(TransactionResult::TecNoTarget)?;
-        let escrow: serde_json::Value =
-            serde_json::from_slice(&escrow_bytes).map_err(|_| TransactionResult::TefInternal)?;
-
-        // CancelAfter must be set and <= parent_close_time
-        let cancel_after = escrow
-            .get("CancelAfter")
-            .and_then(|v| v.as_u64())
-            .ok_or(TransactionResult::TecNoPermission)?;
-
-        if (ctx.view.parent_close_time() as u64) < cancel_after {
-            return Err(TransactionResult::TecNoPermission);
+        if token_escrow(ctx.rules) {
+            let key = escrow_key(ctx.tx)?;
+            let entry = read_entry(ctx.view, &key)?.ok_or(TransactionResult::TecNoTarget)?;
+            if !entry["Amount"].is_string() {
+                let amount = IouAmount::parse(&entry)?;
+                let owner = account_field(&entry, "Account")?;
+                if owner == amount.issuer {
+                    return Err(TransactionResult::TecInternalError);
+                }
+                amount.require_auth(ctx.view, ctx.rules, &owner)?;
+            }
         }
-
         Ok(())
     }
 
     fn apply(&self, ctx: &mut ApplyContext<'_>) -> Result<TransactionResult, TransactionResult> {
-        let owner_str =
-            helpers::get_str_field(ctx.tx, "Owner").ok_or(TransactionResult::TemMalformed)?;
-        let offer_seq = helpers::get_u32_field(ctx.tx, "OfferSequence")
-            .ok_or(TransactionResult::TemMalformed)?;
+        let (key, entry) = apply_escrow(ctx)?;
+        let cancel_after = helpers::get_u32_field(&entry, "CancelAfter")
+            .ok_or(TransactionResult::TecNoPermission)?;
+        if ctx.view.parent_close_time() <= cancel_after {
+            return Err(TransactionResult::TecNoPermission);
+        }
+        let owner = account_field(&entry, "Account")?;
+        let dest = account_field(&entry, "Destination")?;
+        unlink_escrow(ctx.view, &key, &entry, &owner, &dest)?;
 
-        let owner_id =
-            decode_account_id(owner_str).map_err(|_| TransactionResult::TemInvalidAccountId)?;
-        let escrow_key = keylet::escrow(&owner_id, offer_seq);
+        let recycle_reserve = ctx.rules.enabled(&feature_id("fixCleanup3_4_0"));
+        if recycle_reserve {
+            adjust_owner_count(ctx.view, &owner, -1)?;
+        }
 
-        let escrow_bytes = ctx
-            .view
-            .read(&escrow_key)
-            .ok_or(TransactionResult::TecNoTarget)?;
-        let escrow: serde_json::Value =
-            serde_json::from_slice(&escrow_bytes).map_err(|_| TransactionResult::TefInternal)?;
-
-        let amount: u64 = escrow["Amount"]
-            .as_str()
-            .and_then(|s| s.parse().ok())
-            .ok_or(TransactionResult::TefInternal)?;
-
-        // Credit source (owner) with the escrowed amount
-        let owner_key = keylet::account(&owner_id);
-        let owner_bytes = ctx
-            .view
-            .read(&owner_key)
-            .ok_or(TransactionResult::TerNoAccount)?;
-        let mut owner_account: serde_json::Value =
-            serde_json::from_slice(&owner_bytes).map_err(|_| TransactionResult::TefInternal)?;
-
-        let owner_balance = helpers::get_balance(&owner_account);
-        helpers::set_balance(&mut owner_account, owner_balance + amount);
-        helpers::adjust_owner_count(&mut owner_account, -1);
-
-        // The canceler's Sequence/Ticket (and fee) are consumed centrally by the
-        // engine (parent sandbox) before doApply — whether or not the canceler is
-        // the escrow owner.
-        let owner_data =
-            serde_json::to_vec(&owner_account).map_err(|_| TransactionResult::TefInternal)?;
-        ctx.view
-            .update(owner_key, owner_data)
-            .map_err(|_| TransactionResult::TefInternal)?;
-
-        // Unlink escrow from the owner directory (keeping an emptied root), and
-        // — when the destination differs from the owner — from the destination
-        // directory too, then delete it.
-        remove_from_owner_dir_keep_root(ctx.view, &owner_id, &escrow_key)?;
-        let destination = escrow
-            .get("Destination")
-            .and_then(|v| v.as_str())
-            .and_then(|d| decode_account_id(d).ok());
-        if let Some(dst_id) = destination {
-            if dst_id != owner_id {
-                remove_from_owner_dir_keep_root(ctx.view, &dst_id, &escrow_key)?;
+        if let Some(drops) = helpers::get_xrp_amount(&entry) {
+            let owner_key = keylet::account(&owner);
+            let mut account =
+                read_entry(ctx.view, &owner_key)?.ok_or(TransactionResult::TefInternal)?;
+            let balance = helpers::get_balance(&account);
+            helpers::set_balance(&mut account, balance + drops);
+            update_entry(ctx.view, owner_key, &account)?;
+        } else {
+            if !token_escrow(ctx.rules) {
+                return Err(TransactionResult::TemDisabled);
             }
+            let amount = IouAmount::parse(&entry)?;
+            amount.unlock(ctx, PARITY_RATE, &owner, &owner, true)?;
+            unlink_issuer(ctx.view, &key, &entry, &amount.issuer)?;
+        }
+
+        if !recycle_reserve {
+            adjust_owner_count(ctx.view, &owner, -1)?;
         }
         ctx.view
-            .erase(&escrow_key)
+            .erase(&key)
             .map_err(|_| TransactionResult::TefInternal)?;
 
         // ApplyStateTable::threadOwners threads the deleted escrow's Destination
         // independently of DestinationNode and skips a missing AccountRoot.
-        // Stage its current bytes so the engine records the transaction thread.
-        if let Some(dst_id) = destination {
-            let dst_key = keylet::account(&dst_id);
-            if let Some(dst_bytes) = ctx.view.read(&dst_key) {
-                ctx.view
-                    .update(dst_key, dst_bytes)
-                    .map_err(|_| TransactionResult::TefInternal)?;
-            }
+        let dest_key = keylet::account(&dest);
+        if let Some(dest_bytes) = ctx.view.read(&dest_key) {
+            ctx.view
+                .update(dest_key, dest_bytes)
+                .map_err(|_| TransactionResult::TefInternal)?;
         }
 
         Ok(TransactionResult::TesSuccess)
@@ -131,7 +94,7 @@ mod tests {
     use crate::view::sandbox::Sandbox;
     use crate::{TransactorRegistry, TxEngine};
     use rxrpl_amendment::Rules;
-    use rxrpl_amendment::feature::feature_id;
+    use rxrpl_codec::address::classic::decode_account_id;
     use rxrpl_codec::binary::{decode_tx_leaf, encode};
     use rxrpl_ledger::Ledger;
     use rxrpl_ledger::sle_codec::decode_state;

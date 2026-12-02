@@ -592,14 +592,23 @@ impl TxEngine {
                 Ok(result) | Err(result) if result.is_claimed() => {
                     let expired_nft_offers = tx_type == TransactionType::NFTokenAcceptOffer
                         && result == TransactionResult::TecExpired;
+                    let expired_escrow_credentials = tx_type == TransactionType::EscrowFinish
+                        && result == TransactionResult::TecExpired;
                     // Handler `Ok(tec)` (e.g. OfferCreate tecUNFUNDED_OFFER) must
                     // not merge doApply mutations or consume Sequence under
                     // tapRETRY. 30000015: claiming unfunded seq 12484071 on pass
                     // 0 let 08A0101C cancel offer 17043C3E before 512120C8 took it.
-                    if tap_retry && result.is_retryable_tec() && !expired_nft_offers {
+                    if tap_retry
+                        && result.is_retryable_tec()
+                        && !expired_nft_offers
+                        && !expired_escrow_credentials
+                    {
                         return Ok(result);
                     }
-                    if tx_type == TransactionType::OfferCreate || expired_nft_offers {
+                    if expired_escrow_credentials {
+                        // EscrowFinish checks credentials before changing the escrow.
+                        sandbox.merge_child_changes(child_changes);
+                    } else if tx_type == TransactionType::OfferCreate || expired_nft_offers {
                         retain_permanent_offer_deletions(
                             tx,
                             &mut sandbox,
@@ -673,15 +682,39 @@ impl TxEngine {
             // AccountRoot as modified before entering RippleCalc. If a later
             // trustDelete only rethreads that account, rippled still includes
             // its FinalFields (105500241 7D0047C4).
-            let force_final_fields =
-                if tx.get("TransactionType").and_then(Value::as_str) == Some("Payment") {
-                    helpers::get_destination(tx)
-                        .ok()
-                        .and_then(|account| decode_account_id(account).ok())
-                        .map(|account| keylet::account(&account))
-                } else {
-                    None
-                };
+            let force_final_fields = match tx_type {
+                TransactionType::Payment => helpers::get_destination(tx)
+                    .ok()
+                    .and_then(|account| decode_account_id(account).ok())
+                    .map(|account| keylet::account(&account)),
+                TransactionType::EscrowFinish => {
+                    // ApplyStateTable walks keys in order. An unchanged but
+                    // explicitly updated destination gets FinalFields if the
+                    // escrow (or a removed line) has already threaded it.
+                    changes.deletes.iter().find_map(|(escrow_key, data)| {
+                        let entry: Value = serde_json::from_slice(data).ok()?;
+                        if entry["LedgerEntryType"] != "Escrow" {
+                            return None;
+                        }
+                        let destination = entry["Destination"].as_str()?;
+                        let dest_key = keylet::account(&decode_account_id(destination).ok()?);
+                        (*escrow_key < dest_key
+                            || changes.deletes.iter().any(|(key, data)| {
+                                if *key >= dest_key {
+                                    return false;
+                                }
+                                serde_json::from_slice::<Value>(data).is_ok_and(|line| {
+                                    line["LedgerEntryType"] == "RippleState"
+                                        && ["LowLimit", "HighLimit"].iter().any(|field| {
+                                            line[field]["issuer"].as_str() == Some(destination)
+                                        })
+                                })
+                            }))
+                        .then_some(dest_key)
+                    })
+                }
+                _ => None,
+            };
             let meta = changes.build_metadata(
                 ledger.tx_count(),
                 result.code(),

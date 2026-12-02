@@ -1,5 +1,6 @@
 use crate::invariants::InvariantCheck;
 use crate::view::sandbox::SandboxChanges;
+use rxrpl_amount::IOUAmount;
 use serde_json::Value;
 
 /// Maximum XRP supply in drops.
@@ -7,7 +8,8 @@ const MAX_XRP_DROPS: u64 = 100_000_000_000_000_000;
 
 /// Invariant: Escrow entries must have a positive amount within valid range.
 ///
-/// Every Escrow created or modified must have Amount > 0 and Amount <= MAX_XRP_DROPS.
+/// Every Escrow created or modified must have a positive amount. XRP is capped
+/// by the total drops supply, while issued currencies use the IOU range.
 pub struct NoZeroEscrow;
 
 impl InvariantCheck for NoZeroEscrow {
@@ -25,6 +27,18 @@ impl InvariantCheck for NoZeroEscrow {
         for (key, data) in changes.inserts.iter().chain(changes.updates.iter()) {
             if let Ok(obj) = serde_json::from_slice::<Value>(data) {
                 if obj.get("LedgerEntryType").and_then(|v| v.as_str()) != Some("Escrow") {
+                    continue;
+                }
+
+                if let Some((currency, _, value)) = crate::helpers::get_iou_amount(&obj) {
+                    let currency = crate::helpers::currency_to_bytes(currency);
+                    if currency == [0; 20]
+                        || currency == crate::helpers::currency_to_bytes("XRP")
+                        || !IOUAmount::from_decimal_string(value)
+                            .is_ok_and(|amount| amount > IOUAmount::ZERO)
+                    {
+                        return Err(format!("Escrow at {key} has invalid IOU Amount"));
+                    }
                     continue;
                 }
 

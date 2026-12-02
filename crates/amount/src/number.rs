@@ -519,9 +519,14 @@ impl Number {
     /// honouring the active rounding mode — matching rippled's `toSTAmount`,
     /// whose 18→16 reduction goes through `Number` under the same mode guard.
     pub fn to_iou(&self) -> crate::iou::IOUAmount {
+        self.try_to_iou().unwrap_or(crate::iou::IOUAmount::ZERO)
+    }
+
+    /// Convert to an IOU amount and report overflow.
+    pub fn try_to_iou(&self) -> Result<crate::iou::IOUAmount, crate::AmountError> {
         use crate::iou::IOUAmount;
         if self.is_zero() {
-            return IOUAmount::ZERO;
+            return Ok(IOUAmount::ZERO);
         }
         const IOU_MAX: u128 = 9_999_999_999_999_999; // 10^16 - 1
         let mut m = self.mantissa as u128;
@@ -550,7 +555,7 @@ impl Number {
                 e += 1;
             }
         }
-        IOUAmount::from_parts(m as u64, e, self.negative).unwrap_or(IOUAmount::ZERO)
+        IOUAmount::from_parts(m as u64, e, self.negative)
     }
 
     /// Convert to an `i64` matching rippled's `Number::operator rep()`:

@@ -1,3 +1,4 @@
+use super::escrow::{LSF_ALLOW_TRUST_LINE_LOCKING, token_escrow};
 use rxrpl_codec::address::classic::decode_account_id;
 use rxrpl_protocol::TransactionResult;
 use rxrpl_protocol::keylet;
@@ -21,6 +22,7 @@ const ASF_DISALLOW_INCOMING_CHECK: u32 = 13;
 const ASF_DISALLOW_INCOMING_PAY_CHAN: u32 = 14;
 const ASF_DISALLOW_INCOMING_TRUSTLINE: u32 = 15;
 const ASF_ALLOW_TRUST_LINE_CLAWBACK: u32 = 16;
+const ASF_ALLOW_TRUST_LINE_LOCKING: u32 = 17;
 
 /// Ledger flags corresponding to account set flags.
 const LSF_REQUIRE_DEST_TAG: u32 = 0x00020000;
@@ -37,7 +39,7 @@ const LSF_DISALLOW_INCOMING_PAY_CHAN: u32 = 0x10000000;
 const LSF_DISALLOW_INCOMING_TRUSTLINE: u32 = 0x20000000;
 const LSF_ALLOW_TRUST_LINE_CLAWBACK: u32 = 0x80000000;
 
-fn asf_to_lsf(asf: u32) -> Option<u32> {
+fn asf_to_lsf(asf: u32, allow_token_escrow: bool) -> Option<u32> {
     match asf {
         ASF_REQUIRE_DEST => Some(LSF_REQUIRE_DEST_TAG),
         ASF_REQUIRE_AUTH => Some(LSF_REQUIRE_AUTH),
@@ -52,6 +54,7 @@ fn asf_to_lsf(asf: u32) -> Option<u32> {
         ASF_DISALLOW_INCOMING_PAY_CHAN => Some(LSF_DISALLOW_INCOMING_PAY_CHAN),
         ASF_DISALLOW_INCOMING_TRUSTLINE => Some(LSF_DISALLOW_INCOMING_TRUSTLINE),
         ASF_ALLOW_TRUST_LINE_CLAWBACK => Some(LSF_ALLOW_TRUST_LINE_CLAWBACK),
+        ASF_ALLOW_TRUST_LINE_LOCKING if allow_token_escrow => Some(LSF_ALLOW_TRUST_LINE_LOCKING),
         _ => None,
     }
 }
@@ -150,7 +153,7 @@ impl Transactor for AccountSetTransactor {
             .and_then(|v| v.as_u64())
             .map(|v| v as u32)
         {
-            if let Some(lsf) = asf_to_lsf(asf) {
+            if let Some(lsf) = asf_to_lsf(asf, token_escrow(ctx.rules)) {
                 flags |= lsf;
             }
         }
@@ -162,7 +165,7 @@ impl Transactor for AccountSetTransactor {
             .and_then(|v| v.as_u64())
             .map(|v| v as u32)
         {
-            if let Some(lsf) = asf_to_lsf(asf) {
+            if let Some(lsf) = asf_to_lsf(asf, token_escrow(ctx.rules)) {
                 flags &= !lsf;
             }
         }
