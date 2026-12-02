@@ -1,11 +1,149 @@
-use rxrpl_codec::address::classic::decode_account_id;
-use rxrpl_primitives::Hash256;
+use rxrpl_amendment::feature_id;
+use rxrpl_amount::IOUAmount;
+use rxrpl_amount::iou::{MAX_EXPONENT, MAX_MANTISSA};
+use rxrpl_amount::number::{MantissaScale, MantissaScaleGuard, Number};
+use rxrpl_codec::address::classic::{decode_account_id, encode_account_id};
+use rxrpl_primitives::{AccountId, Hash256};
+use rxrpl_protocol::flags::account_root::{
+    LSF_DEFAULT_RIPPLE, LSF_GLOBAL_FREEZE, LSF_REQUIRE_AUTH, LSF_REQUIRE_DEST_TAG,
+};
 use rxrpl_protocol::{TransactionResult, keylet};
 
-use crate::amount_helpers::{compute_holder_balance, compute_new_iou_balance};
 use crate::helpers;
-use crate::owner_dir::remove_from_owner_dir_page_keep_root;
+use crate::owner_dir::{
+    add_to_owner_dir, remove_from_owner_dir_page, remove_from_owner_dir_page_keep_root,
+};
 use crate::transactor::{ApplyContext, PreclaimContext, PreflightContext, Transactor};
+use crate::view::read_view::ReadView;
+use serde_json::{Value, json};
+
+const QUALITY_ONE: u32 = 1_000_000_000;
+const LSF_DEEP_FREEZE: u32 = 0x0600_0000;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Side {
+    Low,
+    High,
+}
+
+impl Side {
+    fn of(account: &AccountId, peer: &AccountId) -> Self {
+        if account.as_bytes() < peer.as_bytes() {
+            Self::Low
+        } else {
+            Self::High
+        }
+    }
+
+    fn opposite(self) -> Self {
+        match self {
+            Self::Low => Self::High,
+            Self::High => Self::Low,
+        }
+    }
+
+    fn field(self, low: &'static str, high: &'static str) -> &'static str {
+        match self {
+            Self::Low => low,
+            Self::High => high,
+        }
+    }
+
+    fn flag(self, low: u32) -> u32 {
+        low << u32::from(self == Self::High)
+    }
+
+    fn balance(self, line: &Value) -> Result<IOUAmount, TransactionResult> {
+        let balance = iou_value(&line["Balance"]).ok_or(TransactionResult::TefInternal)?;
+        Ok(if self == Self::Low {
+            balance
+        } else {
+            balance.negate()
+        })
+    }
+
+    fn limit(self) -> &'static str {
+        self.field("LowLimit", "HighLimit")
+    }
+
+    fn quality_in(self) -> &'static str {
+        self.field("LowQualityIn", "HighQualityIn")
+    }
+
+    fn quality_out(self) -> &'static str {
+        self.field("LowQualityOut", "HighQualityOut")
+    }
+}
+
+const LSF_LOW_RESERVE: u32 = 0x0001_0000;
+const LSF_LOW_AUTH: u32 = 0x0004_0000;
+const LSF_LOW_NO_RIPPLE: u32 = 0x0010_0000;
+const LSF_LOW_FREEZE: u32 = 0x0040_0000;
+
+struct Issue<'a> {
+    currency: [u8; 20],
+    issuer: AccountId,
+    address: &'a str,
+    code: &'a str,
+}
+
+impl<'a> Issue<'a> {
+    fn parse(value: &'a Value) -> Option<Self> {
+        let code = value["currency"].as_str()?;
+        let currency = helpers::currency_to_bytes(code);
+        let address = value["issuer"].as_str()?;
+        let issuer = decode_account_id(address).ok()?;
+        Some(Self {
+            currency,
+            issuer,
+            address,
+            code,
+        })
+    }
+
+    fn line(&self, holder: &AccountId) -> Hash256 {
+        keylet::trust_line(holder, &self.issuer, &self.currency)
+    }
+
+    fn matches(&self, other: &Self) -> bool {
+        self.currency == other.currency && self.issuer == other.issuer
+    }
+
+    fn amount(&self, issuer: &str, value: &str) -> Value {
+        json!({"currency": self.code, "issuer": issuer, "value": value})
+    }
+}
+
+fn iou_value(amount: &Value) -> Option<IOUAmount> {
+    let value = amount["value"].as_str()?;
+    if !value.contains(['e', 'E']) {
+        return IOUAmount::from_decimal_string(value).ok();
+    }
+    let bytes = rxrpl_codec::binary::encode(&json!({"Amount": amount})).ok()?;
+    let canonical = rxrpl_codec::binary::decode(&bytes).ok()?;
+    IOUAmount::from_decimal_string(canonical["Amount"]["value"].as_str()?).ok()
+}
+
+fn entry(view: &dyn ReadView, key: &Hash256) -> Result<Option<Value>, TransactionResult> {
+    view.read(key)
+        .map(|data| serde_json::from_slice(&data).map_err(|_| TransactionResult::TefInternal))
+        .transpose()
+}
+
+fn update(
+    ctx: &mut ApplyContext<'_>,
+    key: Hash256,
+    value: &Value,
+) -> Result<(), TransactionResult> {
+    let data = serde_json::to_vec(value).map_err(|_| TransactionResult::TefInternal)?;
+    ctx.view
+        .update(key, data)
+        .map_err(|_| TransactionResult::TefInternal)
+}
+
+fn requested(tx: &Value) -> &Value {
+    tx.get("Amount").unwrap_or(&tx["DeliverMin"])
+}
 
 pub struct CheckCashTransactor;
 
@@ -23,7 +161,10 @@ fn parse_check_id(tx: &serde_json::Value) -> Result<Hash256, TransactionResult> 
 impl Transactor for CheckCashTransactor {
     fn preflight(&self, ctx: &PreflightContext<'_>) -> Result<(), TransactionResult> {
         // CheckID must be present
-        parse_check_id(ctx.tx)?;
+        let check_id = parse_check_id(ctx.tx)?;
+        if ctx.rules.enabled(&feature_id("fixCleanup3_3_0")) && check_id.is_zero() {
+            return Err(TransactionResult::TemMalformed);
+        }
 
         // Exactly one of Amount or DeliverMin must be present. Both accept
         // XRP (string) or IOU object.
@@ -32,14 +173,20 @@ impl Transactor for CheckCashTransactor {
         if has_amount == has_deliver_min {
             return Err(TransactionResult::TemMalformed);
         }
-        // Reject Amount/DeliverMin malformed at top level (must be string or object).
-        if let Some(a) = ctx.tx.get("Amount") {
-            if !a.is_string() && !a.is_object() {
+        let value = requested(ctx.tx);
+        if let Some(drops) = value.as_str() {
+            if !matches!(drops.parse::<u64>(), Ok(1..=100_000_000_000_000_000)) {
                 return Err(TransactionResult::TemBadAmount);
             }
-        }
-        if let Some(d) = ctx.tx.get("DeliverMin") {
-            if !d.is_string() && !d.is_object() {
+        } else {
+            if iou_value(value).is_none_or(|amount| amount <= IOUAmount::ZERO) {
+                return Err(TransactionResult::TemBadAmount);
+            }
+            let issue = Issue::parse(value).ok_or(TransactionResult::TemBadAmount)?;
+            if issue.currency == helpers::currency_to_bytes("XRP") {
+                return Err(TransactionResult::TemBadCurrency);
+            }
+            if issue.currency == [0; 20] {
                 return Err(TransactionResult::TemBadAmount);
             }
         }
@@ -66,10 +213,46 @@ impl Transactor for CheckCashTransactor {
             return Err(TransactionResult::TecNoPermission);
         }
 
+        let src = decode_check_account(&check, "Account")?;
+        let dst = decode_check_account(&check, "Destination")?;
+        if src == dst {
+            return Err(TransactionResult::TecInternalError);
+        }
+        let src_account =
+            entry(ctx.view, &keylet::account(&src))?.ok_or(TransactionResult::TecNoEntry)?;
+        let dst_account =
+            entry(ctx.view, &keylet::account(&dst))?.ok_or(TransactionResult::TecNoEntry)?;
+        if helpers::get_flags(&dst_account) & LSF_REQUIRE_DEST_TAG != 0
+            && check.get("DestinationTag").is_none()
+        {
+            return Err(TransactionResult::TecDstTagNeeded);
+        }
+
         // Check must not be expired
         if let Some(expiration) = check.get("Expiration").and_then(|v| v.as_u64()) {
             if (ctx.view.parent_close_time() as u64) >= expiration {
                 return Err(TransactionResult::TecExpired);
+            }
+        }
+
+        let value = requested(ctx.tx);
+        if check["SendMax"].is_object() {
+            preclaim_iou(ctx, &src, &dst, &check["SendMax"], value)?;
+        } else {
+            let maximum = check["SendMax"]
+                .as_str()
+                .and_then(|v| v.parse::<u64>().ok())
+                .ok_or(TransactionResult::TefInternal)?;
+            let requested = value
+                .as_str()
+                .and_then(|v| v.parse::<u64>().ok())
+                .ok_or(TransactionResult::TemMalformed)?;
+            let fees = ctx.view.fees();
+            let available = helpers::get_balance(&src_account)
+                .saturating_sub(fees.account_reserve(helpers::get_owner_count(&src_account)))
+                + fees.reserve_increment;
+            if requested > maximum || requested > available {
+                return Err(TransactionResult::TecPathPartial);
             }
         }
 
@@ -182,160 +365,11 @@ impl Transactor for CheckCashTransactor {
                     .set_delivered_amount(serde_json::Value::String(cash_amount.to_string()));
             }
         } else {
-            // IOU CheckCash: SendMax is {currency, issuer, value}. Amount/DeliverMin
-            // must match the same currency+issuer. Move IOU from check.Account
-            // to tx.Account via their respective trust lines.
-            let send_max_obj = check["SendMax"]
-                .as_object()
-                .ok_or(TransactionResult::TefInternal)?;
-            let currency = send_max_obj
-                .get("currency")
-                .and_then(|v| v.as_str())
-                .ok_or(TransactionResult::TefInternal)?;
-            let issuer = send_max_obj
-                .get("issuer")
-                .and_then(|v| v.as_str())
-                .ok_or(TransactionResult::TefInternal)?;
-            let send_max_value: f64 = send_max_obj
-                .get("value")
-                .and_then(|v| v.as_str())
-                .and_then(|s| s.parse().ok())
-                .ok_or(TransactionResult::TefInternal)?;
-
-            // Derive cash amount from tx Amount or DeliverMin.
-            let amount_obj = if let Some(a) = ctx.tx.get("Amount").and_then(|v| v.as_object()) {
-                a
-            } else if let Some(d) = ctx.tx.get("DeliverMin").and_then(|v| v.as_object()) {
-                d
-            } else {
-                return Err(TransactionResult::TemMalformed);
-            };
-            let amt_currency = amount_obj
-                .get("currency")
-                .and_then(|v| v.as_str())
-                .ok_or(TransactionResult::TemBadAmount)?;
-            let amt_issuer = amount_obj
-                .get("issuer")
-                .and_then(|v| v.as_str())
-                .ok_or(TransactionResult::TemBadAmount)?;
-            if amt_currency != currency || amt_issuer != issuer {
-                return Err(TransactionResult::TemMalformed);
-            }
-            let cash_amount: f64 = amount_obj
-                .get("value")
-                .and_then(|v| v.as_str())
-                .and_then(|s| s.parse().ok())
-                .ok_or(TransactionResult::TemBadAmount)?;
-
-            let issuer_id =
-                decode_account_id(issuer).map_err(|_| TransactionResult::TemInvalidAccountId)?;
-            let cur_bytes = helpers::currency_to_bytes(currency);
-
-            // If the issuer has a TransferRate set and is not party to this
-            // transfer, source debits cash_amount * rate to cover the fee
-            // while destination receives cash_amount. SendMax must cover the
-            // grossed-up source debit.
-            let issuer_key = keylet::account(&issuer_id);
-            let transfer_rate_raw = ctx
-                .view
-                .read(&issuer_key)
-                .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
-                .and_then(|acct| acct.get("TransferRate").and_then(|v| v.as_u64()));
-            let issuer_is_party = issuer_id == check_src_id || issuer_id == account_id;
-            let rate_multiplier = match transfer_rate_raw {
-                Some(r) if r > 1_000_000_000 && !issuer_is_party => r as f64 / 1_000_000_000.0,
-                _ => 1.0,
-            };
-            let src_debit_amount = cash_amount * rate_multiplier;
-            if src_debit_amount > send_max_value {
-                return Err(TransactionResult::TecInsufficientPayment);
-            }
-
-            // Debit check.Account's trust line.
-            let src_trust_key = keylet::trust_line(&check_src_id, &issuer_id, &cur_bytes);
-            let src_trust_bytes = ctx
-                .view
-                .read(&src_trust_key)
-                .ok_or(TransactionResult::TecPathDry)?;
-            let mut src_trust: serde_json::Value = serde_json::from_slice(&src_trust_bytes)
-                .map_err(|_| TransactionResult::TefInternal)?;
-            let src_holder_balance = compute_holder_balance(&src_trust, &issuer_id, &check_src_id);
-            if src_holder_balance < src_debit_amount {
-                return Err(TransactionResult::TecPathPartial);
-            }
-            let new_src_value = adjust_iou_balance(
-                &src_trust,
-                &format!("-{}", src_debit_amount),
-                &issuer_id,
-                &check_src_id,
-            )?;
-            src_trust["Balance"]["value"] = serde_json::Value::String(new_src_value);
-            let src_trust_data =
-                serde_json::to_vec(&src_trust).map_err(|_| TransactionResult::TefInternal)?;
-            ctx.view
-                .update(src_trust_key, src_trust_data)
-                .map_err(|_| TransactionResult::TefInternal)?;
-
-            // Flow's source DirectStep removes a drained, default trust line
-            // before CheckCash removes the check. Both released reserves must
-            // be reflected in the same source AccountRoot working copy.
-            let src_acct_bytes = ctx
-                .view
-                .read(&check_src_key)
-                .ok_or(TransactionResult::TerNoAccount)?;
-            let mut src_acct: serde_json::Value = serde_json::from_slice(&src_acct_bytes)
-                .map_err(|_| TransactionResult::TefInternal)?;
-            crate::handlers::trust_set::maybe_delete_drained_trust_line(
-                ctx,
-                &check_src_id,
-                &mut src_acct,
-                &issuer_id,
-                &cur_bytes,
-            )?;
-
-            // Credit tx.Account's trust line.
-            let dst_trust_key = keylet::trust_line(&account_id, &issuer_id, &cur_bytes);
-            let dst_trust_bytes = ctx
-                .view
-                .read(&dst_trust_key)
-                .ok_or(TransactionResult::TecPathDry)?;
-            let mut dst_trust: serde_json::Value = serde_json::from_slice(&dst_trust_bytes)
-                .map_err(|_| TransactionResult::TefInternal)?;
-            let delivered_value = cash_amount.to_string();
-            let new_dst_value =
-                adjust_iou_balance(&dst_trust, &delivered_value, &issuer_id, &account_id)?;
-            dst_trust["Balance"]["value"] = serde_json::Value::String(new_dst_value);
-            let dst_trust_data =
-                serde_json::to_vec(&dst_trust).map_err(|_| TransactionResult::TefInternal)?;
-            ctx.view
-                .update(dst_trust_key, dst_trust_data)
-                .map_err(|_| TransactionResult::TefInternal)?;
-
-            // Bump check src owner count down + tx sender sequence.
-            helpers::adjust_owner_count(&mut src_acct, -1);
-            let src_acct_data =
-                serde_json::to_vec(&src_acct).map_err(|_| TransactionResult::TefInternal)?;
-            ctx.view
-                .update(check_src_key, src_acct_data)
-                .map_err(|_| TransactionResult::TefInternal)?;
-
-            let dst_acct_bytes = ctx
-                .view
-                .read(&account_key)
-                .ok_or(TransactionResult::TerNoAccount)?;
-            let dst_acct: serde_json::Value = serde_json::from_slice(&dst_acct_bytes)
-                .map_err(|_| TransactionResult::TefInternal)?;
-            let dst_acct_data =
-                serde_json::to_vec(&dst_acct).map_err(|_| TransactionResult::TefInternal)?;
-            ctx.view
-                .update(account_key, dst_acct_data)
-                .map_err(|_| TransactionResult::TefInternal)?;
-            // Flow reports the actual IOU output for both Amount and DeliverMin.
-            ctx.view.set_delivered_amount(serde_json::json!({
-                "currency": currency,
-                "issuer": issuer,
-                "value": delivered_value,
-            }));
+            cash_iou(ctx, &check_src_id, &account_id, &check["SendMax"])?;
+            let mut source =
+                entry(ctx.view, &check_src_key)?.ok_or(TransactionResult::TerNoAccount)?;
+            helpers::adjust_owner_count(&mut source, -1);
+            update(ctx, check_src_key, &source)?;
         }
 
         // Unlink the check from both the creator's and the destination's owner
@@ -364,13 +398,582 @@ fn page_hint(check: &serde_json::Value, field: &str) -> u64 {
         .unwrap_or(0)
 }
 
-fn adjust_iou_balance(
-    trust: &serde_json::Value,
-    delta_str: &str,
-    issuer_id: &rxrpl_primitives::AccountId,
-    holder_id: &rxrpl_primitives::AccountId,
-) -> Result<String, TransactionResult> {
-    compute_new_iou_balance(trust, delta_str, issuer_id, holder_id)
+fn decode_check_account(check: &Value, field: &str) -> Result<AccountId, TransactionResult> {
+    check[field]
+        .as_str()
+        .and_then(|address| decode_account_id(address).ok())
+        .ok_or(TransactionResult::TefInternal)
+}
+
+fn frozen(account_flags: u32, line: &Value, issuer_side: Side) -> bool {
+    account_flags & LSF_GLOBAL_FREEZE != 0
+        || helpers::get_flags(line) & issuer_side.flag(LSF_LOW_FREEZE) != 0
+}
+
+fn lp_token_frozen(
+    view: &dyn ReadView,
+    holder: &AccountId,
+    issuer: &Value,
+) -> Result<Option<bool>, TransactionResult> {
+    let Some(amm_id) = issuer["AMMID"].as_str() else {
+        return Ok(Some(false));
+    };
+    let amm_key = amm_id.parse().map_err(|_| TransactionResult::TefInternal)?;
+    let Some(amm) = entry(view, &amm_key)? else {
+        return Ok(None);
+    };
+    for asset in [&amm["Asset"], &amm["Asset2"]] {
+        if let Some(issue) = Issue::parse(asset) {
+            let account = entry(view, &keylet::account(&issue.issuer))?.unwrap_or(Value::Null);
+            let line = entry(view, &issue.line(holder))?.unwrap_or(Value::Null);
+            if frozen(
+                helpers::get_flags(&account),
+                &line,
+                Side::of(&issue.issuer, holder),
+            ) {
+                return Ok(Some(true));
+            }
+        }
+    }
+    Ok(Some(false))
+}
+
+fn preclaim_iou(
+    ctx: &PreclaimContext<'_>,
+    src: &AccountId,
+    dst: &AccountId,
+    maximum: &Value,
+    requested: &Value,
+) -> Result<(), TransactionResult> {
+    let issue = Issue::parse(maximum).ok_or(TransactionResult::TefInternal)?;
+    let requested_issue = Issue::parse(requested).ok_or(TransactionResult::TemMalformed)?;
+    if !issue.matches(&requested_issue) {
+        return Err(TransactionResult::TemMalformed);
+    }
+    let maximum = iou_value(maximum).ok_or(TransactionResult::TefInternal)?;
+    let requested = iou_value(requested).ok_or(TransactionResult::TemBadAmount)?;
+    if requested > maximum {
+        return Err(TransactionResult::TecPathPartial);
+    }
+
+    let issuer = entry(ctx.view, &keylet::account(&issue.issuer))?;
+    let issuer_flags = issuer.as_ref().map(helpers::get_flags).unwrap_or(0);
+    // accountFunds returns the requested amount when the check writer is the issuer.
+    if *src != issue.issuer {
+        let source = entry(ctx.view, &issue.line(src))?.ok_or(TransactionResult::TecPathPartial)?;
+        let side = Side::of(src, &issue.issuer);
+        if frozen(issuer_flags, &source, side.opposite())
+            || helpers::get_flags(&source) & LSF_DEEP_FREEZE != 0
+            || side.balance(&source)? < requested
+        {
+            return Err(TransactionResult::TecPathPartial);
+        }
+        if ctx.rules.enabled(&feature_id("fixFrozenLPTokenTransfer")) {
+            let issuer = issuer.as_ref().ok_or(TransactionResult::TecPathPartial)?;
+            if lp_token_frozen(ctx.view, src, issuer)?.unwrap_or(true) {
+                return Err(TransactionResult::TecPathPartial);
+            }
+        }
+    }
+
+    if *dst != issue.issuer {
+        let dest = entry(ctx.view, &issue.line(dst))?;
+        if dest.is_none() && !ctx.rules.enabled(&feature_id("CheckCashMakesTrustLine")) {
+            return Err(TransactionResult::TecNoLine);
+        }
+        if issuer.is_none() {
+            return Err(TransactionResult::TecNoIssuer);
+        }
+        let issuer_side = Side::of(&issue.issuer, dst);
+        let dest = dest.unwrap_or(Value::Null);
+        if issuer_flags & LSF_REQUIRE_AUTH != 0
+            && helpers::get_flags(&dest) & issuer_side.flag(LSF_LOW_AUTH) == 0
+        {
+            return Err(TransactionResult::TecNoAuth);
+        }
+        if frozen(issuer_flags, &dest, issuer_side) {
+            return Err(TransactionResult::TecFrozen);
+        }
+    }
+    Ok(())
+}
+
+fn create_destination_line(
+    ctx: &mut ApplyContext<'_>,
+    dst: &AccountId,
+    issue: &Issue<'_>,
+    key: Hash256,
+) -> Result<(), TransactionResult> {
+    let dst_key = keylet::account(dst);
+    let mut account = entry(ctx.view, &dst_key)?.ok_or(TransactionResult::TecFailedProcessing)?;
+    let prior_balance = helpers::get_balance(&account).saturating_add(helpers::get_fee(ctx.tx));
+    if prior_balance
+        < ctx
+            .fees
+            .account_reserve(helpers::get_owner_count(&account) + 1)
+    {
+        return Err(TransactionResult::TecNoLineInsuf);
+    }
+
+    let issuer_key = keylet::account(&issue.issuer);
+    let issuer = entry(ctx.view, &issuer_key)?.ok_or(TransactionResult::TecNoTarget)?;
+    let side = Side::of(dst, &issue.issuer);
+    let (low, high) = if side == Side::Low {
+        (dst, &issue.issuer)
+    } else {
+        (&issue.issuer, dst)
+    };
+    let low_node = add_to_owner_dir(ctx.view, low, &key)?;
+    let high_node = add_to_owner_dir(ctx.view, high, &key)?;
+    let mut flags = side.flag(LSF_LOW_RESERVE);
+    if helpers::get_flags(&account) & LSF_DEFAULT_RIPPLE == 0 {
+        flags |= side.flag(LSF_LOW_NO_RIPPLE);
+    }
+    if helpers::get_flags(&issuer) & LSF_DEFAULT_RIPPLE == 0 {
+        flags |= side.opposite().flag(LSF_LOW_NO_RIPPLE);
+    }
+    let line = json!({
+        "LedgerEntryType": "RippleState",
+        "Balance": issue.amount("rrrrrrrrrrrrrrrrrrrrBZbvji", "0"),
+        "LowLimit": issue.amount(&encode_account_id(low), "0"),
+        "HighLimit": issue.amount(&encode_account_id(high), "0"),
+        "LowNode": format!("{low_node:016X}"),
+        "HighNode": format!("{high_node:016X}"),
+        "Flags": flags,
+        "PreviousTxnID": Hash256::ZERO.to_string(),
+        "PreviousTxnLgrSeq": 0
+    });
+    let bytes = serde_json::to_vec(&line).map_err(|_| TransactionResult::TefInternal)?;
+    ctx.view
+        .insert(key, bytes)
+        .map_err(|_| TransactionResult::TefInternal)?;
+    helpers::adjust_owner_count(&mut account, 1);
+    update(ctx, dst_key, &account)?;
+    // Creation threads both owner accounts, including an otherwise unchanged issuer.
+    update(ctx, issuer_key, &issuer)
+}
+
+#[derive(Clone, Copy)]
+struct DirectStep {
+    src: AccountId,
+    dst: AccountId,
+    key: Hash256,
+}
+
+impl DirectStep {
+    fn new(src: &AccountId, dst: &AccountId, currency: &[u8; 20]) -> Self {
+        Self {
+            src: *src,
+            dst: *dst,
+            key: keylet::trust_line(src, dst, currency),
+        }
+    }
+}
+
+struct StepQuote {
+    limit: IOUAmount,
+    out_quality: u32,
+    in_quality: u32,
+}
+
+impl StepQuote {
+    fn reverse(
+        &self,
+        out: IOUAmount,
+    ) -> Result<(IOUAmount, IOUAmount, IOUAmount), TransactionResult> {
+        let transfer = scale(out, QUALITY_ONE, self.in_quality, true)?;
+        if transfer <= self.limit {
+            Ok((
+                scale(transfer, self.out_quality, QUALITY_ONE, true)?,
+                transfer,
+                out,
+            ))
+        } else {
+            let output = scale(self.limit, self.in_quality, QUALITY_ONE, false)?;
+            // StrandFlow re-runs a liquidity-limiting step at its rounded output.
+            let transfer = scale(output, QUALITY_ONE, self.in_quality, true)?.min(self.limit);
+            Ok((
+                scale(transfer, self.out_quality, QUALITY_ONE, true)?,
+                transfer,
+                output,
+            ))
+        }
+    }
+
+    fn forward(&self, input: IOUAmount) -> Result<(IOUAmount, IOUAmount), TransactionResult> {
+        let transfer = scale(input, QUALITY_ONE, self.out_quality, false)?.min(self.limit);
+        let output = scale(transfer, self.in_quality, QUALITY_ONE, false)?;
+        Ok((transfer, output))
+    }
+}
+
+// DirectStep's mulRatio retains fractional digits in the IOU mantissa before
+// normalizing, then adjusts by an ULP in the requested direction if any remain.
+fn scale(
+    amount: IOUAmount,
+    numerator: u32,
+    denominator: u32,
+    round_up: bool,
+) -> Result<IOUAmount, TransactionResult> {
+    if numerator == denominator || amount.is_zero() {
+        return Ok(amount);
+    }
+    let mut product = u128::from(amount.mantissa()) * u128::from(numerator);
+    let mut divisor = u128::from(denominator);
+    let mut exponent = amount.exponent();
+    const MAX_INTERMEDIATE: u128 = 1_000_000_000_000_000_000;
+    while product / divisor > MAX_INTERMEDIATE {
+        divisor *= 10;
+        exponent += 1;
+    }
+    while product % divisor != 0 && product.div_ceil(divisor) <= MAX_INTERMEDIATE / 10 {
+        product *= 10;
+        exponent -= 1;
+    }
+    let quotient = product / divisor;
+    let number = Number::new(false, quotient as u64, exponent);
+    let normalized = number.to_iou();
+    if normalized.is_zero()
+        && !number.is_zero()
+        && number.exponent() + (number.mantissa().ilog10() as i32) > MAX_EXPONENT + 14
+    {
+        return Err(TransactionResult::TefException);
+    }
+    if round_up && product % divisor != 0 {
+        if normalized.is_zero() {
+            return Ok(IOUAmount::MIN_POSITIVE);
+        }
+        return IOUAmount::from_parts(normalized.mantissa() + 1, normalized.exponent(), false)
+            .map_err(|_| TransactionResult::TefException);
+    }
+    Ok(normalized)
+}
+
+fn quality(line: &Value, field: &str) -> u32 {
+    helpers::get_u32_field(line, field)
+        .filter(|q| *q != 0)
+        .unwrap_or(QUALITY_ONE)
+}
+
+fn max_iou() -> IOUAmount {
+    IOUAmount::from_parts(MAX_MANTISSA, MAX_EXPONENT, false).unwrap()
+}
+
+fn add_iou(lhs: IOUAmount, rhs: IOUAmount) -> Result<IOUAmount, TransactionResult> {
+    IOUAmount::add_round(&lhs, &rhs).map_err(|_| TransactionResult::TefException)
+}
+
+fn step_capacity(
+    step: &DirectStep,
+    line: &Value,
+    waiver: Option<(Hash256, Side)>,
+) -> Result<(IOUAmount, bool), TransactionResult> {
+    let sender = Side::of(&step.src, &step.dst);
+    let balance = sender.balance(line)?;
+    if balance > IOUAmount::ZERO {
+        return Ok((balance, true));
+    }
+    let receiver = sender.opposite();
+    let limit = if waiver == Some((step.key, receiver)) {
+        max_iou()
+    } else {
+        iou_value(&line[receiver.limit()]).ok_or(TransactionResult::TefInternal)?
+    };
+    Ok((add_iou(limit, balance)?, false))
+}
+
+fn settle_step(
+    ctx: &mut ApplyContext<'_>,
+    step: &DirectStep,
+    mut line: Value,
+    amount: IOUAmount,
+    waiver: Option<(Hash256, Side)>,
+) -> Result<(), TransactionResult> {
+    let sender = Side::of(&step.src, &step.dst);
+    let before = sender.balance(&line)?;
+    let after = if ctx.rules.enabled(&feature_id("fixUniversalNumber")) {
+        add_iou(before, amount.negate())?
+    } else {
+        IOUAmount::add(&before, &amount.negate()).map_err(|_| TransactionResult::TefException)?
+    };
+    if before == after {
+        return Ok(());
+    }
+    let stored = if sender == Side::Low {
+        after
+    } else {
+        after.negate()
+    };
+    line["Balance"]["value"] = stored.to_decimal_string().into();
+    let flags = helpers::get_flags(&line);
+    let sender_reserve = sender.flag(LSF_LOW_RESERVE);
+    if before > IOUAmount::ZERO && after <= IOUAmount::ZERO && flags & sender_reserve != 0 {
+        let src_key = keylet::account(&step.src);
+        let mut src = entry(ctx.view, &src_key)?.ok_or(TransactionResult::TefInternal)?;
+        let default_no_ripple = helpers::get_flags(&src) & LSF_DEFAULT_RIPPLE == 0;
+        if (flags & sender.flag(LSF_LOW_NO_RIPPLE) != 0) == default_no_ripple
+            && flags & sender.flag(LSF_LOW_FREEZE) == 0
+            && waiver != Some((step.key, sender))
+            && iou_value(&line[sender.limit()]) == Some(IOUAmount::ZERO)
+            && line[sender.quality_in()].as_u64().unwrap_or(0) == 0
+            && line[sender.quality_out()].as_u64().unwrap_or(0) == 0
+        {
+            helpers::adjust_owner_count(&mut src, -1);
+            update(ctx, src_key, &src)?;
+            line["Flags"] = (flags & !sender_reserve).into();
+            if after.is_zero() && flags & sender.opposite().flag(LSF_LOW_RESERVE) == 0 {
+                update(ctx, step.key, &line)?;
+                remove_from_owner_dir_page(
+                    ctx.view,
+                    &step.src,
+                    page_hint(&line, sender.field("LowNode", "HighNode")),
+                    &step.key,
+                )?;
+                remove_from_owner_dir_page(
+                    ctx.view,
+                    &step.dst,
+                    page_hint(&line, sender.field("HighNode", "LowNode")),
+                    &step.key,
+                )?;
+                let peer_key = keylet::account(&step.dst);
+                if let Some(peer) = entry(ctx.view, &peer_key)? {
+                    update(ctx, peer_key, &peer)?;
+                }
+                return ctx
+                    .view
+                    .erase(&step.key)
+                    .map_err(|_| TransactionResult::TefInternal);
+            }
+        }
+    }
+    update(ctx, step.key, &line)
+}
+
+fn cash_iou(
+    ctx: &mut ApplyContext<'_>,
+    src: &AccountId,
+    dst: &AccountId,
+    send_max: &Value,
+) -> Result<(), TransactionResult> {
+    let number_scale = if ctx.rules.enabled(&feature_id("SingleAssetVault"))
+        || ctx.rules.enabled(&feature_id("LendingProtocol"))
+    {
+        MantissaScale::Large
+    } else {
+        MantissaScale::Small
+    };
+    let _number_scale = MantissaScaleGuard::new(number_scale);
+    let issue = Issue::parse(send_max).ok_or(TransactionResult::TefInternal)?;
+    let maximum = iou_value(send_max).ok_or(TransactionResult::TefInternal)?;
+    let minimum = iou_value(requested(ctx.tx)).ok_or(TransactionResult::TemBadAmount)?;
+    let partial = ctx.tx.get("DeliverMin").is_some();
+    let demand = if partial {
+        IOUAmount::from_parts(MAX_MANTISSA / 2, MAX_EXPONENT, false).unwrap()
+    } else {
+        minimum
+    };
+
+    let line = issue.line(if *dst == issue.issuer { src } else { dst });
+    let makes_line = ctx.rules.enabled(&feature_id("CheckCashMakesTrustLine"));
+    let waiver = if *dst == issue.issuer && ctx.rules.enabled(&feature_id("fixCleanup3_4_0")) {
+        None
+    } else {
+        if !ctx.view.exists(&line) {
+            if !makes_line {
+                return Err(TransactionResult::TecNoLine);
+            }
+            create_destination_line(ctx, dst, &issue, line)?;
+        }
+        // Keep the original value in the ledger entry. The quote and reserve
+        // checks see the temporary limit that rippled restores after flow.
+        let dest_low = issue.issuer.as_bytes() > dst.as_bytes();
+        makes_line.then_some((line, if dest_low { Side::Low } else { Side::High }))
+    };
+
+    // With identical SendMax and delivery issues and no explicit paths,
+    // Flow's default strand contains only these IOU DirectSteps.
+    let first = DirectStep::new(
+        src,
+        if *src == issue.issuer {
+            dst
+        } else {
+            &issue.issuer
+        },
+        &issue.currency,
+    );
+    let second = (*src != issue.issuer && *dst != issue.issuer)
+        .then(|| DirectStep::new(&issue.issuer, dst, &issue.currency));
+    let first_line = entry(ctx.view, &first.key)?.ok_or(TransactionResult::TerNoLine)?;
+    if second.is_some() {
+        check_step_freeze(ctx, &first, &first_line)?;
+    }
+    check_step(ctx, &first, &first_line, waiver)?;
+    let rate = if let Some(second) = second {
+        let second_line = entry(ctx.view, &second.key)?.ok_or(TransactionResult::TerNoLine)?;
+        check_step_freeze(ctx, &second, &second_line)?;
+        let issuer_in = Side::of(&issue.issuer, src);
+        let issuer_out = Side::of(&issue.issuer, dst);
+        if helpers::get_flags(&first_line) & issuer_in.flag(LSF_LOW_NO_RIPPLE) != 0
+            && helpers::get_flags(&second_line) & issuer_out.flag(LSF_LOW_NO_RIPPLE) != 0
+        {
+            return Err(TransactionResult::TerNoRipple);
+        }
+        check_step(ctx, &second, &second_line, waiver)?;
+        let issuer = entry(ctx.view, &keylet::account(&issue.issuer))?.unwrap_or(Value::Null);
+        quality(&issuer, "TransferRate")
+    } else {
+        QUALITY_ONE
+    };
+
+    let mut spent = IOUAmount::ZERO;
+    let mut delivered = IOUAmount::ZERO;
+    for pass in 1..=1000 {
+        if spent >= maximum || delivered >= demand {
+            break;
+        }
+        if pass == 1000 {
+            return Err(TransactionResult::TelFailedProcessing);
+        }
+        let input = add_iou(maximum, spent.negate())?;
+        let output = add_iou(demand, delivered.negate())?;
+        let Some(first_line) = entry(ctx.view, &first.key)? else {
+            break;
+        };
+        let (limit, redeems) = step_capacity(&first, &first_line, waiver)?;
+        let first_quote = StepQuote {
+            limit,
+            out_quality: QUALITY_ONE,
+            in_quality: if redeems || second.is_some() {
+                QUALITY_ONE
+            } else {
+                quality(&first_line, Side::of(&first.dst, &first.src).quality_in()).min(QUALITY_ONE)
+            },
+        };
+
+        let downstream = if let Some(step) = &second {
+            let Some(line) = entry(ctx.view, &step.key)? else {
+                break;
+            };
+            let (limit, dest_redeems) = step_capacity(step, &line, waiver)?;
+            let sender = Side::of(&step.src, &step.dst);
+            let quote = StepQuote {
+                limit,
+                out_quality: if dest_redeems {
+                    quality(&line, sender.quality_out()).max(quality(
+                        &first_line,
+                        Side::of(&first.dst, &first.src).quality_in(),
+                    ))
+                } else if redeems {
+                    rate
+                } else {
+                    QUALITY_ONE
+                },
+                in_quality: if dest_redeems {
+                    QUALITY_ONE
+                } else {
+                    quality(&line, sender.opposite().quality_in()).min(QUALITY_ONE)
+                },
+            };
+            Some((step, line, quote))
+        } else {
+            None
+        };
+        if first_quote.limit <= IOUAmount::ZERO
+            || downstream
+                .as_ref()
+                .is_some_and(|(_, _, step)| step.limit <= IOUAmount::ZERO)
+        {
+            break;
+        }
+
+        let (needed, downstream_transfer, wanted) = match &downstream {
+            Some((_, _, quote)) => quote.reverse(output)?,
+            None => (output, IOUAmount::ZERO, output),
+        };
+        let (mut used, mut first_transfer, mut first_out) = first_quote.reverse(needed)?;
+        if used > input {
+            used = input;
+            (first_transfer, first_out) = first_quote.forward(input)?;
+        }
+        let (second_transfer, received) = match &downstream {
+            Some((_, _, quote)) if first_out < needed => quote.forward(first_out)?,
+            Some(_) => (downstream_transfer, wanted),
+            None => (IOUAmount::ZERO, first_out),
+        };
+        if received.is_zero() {
+            break;
+        }
+        let new_spent = add_iou(spent, used)?;
+        let new_delivered = add_iou(delivered, received)?;
+        if new_spent == spent && new_delivered == delivered {
+            break;
+        }
+        settle_step(ctx, &first, first_line, first_transfer, waiver)?;
+        if let Some((step, line, _)) = downstream {
+            settle_step(ctx, step, line, second_transfer, waiver)?;
+        }
+        spent = new_spent;
+        delivered = new_delivered;
+    }
+    if delivered > demand || spent > maximum {
+        return Err(TransactionResult::TefException);
+    }
+    if partial && delivered.is_zero() {
+        return Err(TransactionResult::TecPathDry);
+    }
+    if delivered < minimum {
+        return Err(TransactionResult::TecPathPartial);
+    }
+    if makes_line || partial {
+        ctx.view
+            .set_delivered_amount(issue.amount(issue.address, &delivered.to_decimal_string()));
+    }
+    Ok(())
+}
+
+fn check_step_freeze(
+    ctx: &ApplyContext<'_>,
+    step: &DirectStep,
+    line: &Value,
+) -> Result<(), TransactionResult> {
+    let dst = entry(ctx.view, &keylet::account(&step.dst))?.unwrap_or(Value::Null);
+    if frozen(
+        helpers::get_flags(&dst),
+        line,
+        Side::of(&step.dst, &step.src),
+    ) || helpers::get_flags(line) & LSF_DEEP_FREEZE != 0
+    {
+        return Err(TransactionResult::TerNoLine);
+    }
+    if ctx.rules.enabled(&feature_id("fixFrozenLPTokenTransfer")) {
+        match lp_token_frozen(ctx.view, &step.src, &dst)? {
+            Some(true) => return Err(TransactionResult::TerNoLine),
+            None => return Err(TransactionResult::TecInternalError),
+            Some(false) => {}
+        }
+    }
+    Ok(())
+}
+
+fn check_step(
+    ctx: &ApplyContext<'_>,
+    step: &DirectStep,
+    line: &Value,
+    waiver: Option<(Hash256, Side)>,
+) -> Result<(), TransactionResult> {
+    let sender = Side::of(&step.src, &step.dst);
+    let src =
+        entry(ctx.view, &keylet::account(&step.src))?.ok_or(TransactionResult::TerNoAccount)?;
+    if helpers::get_flags(&src) & LSF_REQUIRE_AUTH != 0
+        && helpers::get_flags(line) & sender.flag(LSF_LOW_AUTH) == 0
+        && sender.balance(line)?.is_zero()
+    {
+        return Err(TransactionResult::TerNoAuth);
+    }
+    if step_capacity(step, line, waiver)?.0 <= IOUAmount::ZERO {
+        return Err(TransactionResult::TecPathDry);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -649,7 +1252,7 @@ mod tests {
         let default_ripple = "1562511F573A19AE9BD103B5D6B9E01B3B46805AEC5D3C4805C902B514399146"
             .parse::<Hash256>()
             .unwrap();
-        let rules = Rules::from_enabled([default_ripple]);
+        let rules = Rules::from_enabled([default_ripple, feature_id("CheckCashMakesTrustLine")]);
         let tx = serde_json::json!({
             "TransactionType": "CheckCash", "Account": dst,
             "CheckID": check_key.to_string(), "DeliverMin": iou("532736.404707"),
@@ -745,7 +1348,7 @@ mod tests {
         let fees = FeeSettings::default();
         let view = LedgerView::with_fees(&ledger, fees.clone());
         let mut sandbox = Sandbox::new(&view);
-        let rules = Rules::new();
+        let rules = Rules::from_enabled([feature_id("CheckCashMakesTrustLine")]);
         let tx = serde_json::json!({
             "TransactionType": "CheckCash", "Account": dst,
             "CheckID": check_key.to_string(), "Amount": iou("5"), "Fee": "12",
@@ -815,3 +1418,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod ledger_tests;
