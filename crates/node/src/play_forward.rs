@@ -20,6 +20,9 @@ use serde_json::Value;
 use crate::canonical_tx_set::canonical_order;
 use crate::error::NodeError;
 
+#[cfg(test)]
+mod ticket_create_tests;
+
 /// A transaction set as `(txid, canonical_blob)` pairs.
 pub type TxSet = Vec<(Hash256, Vec<u8>)>;
 
