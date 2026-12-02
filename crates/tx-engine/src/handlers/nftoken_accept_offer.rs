@@ -571,13 +571,16 @@ impl NFTokenAcceptOfferTransactor {
             read_state(ctx.view, &to_acct_key).ok_or(TransactionResult::TecInternalError)?;
         let new_page = nftoken::insert_token(ctx.view, &to_id, &nft_hash, token)?;
         if new_page {
-            helpers::adjust_owner_count(&mut to_acct, 1);
+            let owner_count_before = helpers::get_owner_count(&to_acct);
+            let owner_count_after = owner_count_before.saturating_add(1);
+            // This balance already reflects the transaction fee and the sale payouts.
             if ctx.rules.enabled(&feature_id("fixNFTokenReserve"))
-                && helpers::get_balance(&to_acct)
-                    < ctx.fees.account_reserve(helpers::get_owner_count(&to_acct))
+                && owner_count_after > owner_count_before
+                && helpers::get_balance(&to_acct) < ctx.fees.account_reserve(owner_count_after)
             {
                 return Err(TransactionResult::TecInsufficientReserve);
             }
+            to_acct["OwnerCount"] = Value::from(owner_count_after);
             let to_acct_data =
                 serde_json::to_vec(&to_acct).map_err(|_| TransactionResult::TefInternal)?;
             ctx.view
@@ -1923,16 +1926,79 @@ mod tests {
     #[test]
     fn new_page_requires_post_payment_reserve_after_fix_nftoken_reserve() {
         let fees = FeeSettings::default();
-        for reserve_fix in [false, true] {
-            let (mut ledger, _, offer_id) = setup_with_sell_offer_for(SELLER, 0, 0);
+        let price = 100;
+        let fee = 12;
+        for (reserve_fix, shortfall, expected) in [
+            (false, 1, TransactionResult::TesSuccess),
+            (true, 1, TransactionResult::TecInsufficientReserve),
+            (true, 0, TransactionResult::TesSuccess),
+        ] {
+            let (mut ledger, _, offer_id) = setup_with_sell_offer_for(SELLER, 0, price);
             let buyer = decode_account_id(BUYER).unwrap();
             let buyer_key = keylet::account(&buyer);
             let mut account = decode_state(ledger.get_state(&buyer_key).unwrap()).unwrap();
-            helpers::set_balance(&mut account, fees.account_reserve(1));
+            helpers::set_balance(
+                &mut account,
+                fees.account_reserve(1) + price + fee - shortfall,
+            );
             ledger
                 .put_state(buyer_key, serde_json::to_vec(&account).unwrap())
                 .unwrap();
             let rules = Rules::from_enabled(reserve_fix.then(|| feature_id("fixNFTokenReserve")));
+            let tx = serde_json::json!({
+                "TransactionType": "NFTokenAcceptOffer", "Account": BUYER,
+                "NFTokenSellOffer": offer_id, "Fee": fee.to_string(), "Sequence": 1,
+            });
+
+            let result = accept_offer_engine()
+                .apply(&tx, &mut ledger, &rules, &fees)
+                .unwrap();
+            assert_eq!(result, expected);
+            let success = result == TransactionResult::TesSuccess;
+            assert_eq!(
+                ledger.get_state(&offer_id.parse().unwrap()).is_some(),
+                !success
+            );
+            assert_eq!(
+                ledger
+                    .get_state(&keylet::nftoken_page_max(&buyer))
+                    .is_some(),
+                success
+            );
+        }
+    }
+
+    #[test]
+    fn existing_page_requires_reserve_only_when_it_splits() {
+        let fees = FeeSettings::default();
+        let rules = Rules::from_enabled([feature_id("fixNFTokenReserve")]);
+        let buyer = decode_account_id(BUYER).unwrap();
+        let buyer_key = keylet::account(&buyer);
+        let page_key = keylet::nftoken_page_max(&buyer);
+        for (token_count, expected) in [
+            (31, TransactionResult::TesSuccess),
+            (32, TransactionResult::TecInsufficientReserve),
+        ] {
+            let (mut ledger, token, offer_id) = setup_with_sell_offer_for(SELLER, 0, 0);
+            let mut account = decode_state(ledger.get_state(&buyer_key).unwrap()).unwrap();
+            account["OwnerCount"] = Value::from(1);
+            helpers::set_balance(&mut account, fees.account_reserve(1));
+            ledger
+                .put_state(buyer_key, serde_json::to_vec(&account).unwrap())
+                .unwrap();
+            let tokens: Vec<_> = (0..token_count)
+                .map(|index| {
+                    let mut id = [0; 32];
+                    id[31] = index;
+                    serde_json::json!({"NFToken": {"NFTokenID": Hash256::new(id).to_string()}})
+                })
+                .collect();
+            let page = serde_json::json!({
+                "LedgerEntryType": "NFTokenPage", "Flags": 0, "NFTokens": tokens,
+            });
+            ledger
+                .put_state(page_key, serde_json::to_vec(&page).unwrap())
+                .unwrap();
             let tx = serde_json::json!({
                 "TransactionType": "NFTokenAcceptOffer", "Account": BUYER,
                 "NFTokenSellOffer": offer_id, "Fee": "12", "Sequence": 1,
@@ -1941,24 +2007,86 @@ mod tests {
             let result = accept_offer_engine()
                 .apply(&tx, &mut ledger, &rules, &fees)
                 .unwrap();
+            assert_eq!(result, expected);
+            let view = LedgerView::new(&ledger);
+            let success = result == TransactionResult::TesSuccess;
+            assert_eq!(owns_token(&view, &buyer, &token), success);
+            assert_eq!(view.exists(&offer_id.parse().unwrap()), !success);
+            let account = read_state(&view, &buyer_key).unwrap();
+            assert_eq!(helpers::get_owner_count(&account), 1);
+        }
+    }
+
+    #[test]
+    fn accepted_buy_offer_frees_reserve_for_the_buyers_new_page() {
+        const BROKER: &str = "rUmW5Fbkijqthy89ppb6mXHmy2tPJfK5wS";
+        let fees = FeeSettings::default();
+        let rules = Rules::from_enabled([
+            feature_id("fixNFTokenReserve"),
+            feature_id("fixNonFungibleTokensV1_2"),
+        ]);
+        let buyer = decode_account_id(BUYER).unwrap();
+        let price = 200;
+        for (submitter, brokered) in [(SELLER, false), (BROKER, true)] {
+            let (mut ledger, token, sell_offer) = setup_with_sell_offer_for(SELLER, 0, 100);
+            let buy_tx = serde_json::json!({
+                "TransactionType": "NFTokenCreateOffer", "Account": BUYER, "Owner": SELLER,
+                "NFTokenID": token, "Amount": price.to_string(), "Fee": "12", "Sequence": 1,
+            });
+            let view = LedgerView::with_fees(&ledger, fees.clone());
+            let mut sandbox = Sandbox::new(&view);
+            let mut ctx = ApplyContext {
+                tx: &buy_tx,
+                view: &mut sandbox,
+                rules: &rules,
+                fees: &fees,
+            };
             assert_eq!(
-                result,
-                if reserve_fix {
-                    TransactionResult::TecInsufficientReserve
-                } else {
-                    TransactionResult::TesSuccess
-                }
+                NFTokenCreateOfferTransactor.apply(&mut ctx),
+                Ok(TransactionResult::TesSuccess)
             );
-            assert_eq!(
-                ledger.get_state(&offer_id.parse().unwrap()).is_some(),
-                reserve_fix
-            );
-            assert_eq!(
-                ledger
-                    .get_state(&keylet::nftoken_page_max(&buyer))
-                    .is_some(),
-                !reserve_fix
-            );
+            sandbox.into_changes().apply_to_ledger(&mut ledger).unwrap();
+            let buyer_key = keylet::account(&buyer);
+            let mut account = decode_state(ledger.get_state(&buyer_key).unwrap()).unwrap();
+            assert_eq!(helpers::get_owner_count(&account), 1);
+            helpers::set_balance(&mut account, fees.account_reserve(1) + price);
+            ledger
+                .put_state(buyer_key, serde_json::to_vec(&account).unwrap())
+                .unwrap();
+
+            let submitter_key = keylet::account(&decode_account_id(submitter).unwrap());
+            let mut account = ledger
+                .get_state(&submitter_key)
+                .map(|bytes| decode_state(bytes).unwrap())
+                .unwrap_or_else(|| {
+                    serde_json::json!({
+                        "LedgerEntryType": "AccountRoot", "Account": submitter,
+                        "Sequence": 1, "OwnerCount": 0, "Flags": 0,
+                    })
+                });
+            helpers::set_balance(&mut account, fees.reserve_base);
+            ledger
+                .put_state(submitter_key, serde_json::to_vec(&account).unwrap())
+                .unwrap();
+            let buy_offer = keylet::nftoken_offer(&buyer, 1);
+            let mut accept_tx = serde_json::json!({
+                "TransactionType": "NFTokenAcceptOffer", "Account": submitter,
+                "NFTokenBuyOffer": buy_offer.to_string(), "Fee": "12", "Sequence": 1,
+            });
+            if brokered {
+                accept_tx["NFTokenSellOffer"] = Value::from(sell_offer);
+                accept_tx["NFTokenBrokerFee"] = Value::from("100");
+            }
+            let result = accept_offer_engine()
+                .apply(&accept_tx, &mut ledger, &rules, &fees)
+                .unwrap();
+            assert_eq!(result, TransactionResult::TesSuccess);
+            let view = LedgerView::new(&ledger);
+            assert!(!view.exists(&buy_offer));
+            assert!(owns_token(&view, &buyer, &token));
+            let account = read_state(&view, &buyer_key).unwrap();
+            assert_eq!(helpers::get_owner_count(&account), 1);
+            assert_eq!(helpers::get_balance(&account), fees.account_reserve(1));
         }
     }
 
