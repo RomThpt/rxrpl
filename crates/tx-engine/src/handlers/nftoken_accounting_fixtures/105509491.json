@@ -1,0 +1,486 @@
+{
+  "ledger": 105509491,
+  "txid": "CFAC5166F69A040B66B7714F17FE72C9E1186AC289CEDE6099D429D6CE63C000",
+  "tx": {
+    "Account": "rUmW5Fbkijqthy89ppb6mXHmy2tPJfK5wS",
+    "Fee": "12",
+    "LastLedgerSequence": 105509509,
+    "Memos": [
+      {
+        "Memo": {
+          "MemoData": "5472616E73616374696F6E20696E697469617465642076696120786D61676E657469632E6F7267"
+        }
+      }
+    ],
+    "NFTokenSellOffer": "681B85548D3E5476C8F3120820A90A5234C4653699D07E5F37A157EA6C4E34FF",
+    "Sequence": 78448985,
+    "SigningPubKey": "0312ABDBC75E332D846BDB3BD05174DB925031290AE24E398689228E2518FE4A3A",
+    "SourceTag": 10011010,
+    "TransactionType": "NFTokenAcceptOffer",
+    "TxnSignature": "3044022009BE864FD29F8AFF2E57CBC14FF2078A94499E08A858D047E4FF561548E0C38C022079130D81736AC8356447F65BB499FD6B5CE4B3C399DABB0D9712B3A464792F57"
+  },
+  "oracle_meta": {
+    "AffectedNodes": [
+      {
+        "ModifiedNode": {
+          "FinalFields": {
+            "Flags": 0,
+            "IndexNext": "0000000000000008",
+            "IndexPrevious": "0000000000000006",
+            "Owner": "rhXcTdXUzT4BdJJ2rq1c7ZkcK2C5bKHr7p",
+            "RootIndex": "9C47D8309B7BB39BC745FBCFD981481E693E31B56C10BB490BC208E6BCCD82F2"
+          },
+          "LedgerEntryType": "DirectoryNode",
+          "LedgerIndex": "01CA26BB31692EB225C15773565C1A515B399114C4C19BCD85DB01B9D0C9AD5C",
+          "PreviousTxnID": "33B19DAC7466CF816D337DDA8E38D5DF28FC722BBC14FB2755710EFF64808DEF",
+          "PreviousTxnLgrSeq": 105360356
+        }
+      },
+      {
+        "ModifiedNode": {
+          "FinalFields": {
+            "Account": "rUmW5Fbkijqthy89ppb6mXHmy2tPJfK5wS",
+            "Balance": "4218429",
+            "Flags": 0,
+            "OwnerCount": 8,
+            "Sequence": 78448986
+          },
+          "LedgerEntryType": "AccountRoot",
+          "LedgerIndex": "0F6EE8B7D65C8FEDDA92579026DEE40AA6FCE1E19763B100E4FCC657FD7AD2A3",
+          "PreviousFields": {
+            "Balance": "4218441",
+            "Sequence": 78448985
+          },
+          "PreviousTxnID": "DD3DD9F6546792DAC9E1B29DC08B93746AF170384C76D328F474BED52365EC9F",
+          "PreviousTxnLgrSeq": 105509352
+        }
+      },
+      {
+        "ModifiedNode": {
+          "FinalFields": {
+            "Balance": {
+              "currency": "58574C4600000000000000000000000000000000",
+              "issuer": "rrrrrrrrrrrrrrrrrrrrBZbvji",
+              "value": "599815.3961232694"
+            },
+            "Flags": 1114112,
+            "HighLimit": {
+              "currency": "58574C4600000000000000000000000000000000",
+              "issuer": "r4jYAbFVFfkAHECtx6vasCtrHKH8R8HVNc",
+              "value": "0"
+            },
+            "HighNode": "0000000000000000",
+            "LowLimit": {
+              "currency": "58574C4600000000000000000000000000000000",
+              "issuer": "rhXcTdXUzT4BdJJ2rq1c7ZkcK2C5bKHr7p",
+              "value": "10000000"
+            },
+            "LowNode": "0000000000000000"
+          },
+          "LedgerEntryType": "RippleState",
+          "LedgerIndex": "22AC7BD2672A1AD4C2550920D3100E81D62919981F1E8EDD84FE40C7F145C88E",
+          "PreviousFields": {
+            "Balance": {
+              "currency": "58574C4600000000000000000000000000000000",
+              "issuer": "rrrrrrrrrrrrrrrrrrrrBZbvji",
+              "value": "598515.3961232694"
+            }
+          },
+          "PreviousTxnID": "55F5BB3688243290AE697644C0793B4CE022B2F99C8A8F294075F3CAF70A4872",
+          "PreviousTxnLgrSeq": 105360375
+        }
+      },
+      {
+        "ModifiedNode": {
+          "FinalFields": {
+            "Flags": 0,
+            "NFTokens": [
+              {
+                "NFToken": {
+                  "NFTokenID": "0008271026B274BC483A5AE68EA1AA01142D7390C4FC14662749DCC50632E72C",
+                  "URI": "697066733A2F2F516D564B53675A79576D70744438524469354837416A444C73734255746F59545A3358704E726E6E6A47474C6D4C"
+                }
+              },
+              {
+                "NFToken": {
+                  "NFTokenID": "0008271026B274BC483A5AE68EA1AA01142D7390C4FC1466292429850632E6E9",
+                  "URI": "697066733A2F2F516D507476697775503959645369346157414E41716A51504477576D535234737A6F4E3553717863455A384C5075"
+                }
+              },
+              {
+                "NFToken": {
+                  "NFTokenID": "0008271026B274BC483A5AE68EA1AA01142D7390C4FC1466298F94FD0632E764",
+                  "URI": "697066733A2F2F516D5A6B756A567A47383278794C38366F665A4C506A62715479596941596D53733832554A66315A513637656748"
+                }
+              },
+              {
+                "NFToken": {
+                  "NFTokenID": "0008271026B274BC483A5AE68EA1AA01142D7390C4FC146629FB00790632E7DF",
+                  "URI": "697066733A2F2F516D5338534A57326379636977396937386D4255356A7A65484D3574553335465A543250797234724A574C52506D"
+                }
+              },
+              {
+                "NFToken": {
+                  "NFTokenID": "0008271026B274BC483A5AE68EA1AA01142D7390C4FC14662B69E1BE0632E721",
+                  "URI": "697066733A2F2F516D633964574A6F43636E5951374B3353644A6D4864763447777958734C68703456435343416262445976737869"
+                }
+              },
+              {
+                "NFToken": {
+                  "NFTokenID": "0008271026B274BC483A5AE68EA1AA01142D7390C4FC14662BD54D350632E79C",
+                  "URI": "697066733A2F2F516D546D47795A62524E65704771656576385272524D354B5A675757525471667A676B486D4A63746737696F6D7A"
+                }
+              },
+              {
+                "NFToken": {
+                  "NFTokenID": "0008271026B274BC483A5AE68EA1AA01142D7390C4FC14662C40B8B60632E817",
+                  "URI": "697066733A2F2F516D664C4E5A557A3359413444366D677351565438696F7A516B726B7458564262356E666368534E46615A684672"
+                }
+              },
+              {
+                "NFToken": {
+                  "NFTokenID": "0008271026B274BC483A5AE68EA1AA01142D7390C4FC14662DAF99F60632E759",
+                  "URI": "697066733A2F2F516D645464365A376F6D614A33334E75516F39687542525079317A78676568423572546A433277666F79314A4446"
+                }
+              },
+              {
+                "NFToken": {
+                  "NFTokenID": "0008271026B274BC483A5AE68EA1AA01142D7390C4FC14662E1B056C0632E7D4",
+                  "URI": "697066733A2F2F516D57754436504347624D474556673452506F4B4A51534B73654D4B6870486859416E7950667853454A7353575A"
+                }
+              },
+              {
+                "NFToken": {
+                  "NFTokenID": "0008271026B274BC483A5AE68EA1AA01142D7390C4FC14662F89E6B30632E716",
+                  "URI": "697066733A2F2F516D5A7361734B6A5A5641366271667957614659335645566867736D374663786A4A5865446D4170544236464867"
+                }
+              },
+              {
+                "NFToken": {
+                  "NFTokenID": "0008271026B274BC483A5AE68EA1AA01142D7390C4FC14662FF5522E0632E791",
+                  "URI": "697066733A2F2F516D624E4B38726D6A73777151524879527751564D52396975507A596F6A69354642656D726667557A34584C747A"
+                }
+              },
+              {
+                "NFToken": {
+                  "NFTokenID": "0008271026B274BC483A5AE68EA1AA01142D7390C4FC146631CF9EEB0632E74E",
+                  "URI": "697066733A2F2F516D52767A574661717A354B6E505853666F335855357958584261704A4759665344714A57524A59364D6874665A"
+                }
+              },
+              {
+                "NFToken": {
+                  "NFTokenID": "0008271026B274BC483A5AE68EA1AA01142D7390C4FC1466323B0A670632E7C9",
+                  "URI": "697066733A2F2F516D52414C6E5543656D627243676368675343586F4868317262757874435470624B576A7952486A315561466175"
+                }
+              },
+              {
+                "NFToken": {
+                  "NFTokenID": "0008271026B274BC483A5AE68EA1AA01142D7390C4FC146633A9EBA40632E70B",
+                  "URI": "697066733A2F2F516D6369414A6A764431686673324B394C3759675A70696357673977794B64597658766B5331386E68574A55736E"
+                }
+              },
+              {
+                "NFToken": {
+                  "NFTokenID": "0008271026B274BC483A5AE68EA1AA01142D7390C4FC1466341557230632E786",
+                  "URI": "697066733A2F2F516D575A43674E435969616B514D6A6B794472684A685755764E31776739595553354E54646D6F7131757A564C41"
+                }
+              },
+              {
+                "NFToken": {
+                  "NFTokenID": "0008271026B274BC483A5AE68EA1AA01142D7390C4FC146635EFA3DC0632E743",
+                  "URI": "697066733A2F2F516D58714C3444386E574A627A5874646D4456333366445134796E58447948783562646641724C58366F44583443"
+                }
+              },
+              {
+                "NFToken": {
+                  "NFTokenID": "0008271026B274BC483A5AE68EA1AA01142D7390C4FC1466365B0F5A0632E7BE",
+                  "URI": "697066733A2F2F516D566235797257594256756B4176643852713331376D31635274685953757265443134597A6D444E4773503543"
+                }
+              }
+            ],
+            "NextPageMin": "26B274BC483A5AE68EA1AA01142D7390C4FC1466C4FC14664A8FBCA50632E70C",
+            "PreviousPageMin": "26B274BC483A5AE68EA1AA01142D7390C4FC1466C4FC14662749DCC50632E72C"
+          },
+          "LedgerEntryType": "NFTokenPage",
+          "LedgerIndex": "26B274BC483A5AE68EA1AA01142D7390C4FC1466C4FC146637C9F09A0632E700",
+          "PreviousFields": {
+            "NFTokens": [
+              {
+                "NFToken": {
+                  "NFTokenID": "0008271026B274BC483A5AE68EA1AA01142D7390C4FC14662749DCC50632E72C",
+                  "URI": "697066733A2F2F516D564B53675A79576D70744438524469354837416A444C73734255746F59545A3358704E726E6E6A47474C6D4C"
+                }
+              },
+              {
+                "NFToken": {
+                  "NFTokenID": "0008271026B274BC483A5AE68EA1AA01142D7390C4FC146627B548410632E7A7",
+                  "URI": "697066733A2F2F516D567775754B4E7A56444A3242547364576B68654238356358514D5557377453443263746E424477715A754255"
+                }
+              },
+              {
+                "NFToken": {
+                  "NFTokenID": "0008271026B274BC483A5AE68EA1AA01142D7390C4FC1466292429850632E6E9",
+                  "URI": "697066733A2F2F516D507476697775503959645369346157414E41716A51504477576D535234737A6F4E3553717863455A384C5075"
+                }
+              },
+              {
+                "NFToken": {
+                  "NFTokenID": "0008271026B274BC483A5AE68EA1AA01142D7390C4FC1466298F94FD0632E764",
+                  "URI": "697066733A2F2F516D5A6B756A567A47383278794C38366F665A4C506A62715479596941596D53733832554A66315A513637656748"
+                }
+              },
+              {
+                "NFToken": {
+                  "NFTokenID": "0008271026B274BC483A5AE68EA1AA01142D7390C4FC146629FB00790632E7DF",
+                  "URI": "697066733A2F2F516D5338534A57326379636977396937386D4255356A7A65484D3574553335465A543250797234724A574C52506D"
+                }
+              },
+              {
+                "NFToken": {
+                  "NFTokenID": "0008271026B274BC483A5AE68EA1AA01142D7390C4FC14662B69E1BE0632E721",
+                  "URI": "697066733A2F2F516D633964574A6F43636E5951374B3353644A6D4864763447777958734C68703456435343416262445976737869"
+                }
+              },
+              {
+                "NFToken": {
+                  "NFTokenID": "0008271026B274BC483A5AE68EA1AA01142D7390C4FC14662BD54D350632E79C",
+                  "URI": "697066733A2F2F516D546D47795A62524E65704771656576385272524D354B5A675757525471667A676B486D4A63746737696F6D7A"
+                }
+              },
+              {
+                "NFToken": {
+                  "NFTokenID": "0008271026B274BC483A5AE68EA1AA01142D7390C4FC14662C40B8B60632E817",
+                  "URI": "697066733A2F2F516D664C4E5A557A3359413444366D677351565438696F7A516B726B7458564262356E666368534E46615A684672"
+                }
+              },
+              {
+                "NFToken": {
+                  "NFTokenID": "0008271026B274BC483A5AE68EA1AA01142D7390C4FC14662DAF99F60632E759",
+                  "URI": "697066733A2F2F516D645464365A376F6D614A33334E75516F39687542525079317A78676568423572546A433277666F79314A4446"
+                }
+              },
+              {
+                "NFToken": {
+                  "NFTokenID": "0008271026B274BC483A5AE68EA1AA01142D7390C4FC14662E1B056C0632E7D4",
+                  "URI": "697066733A2F2F516D57754436504347624D474556673452506F4B4A51534B73654D4B6870486859416E7950667853454A7353575A"
+                }
+              },
+              {
+                "NFToken": {
+                  "NFTokenID": "0008271026B274BC483A5AE68EA1AA01142D7390C4FC14662F89E6B30632E716",
+                  "URI": "697066733A2F2F516D5A7361734B6A5A5641366271667957614659335645566867736D374663786A4A5865446D4170544236464867"
+                }
+              },
+              {
+                "NFToken": {
+                  "NFTokenID": "0008271026B274BC483A5AE68EA1AA01142D7390C4FC14662FF5522E0632E791",
+                  "URI": "697066733A2F2F516D624E4B38726D6A73777151524879527751564D52396975507A596F6A69354642656D726667557A34584C747A"
+                }
+              },
+              {
+                "NFToken": {
+                  "NFTokenID": "0008271026B274BC483A5AE68EA1AA01142D7390C4FC146631CF9EEB0632E74E",
+                  "URI": "697066733A2F2F516D52767A574661717A354B6E505853666F335855357958584261704A4759665344714A57524A59364D6874665A"
+                }
+              },
+              {
+                "NFToken": {
+                  "NFTokenID": "0008271026B274BC483A5AE68EA1AA01142D7390C4FC1466323B0A670632E7C9",
+                  "URI": "697066733A2F2F516D52414C6E5543656D627243676368675343586F4868317262757874435470624B576A7952486A315561466175"
+                }
+              },
+              {
+                "NFToken": {
+                  "NFTokenID": "0008271026B274BC483A5AE68EA1AA01142D7390C4FC146633A9EBA40632E70B",
+                  "URI": "697066733A2F2F516D6369414A6A764431686673324B394C3759675A70696357673977794B64597658766B5331386E68574A55736E"
+                }
+              },
+              {
+                "NFToken": {
+                  "NFTokenID": "0008271026B274BC483A5AE68EA1AA01142D7390C4FC1466341557230632E786",
+                  "URI": "697066733A2F2F516D575A43674E435969616B514D6A6B794472684A685755764E31776739595553354E54646D6F7131757A564C41"
+                }
+              },
+              {
+                "NFToken": {
+                  "NFTokenID": "0008271026B274BC483A5AE68EA1AA01142D7390C4FC146635EFA3DC0632E743",
+                  "URI": "697066733A2F2F516D58714C3444386E574A627A5874646D4456333366445134796E58447948783562646641724C58366F44583443"
+                }
+              },
+              {
+                "NFToken": {
+                  "NFTokenID": "0008271026B274BC483A5AE68EA1AA01142D7390C4FC1466365B0F5A0632E7BE",
+                  "URI": "697066733A2F2F516D566235797257594256756B4176643852713331376D31635274685953757265443134597A6D444E4773503543"
+                }
+              }
+            ]
+          },
+          "PreviousTxnID": "0EFECA5A217D21667DD62F73A9F5264ECB5083DEC0EF7FB632449678D0601535",
+          "PreviousTxnLgrSeq": 104797873
+        }
+      },
+      {
+        "DeletedNode": {
+          "FinalFields": {
+            "Amount": {
+              "currency": "58574C4600000000000000000000000000000000",
+              "issuer": "r4jYAbFVFfkAHECtx6vasCtrHKH8R8HVNc",
+              "value": "1300"
+            },
+            "Flags": 1,
+            "NFTokenID": "0008271026B274BC483A5AE68EA1AA01142D7390C4FC146627B548410632E7A7",
+            "NFTokenOfferNode": "0000000000000000",
+            "Owner": "rhXcTdXUzT4BdJJ2rq1c7ZkcK2C5bKHr7p",
+            "OwnerNode": "0000000000000007",
+            "PreviousTxnID": "2FCA0559F0A200ECC45CD53D6FD3B19560E8BE3E624798DF9CF6CB4568A5BC70",
+            "PreviousTxnLgrSeq": 104656052
+          },
+          "LedgerEntryType": "NFTokenOffer",
+          "LedgerIndex": "681B85548D3E5476C8F3120820A90A5234C4653699D07E5F37A157EA6C4E34FF"
+        }
+      },
+      {
+        "DeletedNode": {
+          "FinalFields": {
+            "Flags": 2,
+            "NFTokenID": "0008271026B274BC483A5AE68EA1AA01142D7390C4FC146627B548410632E7A7",
+            "PreviousTxnID": "2FCA0559F0A200ECC45CD53D6FD3B19560E8BE3E624798DF9CF6CB4568A5BC70",
+            "PreviousTxnLgrSeq": 104656052,
+            "RootIndex": "6ADED778EABF357E84FC51E1990BBEC5F36EB763F72B5326D32475C9FE66613E"
+          },
+          "LedgerEntryType": "DirectoryNode",
+          "LedgerIndex": "6ADED778EABF357E84FC51E1990BBEC5F36EB763F72B5326D32475C9FE66613E"
+        }
+      },
+      {
+        "ModifiedNode": {
+          "FinalFields": {
+            "Flags": 0,
+            "NFTokens": [
+              {
+                "NFToken": {
+                  "NFTokenID": "000803E88ACAA32313BB87F729EF7DA56BD13C57BE46E3C85B23BC8B047F4FF3",
+                  "URI": "697066733A2F2F516D5439585A62554D36624673774C6D455362763637415033387367614D416F6362424E7079467A6D6A34775361"
+                }
+              },
+              {
+                "NFToken": {
+                  "NFTokenID": "0008271026B274BC483A5AE68EA1AA01142D7390C4FC146616C9C8F10632E758",
+                  "URI": "697066733A2F2F516D664270516D6E51583736515939525764734445594A614B4559756B76784346644D31476E50624E5A6F597153"
+                }
+              },
+              {
+                "NFToken": {
+                  "NFTokenID": "0008271026B274BC483A5AE68EA1AA01142D7390C4FC146627B548410632E7A7",
+                  "URI": "697066733A2F2F516D567775754B4E7A56444A3242547364576B68654238356358514D5557377453443263746E424477715A754255"
+                }
+              },
+              {
+                "NFToken": {
+                  "NFTokenID": "0008271026B274BC483A5AE68EA1AA01142D7390C4FC14662D442E780632E6DE",
+                  "URI": "697066733A2F2F516D4E6D756D5333654761323837346E796D6B7866724A6A76707467474A4D6436364A626747385065753475336D"
+                }
+              },
+              {
+                "NFToken": {
+                  "NFTokenID": "0008271026B274BC483A5AE68EA1AA01142D7390C4FC1466C44965CB0632E834",
+                  "URI": "697066733A2F2F516D596478727261464E7068415978784871686A695953637544387069324E65333663676855335A3177765A5358"
+                }
+              }
+            ]
+          },
+          "LedgerEntryType": "NFTokenPage",
+          "LedgerIndex": "81147EEE126BE7519B5558E14AECC0A28A042BF4FFFFFFFFFFFFFFFFFFFFFFFF",
+          "PreviousFields": {
+            "NFTokens": [
+              {
+                "NFToken": {
+                  "NFTokenID": "000803E88ACAA32313BB87F729EF7DA56BD13C57BE46E3C85B23BC8B047F4FF3",
+                  "URI": "697066733A2F2F516D5439585A62554D36624673774C6D455362763637415033387367614D416F6362424E7079467A6D6A34775361"
+                }
+              },
+              {
+                "NFToken": {
+                  "NFTokenID": "0008271026B274BC483A5AE68EA1AA01142D7390C4FC146616C9C8F10632E758",
+                  "URI": "697066733A2F2F516D664270516D6E51583736515939525764734445594A614B4559756B76784346644D31476E50624E5A6F597153"
+                }
+              },
+              {
+                "NFToken": {
+                  "NFTokenID": "0008271026B274BC483A5AE68EA1AA01142D7390C4FC14662D442E780632E6DE",
+                  "URI": "697066733A2F2F516D4E6D756D5333654761323837346E796D6B7866724A6A76707467474A4D6436364A626747385065753475336D"
+                }
+              },
+              {
+                "NFToken": {
+                  "NFTokenID": "0008271026B274BC483A5AE68EA1AA01142D7390C4FC1466C44965CB0632E834",
+                  "URI": "697066733A2F2F516D596478727261464E7068415978784871686A695953637544387069324E65333663676855335A3177765A5358"
+                }
+              }
+            ]
+          },
+          "PreviousTxnID": "879D18F04B8E312388643C5ED19B2CED1256E81D66FE54A5484961C9472015B8",
+          "PreviousTxnLgrSeq": 104688347
+        }
+      },
+      {
+        "ModifiedNode": {
+          "FinalFields": {
+            "Balance": {
+              "currency": "58574C4600000000000000000000000000000000",
+              "issuer": "rrrrrrrrrrrrrrrrrrrrBZbvji",
+              "value": "37.660110138422"
+            },
+            "Flags": 1114112,
+            "HighLimit": {
+              "currency": "58574C4600000000000000000000000000000000",
+              "issuer": "r4jYAbFVFfkAHECtx6vasCtrHKH8R8HVNc",
+              "value": "0"
+            },
+            "HighNode": "0000000000000002",
+            "LowLimit": {
+              "currency": "58574C4600000000000000000000000000000000",
+              "issuer": "rUmW5Fbkijqthy89ppb6mXHmy2tPJfK5wS",
+              "value": "9999999.99137586"
+            },
+            "LowNode": "0000000000000000"
+          },
+          "LedgerEntryType": "RippleState",
+          "LedgerIndex": "A6886CA1379590CC2ABD708C00B7147E68E56D731BAC90C132722FEC7C56AD0E",
+          "PreviousFields": {
+            "Balance": {
+              "currency": "58574C4600000000000000000000000000000000",
+              "issuer": "rrrrrrrrrrrrrrrrrrrrBZbvji",
+              "value": "1337.660110138422"
+            }
+          },
+          "PreviousTxnID": "C01A81360BE9C7AC3CFAAB8055F14883B10C78325AD25CE0752B971C6565D3EF",
+          "PreviousTxnLgrSeq": 105509351
+        }
+      },
+      {
+        "ModifiedNode": {
+          "FinalFields": {
+            "Account": "rhXcTdXUzT4BdJJ2rq1c7ZkcK2C5bKHr7p",
+            "Balance": "261392084",
+            "BurnedNFTokens": 1,
+            "FirstNFTokenSequence": 103999189,
+            "Flags": 262144,
+            "MintedNFTokens": 352,
+            "OwnerCount": 285,
+            "Sequence": 103999896
+          },
+          "LedgerEntryType": "AccountRoot",
+          "LedgerIndex": "B9BB0BB6FDBAF1DA679FADF648EA92681938CFBAB2584496FDD43CB5BBD037BB",
+          "PreviousFields": {
+            "OwnerCount": 286
+          },
+          "PreviousTxnID": "55F5BB3688243290AE697644C0793B4CE022B2F99C8A8F294075F3CAF70A4872",
+          "PreviousTxnLgrSeq": 105360375
+        }
+      }
+    ],
+    "TransactionIndex": 6,
+    "TransactionResult": 0
+  }
+}

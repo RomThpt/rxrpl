@@ -1,3 +1,4 @@
+use rxrpl_amendment::feature::feature_id;
 use rxrpl_codec::address::classic::decode_account_id;
 use rxrpl_primitives::Hash256;
 use rxrpl_protocol::{TransactionResult, keylet};
@@ -199,37 +200,25 @@ impl Transactor for NFTokenBurnTransactor {
             helpers::get_str_field(ctx.tx, "NFTokenID").ok_or(TransactionResult::TemMalformed)?;
         let nft_hash = nft_hash(nftoken_id)?;
 
-        // Remove the token from whichever owner page holds it; drop the page
-        // when it becomes empty. The rest of the page (and chain links) is
-        // preserved.
-        let page_key = nftoken::find_owner_page(ctx.view, &owner_id, &nft_hash)
-            .ok_or(TransactionResult::TecNoEntry)?;
-        let page_bytes = ctx
-            .view
-            .read(&page_key)
-            .ok_or(TransactionResult::TecNoEntry)?;
-        let mut page: Value =
-            serde_json::from_slice(&page_bytes).map_err(|_| TransactionResult::TefInternal)?;
+        let fix_page_links = ctx.rules.enabled(&feature_id("fixNFTokenPageLinks"));
+        let (_, owner_delta) =
+            nftoken::remove_token(ctx.view, &owner_id, &nft_hash, fix_page_links)?
+                .ok_or(TransactionResult::TecNoEntry)?;
 
-        let mut tokens: Vec<Value> = page
-            .get("NFTokens")
-            .and_then(|v| v.as_array())
-            .cloned()
-            .unwrap_or_default();
-
-        tokens.retain(|t| nftoken::entry_nftoken_id(t) != Some(nftoken_id));
-
-        let page_deleted = tokens.is_empty();
-        if page_deleted {
+        // Each page removed releases one owner reserve.
+        if owner_delta != 0 {
+            let owner_acct_key = keylet::account(&owner_id);
+            let owner_bytes = ctx
+                .view
+                .read(&owner_acct_key)
+                .ok_or(TransactionResult::TerNoAccount)?;
+            let mut owner_acct: Value =
+                serde_json::from_slice(&owner_bytes).map_err(|_| TransactionResult::TefInternal)?;
+            helpers::adjust_owner_count(&mut owner_acct, owner_delta as i32);
+            let owner_data =
+                serde_json::to_vec(&owner_acct).map_err(|_| TransactionResult::TefInternal)?;
             ctx.view
-                .erase(&page_key)
-                .map_err(|_| TransactionResult::TefInternal)?;
-        } else {
-            page["NFTokens"] = Value::Array(tokens);
-            let page_data =
-                serde_json::to_vec(&page).map_err(|_| TransactionResult::TefInternal)?;
-            ctx.view
-                .update(page_key, page_data)
+                .update(owner_acct_key, owner_data)
                 .map_err(|_| TransactionResult::TefInternal)?;
         }
 
@@ -265,23 +254,6 @@ impl Transactor for NFTokenBurnTransactor {
             &keylet::nft_buys(&nft_hash),
             MAX_DELETABLE_OFFERS - removed_sells,
         )?;
-
-        // The owner's reserve drops by one only when an entire page was removed.
-        if page_deleted {
-            let owner_acct_key = keylet::account(&owner_id);
-            let owner_bytes = ctx
-                .view
-                .read(&owner_acct_key)
-                .ok_or(TransactionResult::TerNoAccount)?;
-            let mut owner_acct: Value =
-                serde_json::from_slice(&owner_bytes).map_err(|_| TransactionResult::TefInternal)?;
-            helpers::adjust_owner_count(&mut owner_acct, -1);
-            let owner_data =
-                serde_json::to_vec(&owner_acct).map_err(|_| TransactionResult::TefInternal)?;
-            ctx.view
-                .update(owner_acct_key, owner_data)
-                .map_err(|_| TransactionResult::TefInternal)?;
-        }
 
         // The caller consumes its sequence proxy.
         let caller_key = keylet::account(&account_id);

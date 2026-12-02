@@ -11,6 +11,7 @@ use rxrpl_protocol::flags::account_root::{
 use rxrpl_protocol::{TransactionResult, keylet};
 use serde_json::{Value, json};
 
+use crate::amount_helpers::add_stamount_iou;
 use crate::helpers;
 use crate::owner_dir::{
     add_to_owner_dir, remove_from_owner_dir_page, remove_from_owner_dir_page_keep_root,
@@ -317,7 +318,7 @@ impl IouAmount {
             return Err(TransactionResult::TecInternalError);
         }
         let _scale = number_scale(ctx.rules);
-        self.direct_send(ctx.view, owner, &self.issuer, self.value)
+        self.direct_send(ctx.view, owner, &self.issuer, self.value, true)
     }
 
     // EscrowFinish and EscrowCancel both deliver from the issuer's side of the
@@ -375,7 +376,7 @@ impl IouAmount {
                 return Err(TransactionResult::TecLimitExceeded);
             }
         }
-        self.direct_send(ctx.view, &self.issuer, receiver, delivered)
+        self.direct_send(ctx.view, &self.issuer, receiver, delivered, true)
     }
 
     fn create_line(
@@ -385,7 +386,7 @@ impl IouAmount {
         key: &Hash256,
     ) -> Result<(), TransactionResult> {
         let receiver_key = keylet::account(receiver);
-        let mut receiver_account =
+        let receiver_account =
             read_entry(ctx.view, &receiver_key)?.ok_or(TransactionResult::TefInternal)?;
         let pre_fee_balance =
             helpers::get_balance(&receiver_account).saturating_add(helpers::get_fee(ctx.tx));
@@ -397,27 +398,60 @@ impl IouAmount {
             return Err(TransactionResult::TecNoLineInsuf);
         }
 
-        let (low, high) = if *receiver < self.issuer {
-            (receiver, &self.issuer)
-        } else {
-            (&self.issuer, receiver)
-        };
-        let low_node = add_to_owner_dir(ctx.view, low, key)?;
-        let high_node = add_to_owner_dir(ctx.view, high, key)?;
-        let issuer_key = keylet::account(&self.issuer);
-        let issuer = read_entry(ctx.view, &issuer_key)?.ok_or(TransactionResult::TecNoTarget)?;
+        self.create_line_with_balance(ctx.view, &self.issuer, receiver, key, IOUAmount::ZERO)
+    }
 
-        let (mut flags, low_flags, high_flags) = if *receiver == *low {
+    pub(super) fn send_no_fee(
+        &self,
+        ctx: &mut ApplyContext<'_>,
+        sender: &AccountId,
+        receiver: &AccountId,
+        amount: IOUAmount,
+    ) -> Result<(), TransactionResult> {
+        let key = keylet::trust_line(sender, receiver, &self.currency);
+        if ctx.view.exists(&key) {
+            let number_switchover = ctx.rules.enabled(&feature_id("fixUniversalNumber"));
+            self.direct_send(ctx.view, sender, receiver, amount, number_switchover)
+        } else {
+            self.create_line_with_balance(ctx.view, sender, receiver, &key, amount)
+        }
+    }
+
+    fn create_line_with_balance(
+        &self,
+        view: &mut dyn ApplyView,
+        sender: &AccountId,
+        receiver: &AccountId,
+        key: &Hash256,
+        amount: IOUAmount,
+    ) -> Result<(), TransactionResult> {
+        let (low, high) = if receiver < sender {
+            (receiver, sender)
+        } else {
+            (sender, receiver)
+        };
+        let receiver_key = keylet::account(receiver);
+        let mut receiver_account =
+            read_entry(view, &receiver_key)?.ok_or(TransactionResult::TefInternal)?;
+        let low_node = add_to_owner_dir(view, low, key)?;
+        let high_node = add_to_owner_dir(view, high, key)?;
+        let sender_key = keylet::account(sender);
+        let sender_account =
+            read_entry(view, &sender_key)?.ok_or(TransactionResult::TecNoTarget)?;
+
+        let (mut flags, low_flags, high_flags, balance) = if receiver == low {
             (
                 LOW_RESERVE,
                 helpers::get_flags(&receiver_account),
-                helpers::get_flags(&issuer),
+                helpers::get_flags(&sender_account),
+                amount,
             )
         } else {
             (
                 HIGH_RESERVE,
-                helpers::get_flags(&issuer),
+                helpers::get_flags(&sender_account),
                 helpers::get_flags(&receiver_account),
+                amount.negate(),
             )
         };
         if low_flags & LSF_DEFAULT_RIPPLE == 0 {
@@ -430,7 +464,7 @@ impl IouAmount {
         let line = json!({
             "LedgerEntryType": "RippleState",
             "Flags": flags,
-            "Balance": {"currency": currency, "issuer": "rrrrrrrrrrrrrrrrrrrrBZbvji", "value": "0"},
+            "Balance": {"currency": currency, "issuer": "rrrrrrrrrrrrrrrrrrrrBZbvji", "value": balance.to_decimal_string()},
             "LowLimit": {"currency": currency, "issuer": encode_account_id(low), "value": "0"},
             "HighLimit": {"currency": currency, "issuer": encode_account_id(high), "value": "0"},
             "LowNode": format!("{low_node:016X}"),
@@ -439,13 +473,12 @@ impl IouAmount {
             "PreviousTxnLgrSeq": 0,
         });
         let bytes = serde_json::to_vec(&line).map_err(|_| TransactionResult::TefInternal)?;
-        ctx.view
-            .insert(*key, bytes)
+        view.insert(*key, bytes)
             .map_err(|_| TransactionResult::TefInternal)?;
         helpers::adjust_owner_count(&mut receiver_account, 1);
-        update_entry(ctx.view, receiver_key, &receiver_account)?;
+        update_entry(view, receiver_key, &receiver_account)?;
         // Created trust lines thread both accounts.
-        update_entry(ctx.view, issuer_key, &issuer)
+        update_entry(view, sender_key, &sender_account)
     }
 
     fn direct_send(
@@ -454,13 +487,15 @@ impl IouAmount {
         sender: &AccountId,
         receiver: &AccountId,
         amount: IOUAmount,
+        number_switchover: bool,
     ) -> Result<(), TransactionResult> {
         let key = keylet::trust_line(sender, receiver, &self.currency);
         let mut line = read_entry(view, &key)?.ok_or(TransactionResult::TecNoLine)?;
         let sender_high = sender > receiver;
         let raw = line_value(&line, "Balance")?;
         let before = if sender_high { raw.negate() } else { raw };
-        let after = add(before, amount.negate())?;
+        let after = add_stamount_iou(before, amount.negate(), number_switchover)
+            .map_err(|_| TransactionResult::TefException)?;
         line["Balance"]["value"] =
             Value::from(if sender_high { after.negate() } else { after }.to_decimal_string());
 
@@ -543,7 +578,7 @@ fn line_value(line: &Value, field: &str) -> Result<IOUAmount, TransactionResult>
     IOUAmount::from_decimal_string(value).map_err(|_| TransactionResult::TefInternal)
 }
 
-fn number_scale(rules: &Rules) -> MantissaScaleGuard {
+pub(super) fn number_scale(rules: &Rules) -> MantissaScaleGuard {
     let large = rules.enabled(&feature_id("SingleAssetVault"))
         || rules.enabled(&feature_id("LendingProtocol"));
     MantissaScaleGuard::new(if large {
