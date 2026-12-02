@@ -1506,6 +1506,106 @@ mod tests {
     }
 
     #[test]
+    fn ledger_105504733_full_maker_debit_preserves_ratio_guard_digit() {
+        let fixture: Value =
+            serde_json::from_str(include_str!("handlers/offer_105504733_fixture.json")).unwrap();
+        let tx = &fixture["tx"];
+        let issuer = tx["TakerPays"]["issuer"].as_str().unwrap();
+        let issuer_id = decode_account_id(issuer).unwrap();
+        let pool = "rHUpaqUPbwzKZdzQ8ZQCme18FrgW9pB4am";
+        let amm = "EF95AD04AF97DF0DD76C5C624F93EF6F5479CDF8F30FAE612F1D434B5D6A914B"
+            .parse()
+            .unwrap();
+        let mut ledger = Ledger::genesis();
+        ledger.header.sequence = 105_504_733;
+        let mut put = |key, entry: &Value| {
+            let bytes =
+                rxrpl_ledger::sle_codec::encode_sle(&serde_json::to_vec(entry).unwrap()).unwrap();
+            ledger.put_state(key, bytes).unwrap();
+        };
+        for (key, entry) in fixture["entries"].as_object().unwrap() {
+            put(key.parse().unwrap(), entry);
+        }
+
+        // The metadata omits the issuer and AMM entries. Their effective
+        // transfer rate and trading fee follow from the observed balance deltas.
+        put(
+            keylet::account(&issuer_id),
+            &serde_json::json!({
+                "LedgerEntryType": "AccountRoot", "Account": issuer, "Balance": "10000000",
+                "Flags": 0x0080_0000, "OwnerCount": 0, "Sequence": 1, "TransferRate": 1001500000,
+            }),
+        );
+        let xrp = serde_json::json!({"currency": "XRP"});
+        let usd = serde_json::json!({"currency": "USD", "issuer": issuer});
+        let lp_currency = crate::amm_helpers::lp_currency_from_assets(&xrp, &usd).unwrap();
+        put(
+            amm,
+            &serde_json::json!({
+                "LedgerEntryType": "AMM", "Account": pool, "TradingFee": 220, "Flags": 0,
+                "Asset": xrp, "Asset2": usd,
+                "LPTokenBalance": {"currency": hex::encode_upper(lp_currency),
+                                   "issuer": pool, "value": "1"},
+                "OwnerNode": "0",
+            }),
+        );
+
+        // Use the nearby mainnet checkpoint's Amendments object, which has
+        // FlowCross, fixUniversalNumber, fixAMMv1_1 through _3 and fixCleanup3_1_3.
+        let checkpoint: Value =
+            serde_json::from_str(include_str!("handlers/offer_105504216_fixture.json")).unwrap();
+        let amendments = &checkpoint["entries"][keylet::amendments().to_string()]["Amendments"];
+        let rules = Rules::from_enabled(
+            amendments
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|id| id.as_str().unwrap().parse().unwrap()),
+        );
+        let fees = FeeSettings {
+            base_fee: 10,
+            reserve_base: 1_000_000,
+            reserve_increment: 200_000,
+        };
+        let engine = test_engine_with(
+            TransactionType::OfferCreate,
+            crate::handlers::offer_create::OfferCreateTransactor,
+        );
+        assert_eq!(
+            engine.apply(tx, &mut ledger, &rules, &fees).unwrap(),
+            TransactionResult::TesSuccess
+        );
+        let txid = "C5EC769B1EF72ECB89379ADEDF80AAC98FF64B046207DC767F6F1FED69D0699F"
+            .parse()
+            .unwrap();
+        let (_, meta) =
+            rxrpl_codec::binary::decode_tx_leaf(ledger.tx_map.get(&txid).unwrap()).unwrap();
+        let expected_entries = fixture["expected"].as_object().unwrap();
+        let mut affected: Vec<&str> = meta["AffectedNodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|node| {
+                let entry = node.as_object().unwrap().values().next().unwrap();
+                entry["LedgerIndex"].as_str().unwrap()
+            })
+            .collect();
+        affected.sort_unstable();
+        assert_eq!(affected, expected_entries.keys().collect::<Vec<_>>());
+        for (key, expected) in expected_entries {
+            let data = ledger.get_state(&key.parse().unwrap());
+            if expected.is_null() {
+                assert!(data.is_none(), "deleted entry {key}");
+            } else {
+                let entry = rxrpl_ledger::sle_codec::decode_state(data.unwrap()).unwrap();
+                for (field, value) in expected.as_object().unwrap() {
+                    assert_eq!(&entry[field], value, "{key} {field}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn preclaim_tec_charges_fee_and_consumes_sequence() {
         // rippled includes a preclaim tec, charging the fee and bumping the
         // sequence, then applies no other effect. Only ter/tem/tef/tel are left
