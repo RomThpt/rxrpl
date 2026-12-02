@@ -68,6 +68,17 @@ pub fn dir_insert(
     sorted: bool,
     describe: &[(&str, Value)],
 ) -> Result<u64, TransactionResult> {
+    dir_insert_with_limit(view, root_key, entry_key, sorted, describe, u64::MAX)
+}
+
+fn dir_insert_with_limit(
+    view: &mut dyn ApplyView,
+    root_key: &Hash256,
+    entry_key: &Hash256,
+    sorted: bool,
+    describe: &[(&str, Value)],
+    max_page: u64,
+) -> Result<u64, TransactionResult> {
     let entry_hex = entry_key.to_string().to_uppercase();
 
     // With the `fixPreviousTxnID` amendment a freshly created directory page is
@@ -145,7 +156,10 @@ pub fn dir_insert(
     }
 
     // Page full: link a new page at the end of the chain.
-    let new_page = last_page.wrapping_add(1);
+    let new_page = last_page
+        .checked_add(1)
+        .filter(|&page| page <= max_page)
+        .ok_or(TransactionResult::TecDirFull)?;
     if last_page == 0 {
         node["IndexNext"] = u64_hex(new_page).into();
         node["IndexPrevious"] = u64_hex(new_page).into();
@@ -210,7 +224,7 @@ pub fn dir_remove_page(
     page: u64,
     entry_key: &Hash256,
 ) -> Result<(), TransactionResult> {
-    dir_remove_page_impl(view, root_key, page, entry_key, false)
+    dir_remove_page_impl(view, root_key, page, entry_key, false, false)
 }
 
 /// As `dir_remove_page`, but when the removal empties the whole directory the
@@ -224,18 +238,19 @@ fn dir_remove_page_impl(
     page: u64,
     entry_key: &Hash256,
     keep_root: bool,
+    checked: bool,
 ) -> Result<(), TransactionResult> {
     let entry_hex = entry_key.to_string().to_uppercase();
     let page_key = keylet::dir_node(root_key, page);
     let Some(bytes) = view.read(&page_key) else {
-        return Ok(());
+        return absent_directory_entry(checked);
     };
     let mut node: Value =
         serde_json::from_slice(&bytes).map_err(|_| TransactionResult::TefInternal)?;
     let mut indexes = dir_page(&node);
-    let next = read_u64_field(&node, "IndexNext");
+    let mut next = read_u64_field(&node, "IndexNext");
     let Some(pos) = indexes.iter().position(|h| h == &entry_hex) else {
-        return Ok(());
+        return absent_directory_entry(checked);
     };
     // 2017 offerDelete: bStable=true on the book directory (order-preserving
     // erase) and false on the owner directory (swap-with-last). SortedDirectories
@@ -244,7 +259,7 @@ fn dir_remove_page_impl(
     let is_book = node.get("ExchangeRate").is_some()
         || node.get("TakerPaysCurrency").is_some()
         || node.get("TakerGetsCurrency").is_some();
-    let order_preserving = view.sorted_directories() || is_book;
+    let order_preserving = checked || view.sorted_directories() || is_book;
     if order_preserving {
         indexes.remove(pos);
     } else {
@@ -256,7 +271,7 @@ fn dir_remove_page_impl(
         // linked when the directory has overflowed, so a later dirAdd reuses
         // it. Intermediate empty pages are still unlinked. SortedDirectories
         // always unlinks empty non-root pages.
-        if !view.sorted_directories() && next == 0 {
+        if !checked && !view.sorted_directories() && next == 0 {
             let root_has_entries = view
                 .read(root_key)
                 .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
@@ -278,10 +293,37 @@ fn dir_remove_page_impl(
             }
             return Ok(());
         }
-        relink(view, root_key, prev, next)?;
+        if checked
+            && (prev == page
+                || next == page
+                || !view.exists(&keylet::dir_node(root_key, prev))
+                || !view.exists(&keylet::dir_node(root_key, next)))
+        {
+            return Err(TransactionResult::TefBadLedger);
+        }
+        if checked && next != 0 && is_empty_tail(view, root_key, next)? {
+            patch_directory_link(view, root_key, next, "IndexPrevious", prev, false);
+            view.erase(&keylet::dir_node(root_key, next))
+                .map_err(|_| TransactionResult::TefInternal)?;
+            next = 0;
+        }
+        let erase_root = checked
+            && !keep_root
+            && prev == 0
+            && next == 0
+            && view
+                .read(root_key)
+                .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+                .is_some_and(|root| dir_page(&root).is_empty());
+        patch_directory_link(view, root_key, prev, "IndexNext", next, !erase_root);
+        patch_directory_link(view, root_key, next, "IndexPrevious", prev, !erase_root);
         view.erase(&page_key)
             .map_err(|_| TransactionResult::TefInternal)?;
-        if !keep_root {
+        if erase_root {
+            view.erase(root_key)
+                .map_err(|_| TransactionResult::TefInternal)?;
+        }
+        if !checked && !keep_root {
             if let Some(b) = view.read(root_key) {
                 if let Ok(root) = serde_json::from_slice::<Value>(&b) {
                     if dir_page(&root).is_empty() && read_u64_field(&root, "IndexNext") == 0 {
@@ -291,45 +333,87 @@ fn dir_remove_page_impl(
                 }
             }
         }
-    } else if indexes.is_empty() && page == 0 && next == 0 && !keep_root {
-        view.erase(&page_key)
-            .map_err(|_| TransactionResult::TefInternal)?;
     } else {
+        if checked && indexes.is_empty() && page == 0 {
+            let prev = read_u64_field(&node, "IndexPrevious");
+            if (next == 0) != (prev == 0) {
+                return Err(TransactionResult::TefBadLedger);
+            }
+            if next != 0 && next == prev && is_empty_tail(view, root_key, next)? {
+                view.erase(&keylet::dir_node(root_key, next))
+                    .map_err(|_| TransactionResult::TefInternal)?;
+                node["IndexNext"] = u64_hex(0).into();
+                node["IndexPrevious"] = u64_hex(0).into();
+                next = 0;
+            }
+        }
+        let erase_root = indexes.is_empty() && page == 0 && next == 0 && !keep_root;
+        if erase_root && !checked {
+            return view
+                .erase(&page_key)
+                .map_err(|_| TransactionResult::TefInternal);
+        }
         node["Indexes"] = Value::Array(indexes.into_iter().map(Value::from).collect());
-        prepare_directory_update(view, &mut node);
+        if !erase_root {
+            prepare_directory_update(view, &mut node);
+        }
         let nb = serde_json::to_vec(&node).map_err(|_| TransactionResult::TefInternal)?;
         view.update(page_key, nb)
             .map_err(|_| TransactionResult::TefInternal)?;
+        if erase_root {
+            view.erase(&page_key)
+                .map_err(|_| TransactionResult::TefInternal)?;
+        }
     }
     Ok(())
 }
 
-/// Repair the `IndexNext`/`IndexPrevious` links around a removed page.
-fn relink(
+fn absent_directory_entry(checked: bool) -> Result<(), TransactionResult> {
+    if checked {
+        Err(TransactionResult::TefBadLedger)
+    } else {
+        Ok(())
+    }
+}
+
+/// Older directories can still have an empty overflow page at the tail.
+fn is_empty_tail(
+    view: &dyn ApplyView,
+    root_key: &Hash256,
+    page: u64,
+) -> Result<bool, TransactionResult> {
+    let key = keylet::dir_node(root_key, page);
+    let bytes = view.read(&key).ok_or(TransactionResult::TefBadLedger)?;
+    let node: Value =
+        serde_json::from_slice(&bytes).map_err(|_| TransactionResult::TefBadLedger)?;
+    Ok(read_u64_field(&node, "IndexNext") == 0 && dir_page(&node).is_empty())
+}
+
+/// Update one link around a removed page. Pages about to be erased do not thread.
+fn patch_directory_link(
     view: &mut dyn ApplyView,
     root_key: &Hash256,
-    prev: u64,
-    next: u64,
-) -> Result<(), TransactionResult> {
-    let patch = |view: &mut dyn ApplyView, page: u64, field: &str, val: u64| {
-        let key = keylet::dir_node(root_key, page);
-        if let Some(b) = view.read(&key) {
-            if let Ok(mut n) = serde_json::from_slice::<Value>(&b) {
-                // Keep zero links explicit after unlinking the last overflow
-                // page. Their default values do not affect the serialized SLE,
-                // but rippled retains them in the ApplyStateTable so metadata
-                // FinalFields and later PreviousFields include both links.
-                n[field] = u64_hex(val).into();
+    page: u64,
+    field: &str,
+    val: u64,
+    thread: bool,
+) {
+    let key = keylet::dir_node(root_key, page);
+    if let Some(b) = view.read(&key) {
+        if let Ok(mut n) = serde_json::from_slice::<Value>(&b) {
+            // Keep zero links explicit after unlinking the last overflow
+            // page. Their default values do not affect the serialized SLE,
+            // but rippled retains them in the ApplyStateTable so metadata
+            // FinalFields and later PreviousFields include both links.
+            n[field] = u64_hex(val).into();
+            if thread {
                 prepare_directory_update(view, &mut n);
-                if let Ok(nb) = serde_json::to_vec(&n) {
-                    let _ = view.update(key, nb);
-                }
+            }
+            if let Ok(nb) = serde_json::to_vec(&n) {
+                let _ = view.update(key, nb);
             }
         }
-    };
-    patch(view, prev, "IndexNext", next);
-    patch(view, next, "IndexPrevious", prev);
-    Ok(())
+    }
 }
 
 /// Add an entry to the account's (sorted, paginated) owner directory. Returns
@@ -339,12 +423,21 @@ pub fn add_to_owner_dir(
     account_id: &AccountId,
     entry_key: &Hash256,
 ) -> Result<u64, TransactionResult> {
+    add_to_owner_dir_with_limit(view, account_id, entry_key, u64::MAX)
+}
+
+pub(crate) fn add_to_owner_dir_with_limit(
+    view: &mut dyn ApplyView,
+    account_id: &AccountId,
+    entry_key: &Hash256,
+    max_page: u64,
+) -> Result<u64, TransactionResult> {
     let root_key = keylet::owner_dir(account_id);
     let describe = [("Owner", Value::from(encode_account_id(account_id)))];
     // With SortedDirectories the owner directory is kept sorted; before the
     // amendment rippled appended, leaving legacy pages in insertion order.
     let sorted = view.sorted_directories();
-    dir_insert(view, &root_key, entry_key, sorted, &describe)
+    dir_insert_with_limit(view, &root_key, entry_key, sorted, &describe, max_page)
 }
 
 /// Add an entry to a per-NFToken buy/sell offer directory. Unlike owner and
@@ -415,7 +508,7 @@ pub fn remove_from_owner_dir_keep_root(
             serde_json::from_slice(&bytes).map_err(|_| TransactionResult::TefInternal)?;
         let next = read_u64_field(&node, "IndexNext");
         if dir_page(&node).iter().any(|h| h == &entry_hex) {
-            return dir_remove_page_impl(view, &root_key, page, entry_key, true);
+            return dir_remove_page_impl(view, &root_key, page, entry_key, true, false);
         }
         if next == 0 {
             return Ok(());
@@ -435,6 +528,24 @@ pub fn remove_from_owner_dir_page(
     dir_remove_page(view, &keylet::owner_dir(account_id), page, entry_key)
 }
 
+/// Mirror the direct `ApplyView::dirRemove` path. It rejects missing entries,
+/// preserves index order, and cleans up obsolete empty overflow pages.
+pub(crate) fn remove_from_owner_dir_page_checked(
+    view: &mut dyn ApplyView,
+    account_id: &AccountId,
+    page: u64,
+    entry_key: &Hash256,
+) -> Result<(), TransactionResult> {
+    dir_remove_page_impl(
+        view,
+        &keylet::owner_dir(account_id),
+        page,
+        entry_key,
+        false,
+        true,
+    )
+}
+
 /// As `remove_from_owner_dir_page`, but keeps the (empty) root DirectoryNode
 /// when the removal empties the directory, using the recorded page hint. Matches
 /// rippled call sites that pass `dirRemove(..., keepRoot = true)` yet still know
@@ -447,7 +558,14 @@ pub fn remove_from_owner_dir_page_keep_root(
     page: u64,
     entry_key: &Hash256,
 ) -> Result<(), TransactionResult> {
-    dir_remove_page_impl(view, &keylet::owner_dir(account_id), page, entry_key, true)
+    dir_remove_page_impl(
+        view,
+        &keylet::owner_dir(account_id),
+        page,
+        entry_key,
+        true,
+        false,
+    )
 }
 
 /// Collect every entry key listed in an account's owner directory, walking the
