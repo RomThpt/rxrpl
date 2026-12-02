@@ -53,6 +53,15 @@ divergence, but can continue after a transaction or ledger hash mismatch.
 match; it retains metadata on divergent ledgers. A zero exit code only means
 the command ran: verify all four match flags and `failed == 0` for every ledger.
 
+`--resync-cmd COMMAND` surveys past divergences. The worker appends the ledger
+sequence to `COMMAND` and runs it with `sh -c`. It sends one 64-character
+uppercase hex state key per stdin line from the oracle metadata, then closes
+stdin. The command must exit zero and return exactly one `KEY HEX` (binary
+SLE as hex) or `KEY -` (absent) line per request, in any order. The worker
+continues only when the repaired account hash matches the oracle. Divergent
+rows include `resynced` or `resync_error`, and the survey summary counts
+successful repairs in `resynced`. Survey mode conflicts with `--output-state`.
+
 ## Protocol conventions
 
 - Treat the matching `rippled` implementation and ledger-era amendments as the

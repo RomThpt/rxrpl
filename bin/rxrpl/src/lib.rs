@@ -276,6 +276,9 @@ pub enum Commands {
         /// Write the last faithful ledger state as a resumable XSCP checkpoint.
         #[arg(long)]
         output_state: Option<PathBuf>,
+        /// Resume after divergences using oracle state fetched by a shell command.
+        #[arg(long, value_name = "COMMAND", conflicts_with = "output_state")]
+        resync_cmd: Option<String>,
         /// Omit transaction metadata from ledgers whose hashes all match.
         #[arg(long)]
         compact: bool,

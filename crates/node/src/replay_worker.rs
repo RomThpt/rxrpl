@@ -9,11 +9,13 @@
 //! [`replay_forward`], carrying state forward. For each ledger it reports the
 //! three hashes (computed vs the mainnet header) and each transaction's emitted
 //! metadata, which the orchestration layer diffs against mainnet metadata to
-//! localise a divergence to ledger -> tx -> object -> field. No RPC, no network.
+//! localise a divergence to ledger -> tx -> object -> field. Survey mode can
+//! resume from state verified against the oracle header.
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::io::{BufReader, Read, Seek, SeekFrom, Write};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::Path;
+use std::process::{Command, Stdio};
 
 use rxrpl_ledger::{Ledger, LedgerHeader};
 use rxrpl_primitives::Hash256;
@@ -85,6 +87,8 @@ pub struct LedgerReport {
     pub computed_drops: u64,
     pub expected_drops: u64,
     pub txs: Vec<TxReport>,
+    /// Result of a survey repair, if one was attempted.
+    pub resync: Option<Result<(), String>>,
 }
 
 /// Aggregate result emitted after the final audited ledger (or an early stop).
@@ -101,6 +105,7 @@ pub struct ReplaySummary {
     pub drops_mismatches: usize,
     pub observed_order_replays: usize,
     pub stopped_early: bool,
+    pub resynced: usize,
 }
 
 fn observed_order_txset(rec: &LedgerRecord) -> Result<TxSet, String> {
@@ -430,7 +435,7 @@ where
 {
     validate_range(checkpoint, start, end)?;
     let state = seed_state_from_slice(state_pack, checkpoint)?;
-    replay_segment_with_seeded_state(state, ledger_packs, checkpoint, start, end, emit)
+    replay_segment_with_seeded_state(state, ledger_packs, checkpoint, start, end, None, emit)
 }
 
 /// Seed directly from a resident pack, avoiding a second collection of all
@@ -493,10 +498,41 @@ where
     F: FnMut(LedgerReport) -> Result<(), String>,
 {
     validate_range(checkpoint, start, end)?;
+    let state = seed_state_from_file(path, checkpoint)?;
+    replay_segment_with_seeded_state(state, ledger_packs, checkpoint, start, end, None, emit)
+}
+
+/// Survey a segment, repairing divergences with state fetched by `resync_cmd`.
+pub fn survey_segment_with_state_file<F>(
+    path: &Path,
+    ledger_packs: &[&[u8]],
+    checkpoint: u64,
+    start: u64,
+    end: u64,
+    resync_cmd: &str,
+    emit: F,
+) -> Result<ReplaySummary, String>
+where
+    F: FnMut(LedgerReport) -> Result<(), String>,
+{
+    validate_range(checkpoint, start, end)?;
+    let state = seed_state_from_file(path, checkpoint)?;
+    replay_segment_with_seeded_state(
+        state,
+        ledger_packs,
+        checkpoint,
+        start,
+        end,
+        Some(resync_cmd),
+        emit,
+    )
+    .map(|(summary, _)| summary)
+}
+
+fn seed_state_from_file(path: &Path, checkpoint: u64) -> Result<SHAMap, String> {
     let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
     let mut reader = BufReader::with_capacity(1 << 20, file);
-    let state = seed_state_from_reader(&mut reader, checkpoint)?;
-    replay_segment_with_seeded_state(state, ledger_packs, checkpoint, start, end, emit)
+    seed_state_from_reader(&mut reader, checkpoint)
 }
 
 fn read_state_field<const N: usize>(reader: &mut impl Read) -> Result<[u8; N], String> {
@@ -582,6 +618,7 @@ fn replay_segment_with_seeded_state<F>(
     checkpoint: u64,
     start: u64,
     end: u64,
+    resync_cmd: Option<&str>,
     mut emit: F,
 ) -> Result<(ReplaySummary, Ledger), String>
 where
@@ -649,6 +686,7 @@ where
         drops_mismatches: 0,
         observed_order_replays: 0,
         stopped_early: false,
+        resynced: 0,
     };
 
     for seq in start..=end {
@@ -698,7 +736,7 @@ where
                 missing.join(", ")
             ));
         }
-        let report = LedgerReport {
+        let mut report = LedgerReport {
             seq,
             observed_order_replay,
             account_hash_match: outcome.account_hash_match,
@@ -716,6 +754,7 @@ where
             computed_drops: outcome.ledger.header.drops,
             expected_drops: hdr.drops,
             txs,
+            resync: None,
         };
 
         summary.processed += 1;
@@ -728,27 +767,169 @@ where
         summary.observed_order_replays += usize::from(report.observed_order_replay);
         let must_stop = !report.account_hash_match || !report.drops_match || report.failed != 0;
 
-        // Seed the next ledger's parent hash from mainnet's real value rather
-        // than our computed one. rxrpl's canonical-ordering tx_hash artifact
-        // makes our `ledger_hash` differ from the chain's even when the account
-        // state is byte-exact; carried forward, that wrong hash cascades into the
-        // next ledger's `LedgerHashes` skip-list SLE (appended at close with the
-        // parent hash), producing a false `account_hash` divergence for every
-        // subsequent ledger. Pinning the real parent hash isolates genuine state
-        // divergences from that known tx-tree artifact — matching what the
-        // fresh-seed oracle does.
-        let mut carried = outcome.ledger;
-        carried.header.hash = hdr.hash;
+        let carried = if let Some(command) = resync_cmd
+            && (must_stop || !report.tx_hash_match || !report.ledger_hash_match)
+        {
+            drop(outcome.ledger);
+            match resync_ledger(&parent, &hdr, rec, command) {
+                Ok(repaired) => {
+                    summary.resynced += 1;
+                    report.resync = Some(Ok(()));
+                    Some(repaired)
+                }
+                Err(error) => {
+                    report.resync = Some(Err(error));
+                    None
+                }
+            }
+        } else if must_stop {
+            None
+        } else {
+            // Pin the oracle parent hash so a tx-tree discrepancy cannot
+            // propagate into the next ledger's LedgerHashes skip list.
+            let mut carried = outcome.ledger;
+            carried.header.hash = hdr.hash;
+            Some(carried)
+        };
         emit(report)?;
 
-        if must_stop {
+        let Some(carried) = carried else {
             summary.stopped_early = seq != end;
             break;
-        }
+        };
         parent = carried;
     }
 
     Ok((summary, parent))
+}
+
+fn oracle_touched_keys(rec: &LedgerRecord) -> Result<HashSet<Hash256>, String> {
+    let mut keys = HashSet::new();
+    for tx in &rec.txs {
+        let meta = rxrpl_codec::binary::decode(&tx.meta_blob).map_err(|e| {
+            format!(
+                "invalid oracle metadata for {}: {e:?}",
+                Hash256::new(tx.tx_hash)
+            )
+        })?;
+        let nodes = meta["AffectedNodes"]
+            .as_array()
+            .ok_or("oracle metadata missing AffectedNodes array")?;
+        for node in nodes {
+            let index = ["CreatedNode", "ModifiedNode", "DeletedNode"]
+                .iter()
+                .find_map(|&kind| node.get(kind))
+                .and_then(|entry| entry["LedgerIndex"].as_str())
+                .ok_or("oracle affected node missing LedgerIndex")?;
+            keys.insert(
+                index
+                    .parse()
+                    .map_err(|e| format!("invalid LedgerIndex: {e}"))?,
+            );
+        }
+    }
+    Ok(keys)
+}
+
+type ResyncEntries = Vec<(Hash256, Option<Vec<u8>>)>;
+
+fn fetch_resync_state(
+    command: &str,
+    seq: u64,
+    mut keys: HashSet<Hash256>,
+) -> Result<ResyncEntries, String> {
+    let mut child = Command::new("sh")
+        .arg("-c")
+        .arg(format!("{command} {seq}"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("could not spawn resync helper: {e}"))?;
+    let stdin = child.stdin.take().expect("piped resync stdin");
+    // Drain stdout while writing so helpers can reply before reading all keys.
+    let (output, written) = std::thread::scope(|scope| {
+        let writer = scope.spawn(|| {
+            let mut stdin = BufWriter::new(stdin);
+            for key in &keys {
+                writeln!(stdin, "{key}")?;
+            }
+            stdin.flush()
+        });
+        (child.wait_with_output(), writer.join())
+    });
+    let output = output.map_err(|e| format!("could not read resync helper output: {e}"))?;
+    if !output.status.success() {
+        return Err(format!("resync helper failed: {}", output.status));
+    }
+    written
+        .map_err(|_| "resync helper input writer panicked")?
+        .map_err(|e| format!("could not write resync helper input: {e}"))?;
+
+    let stdout = std::str::from_utf8(&output.stdout)
+        .map_err(|e| format!("resync helper output was not UTF-8: {e}"))?;
+    let mut entries = Vec::with_capacity(keys.len());
+    for (index, line) in stdout.lines().enumerate() {
+        let (key, value) = line
+            .split_once(' ')
+            .filter(|(_, value)| !value.is_empty())
+            .ok_or_else(|| format!("invalid resync helper reply on line {}", index + 1))?;
+        let key = key
+            .parse::<Hash256>()
+            .map_err(|e| format!("invalid resync helper key on line {}: {e}", index + 1))?;
+        if !keys.remove(&key) {
+            return Err(format!(
+                "resync helper replied with unexpected or duplicate key {key}"
+            ));
+        }
+        let entry = if value == "-" {
+            None
+        } else {
+            Some(hex::decode(value).map_err(|e| format!("invalid SLE hex for {key}: {e}"))?)
+        };
+        entries.push((key, entry));
+    }
+    if let Some(key) = keys.iter().next() {
+        return Err(format!(
+            "resync helper omitted key {key} ({} missing)",
+            keys.len()
+        ));
+    }
+    Ok(entries)
+}
+
+fn resync_ledger(
+    parent: &Ledger,
+    header: &LedgerHeader,
+    rec: &LedgerRecord,
+    command: &str,
+) -> Result<Ledger, String> {
+    let keys = oracle_touched_keys(rec)?;
+    let entries = fetch_resync_state(command, rec.seq, keys)?;
+    let mut repaired = Ledger::new_open(parent);
+    repaired.header.clone_from(header);
+    for (key, entry) in entries {
+        if let Some(data) = entry {
+            repaired
+                .put_state(key, data)
+                .map_err(|e| format!("resync put {key}: {e}"))?;
+        } else if repaired.has_state(&key) {
+            repaired
+                .delete_state(&key)
+                .map_err(|e| format!("resync delete {key}: {e}"))?;
+        }
+    }
+    repaired
+        .close(header.close_time, header.close_flags)
+        .map_err(|e| format!("resync close failed: {e}"))?;
+    if repaired.header.account_hash != header.account_hash {
+        return Err(format!(
+            "resync account hash {} != oracle {}",
+            repaired.header.account_hash, header.account_hash
+        ));
+    }
+    // The survey only rebuilt state. Carry the oracle's closed header forward.
+    repaired.header.clone_from(header);
+    Ok(repaired)
 }
 
 fn validate_range(checkpoint: u64, start: u64, end: u64) -> Result<(), String> {
@@ -1401,6 +1582,274 @@ mod tests {
         assert!(!reports[0].account_hash_match);
         assert!(summary.stopped_early);
         assert_eq!(resume.header.sequence, 1);
+    }
+
+    const SURVEY_CHECKPOINT: u64 = 256;
+    const SURVEY_CREATED: Hash256 = Hash256([0xab; 32]);
+    const SURVEY_DELETED: Hash256 = Hash256([0xcd; 32]);
+    const SURVEY_TRANSIENT: Hash256 = Hash256([0xef; 32]);
+
+    struct SurveyFixture {
+        dir: tempfile::TempDir,
+        pack: Vec<u8>,
+        created_sle: String,
+        computed: LedgerHeader,
+    }
+
+    impl SurveyFixture {
+        fn new() -> Self {
+            let sender = "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh";
+            let sender_id = rxrpl_codec::address::classic::decode_account_id(sender).unwrap();
+            let sender_key = rxrpl_protocol::keylet::account(&sender_id);
+            let sender_sle = rxrpl_codec::binary::encode(&serde_json::json!({
+                "LedgerEntryType": "AccountRoot",
+                "Account": sender,
+                "Balance": "1000000000",
+                "Sequence": 1,
+                "OwnerCount": 0,
+                "Flags": 0,
+            }))
+            .unwrap();
+            let mut parent = Ledger::new_open(&empty_parent(255));
+            parent.put_state(sender_key, sender_sle.clone()).unwrap();
+            parent
+                .put_state(SURVEY_DELETED, sender_sle.clone())
+                .unwrap();
+            parent.close(10, 0).unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let mut state_file = std::fs::File::create(dir.path().join("state.pack")).unwrap();
+            write_state_pack(&mut state_file, SURVEY_CHECKPOINT, &parent.state_map).unwrap();
+
+            let blob = rxrpl_codec::binary::encode(&serde_json::json!({
+                "TransactionType": "AccountSet", "Account": sender, "Fee": "10", "Sequence": 1,
+            }))
+            .unwrap();
+            let mut valid = tx_record(&blob);
+            valid.meta_blob = rxrpl_codec::binary::encode(&serde_json::json!({
+                "TransactionIndex": 0, "TransactionResult": 0, "AffectedNodes": [
+                    {"CreatedNode": {"LedgerIndex": SURVEY_CREATED}},
+                    {"CreatedNode": {"LedgerIndex": SURVEY_TRANSIENT}},
+                ],
+            }))
+            .unwrap();
+            let mut failed = tx_record(b"not an STObject");
+            failed.meta_blob = rxrpl_codec::binary::encode(&serde_json::json!({
+                "TransactionIndex": 1, "TransactionResult": 0, "AffectedNodes": [
+                    {"ModifiedNode": {"LedgerIndex": SURVEY_CREATED}},
+                    {"DeletedNode": {"LedgerIndex": SURVEY_DELETED}},
+                    {"DeletedNode": {"LedgerIndex": SURVEY_TRANSIENT}},
+                ],
+            }))
+            .unwrap();
+
+            // Only local execution changes the sender. The oracle's second
+            // ledger needs the original sender sequence to apply this tx.
+            let mut first = Ledger::new_open(&parent);
+            first.put_state(SURVEY_CREATED, sender_sle.clone()).unwrap();
+            first.delete_state(&SURVEY_DELETED).unwrap();
+            first.destroy_drops(20).unwrap();
+            first.header.close_time_resolution = 30;
+            first.close(40, 1).unwrap();
+            first.header.tx_hash = Hash256::new([7; 32]);
+            first.header.hash = first.header.compute_hash();
+
+            let engine = all_handlers_engine();
+            let first_txids = [Hash256::new(valid.tx_hash), Hash256::new(failed.tx_hash)];
+            let computed = replay_forward(
+                &parent,
+                transaction_set_root(&first_txids),
+                vec![
+                    (first_txids[0], blob.clone()),
+                    (first_txids[1], failed.tx_blob.clone()),
+                ],
+                &first.header,
+                &engine,
+                &fees_for_ledger(&parent),
+            )
+            .unwrap();
+            assert_eq!(computed.applied, 1);
+            assert_eq!(computed.failed, 1);
+
+            let second = replay_forward(
+                &first,
+                transaction_set_root(&first_txids[..1]),
+                vec![(first_txids[0], blob.clone())],
+                &LedgerHeader {
+                    close_time: 70,
+                    close_time_resolution: 30,
+                    ..LedgerHeader::new()
+                },
+                &engine,
+                &fees_for_ledger(&first),
+            )
+            .unwrap();
+            assert_eq!(second.applied, 1);
+            let pack = ledger_pack(
+                SURVEY_CHECKPOINT,
+                &[
+                    (256, parent.header.to_raw_bytes(), Vec::new()),
+                    (257, first.header.to_raw_bytes(), vec![valid, failed]),
+                    (
+                        258,
+                        second.ledger.header.to_raw_bytes(),
+                        vec![tx_record(&blob)],
+                    ),
+                ],
+            );
+            Self {
+                dir,
+                pack,
+                created_sle: hex::encode_upper(sender_sle),
+                computed: computed.ledger.header,
+            }
+        }
+
+        fn replay(&self, script: Option<&str>, end: u64) -> (ReplaySummary, Vec<LedgerReport>) {
+            let state_path = self.dir.path().join("state.pack");
+            let mut reports = Vec::new();
+            let mut emit = |report| {
+                reports.push(report);
+                Ok(())
+            };
+            let summary = if let Some(script) = script {
+                let path = self.dir.path().join("resync.sh");
+                std::fs::write(&path, script).unwrap();
+                let path = path.to_str().unwrap().replace('\'', "'\\''");
+                let command = format!("sh '{path}' survey");
+                survey_segment_with_state_file(
+                    &state_path,
+                    &[&self.pack],
+                    SURVEY_CHECKPOINT,
+                    257,
+                    end,
+                    &command,
+                    &mut emit,
+                )
+                .unwrap()
+            } else {
+                let (summary, resume) = replay_segment_with_state_file(
+                    &state_path,
+                    &[&self.pack],
+                    SURVEY_CHECKPOINT,
+                    257,
+                    end,
+                    &mut emit,
+                )
+                .unwrap();
+                assert_eq!(resume.header.sequence, SURVEY_CHECKPOINT as u32);
+                summary
+            };
+            (summary, reports)
+        }
+
+        fn helper(sle_hex: &str) -> String {
+            format!(
+                r#"test "$#:$1:$2" = '2:survey:257' || exit 1
+count=0
+while IFS= read -r key; do
+    case "$key" in
+        {SURVEY_CREATED}) printf '%s %s\n' "$key" '{sle_hex}' ;;
+        {SURVEY_DELETED}|{SURVEY_TRANSIENT}) printf '%s -\n' "$key" ;;
+        *) exit 2 ;;
+    esac
+    count=$((count + 1))
+done
+test "$count" = 3
+"#
+            )
+        }
+    }
+
+    #[test]
+    fn survey_resumes_from_repaired_state_and_keeps_replay_results() {
+        let fixture = SurveyFixture::new();
+        let (summary, reports) =
+            fixture.replay(Some(&SurveyFixture::helper(&fixture.created_sle)), 258);
+        assert_eq!(summary.resynced, 1);
+        assert!(!summary.stopped_early);
+        assert_eq!(reports.len(), 2);
+        let first = &reports[0];
+        assert_eq!(first.resync, Some(Ok(())));
+        assert_eq!(first.computed_account_hash, fixture.computed.account_hash);
+        assert_eq!(first.computed_ledger_hash, fixture.computed.hash);
+        assert_eq!(first.computed_tx_hash, fixture.computed.tx_hash);
+        assert_eq!(first.computed_drops, fixture.computed.drops);
+        assert_eq!(first.failed, 1);
+        assert!(!first.account_hash_match && !first.drops_match);
+        assert_eq!(first.txs.len(), 1);
+        assert!(!first.txs[0].meta_blob.is_empty());
+        let next = &reports[1];
+        assert!(
+            next.account_hash_match
+                && next.tx_hash_match
+                && next.ledger_hash_match
+                && next.drops_match
+        );
+        assert_eq!(next.applied, 1);
+        assert_eq!(next.failed, 0);
+        assert_eq!(next.resync, None);
+    }
+
+    #[test]
+    fn survey_rejects_repair_with_wrong_account_hash() {
+        let fixture = SurveyFixture::new();
+        let script = SurveyFixture::helper("ABCD");
+        let (summary, reports) = fixture.replay(Some(&script), 258);
+        assert_eq!(summary.resynced, 0);
+        assert!(summary.stopped_early);
+        assert_eq!(reports.len(), 1);
+        assert!(
+            matches!(&reports[0].resync, Some(Err(error)) if error.starts_with("resync account hash "))
+        );
+
+        let (summary, _) = fixture.replay(Some(&script), 257);
+        assert_eq!(summary.processed, 1);
+        assert!(!summary.stopped_early);
+    }
+
+    #[test]
+    fn survey_reports_helper_failure_and_invalid_replies() {
+        let fixture = SurveyFixture::new();
+        for (script, reason) in [
+            (
+                "cat >/dev/null; exit 17".to_string(),
+                "resync helper failed: exit status: 17",
+            ),
+            ("cat >/dev/null".to_string(), "resync helper omitted key"),
+            (
+                format!("cat >/dev/null; printf '%s -\\n' {SURVEY_CREATED} {SURVEY_CREATED}"),
+                "unexpected or duplicate key",
+            ),
+            (
+                format!("cat >/dev/null; printf '%s XYZ\\n' {SURVEY_CREATED}"),
+                "invalid SLE hex",
+            ),
+        ] {
+            let (summary, reports) = fixture.replay(Some(&script), 258);
+            assert_eq!(summary.resynced, 0);
+            assert!(summary.stopped_early);
+            assert_eq!(reports.len(), 1);
+            assert!(
+                matches!(&reports[0].resync, Some(Err(error)) if error.contains(reason)),
+                "{:?}",
+                reports[0].resync
+            );
+        }
+    }
+
+    #[test]
+    fn replay_without_survey_keeps_default_result_and_stop() {
+        let fixture = SurveyFixture::new();
+        let (summary, reports) = fixture.replay(None, 258);
+        assert_eq!(summary.resynced, 0);
+        assert!(summary.stopped_early);
+        assert_eq!(reports.len(), 1);
+        let first = &reports[0];
+        assert_eq!(first.resync, None);
+        assert_eq!(first.computed_account_hash, fixture.computed.account_hash);
+        assert_eq!(first.computed_tx_hash, fixture.computed.tx_hash);
+        assert_eq!(first.failed, 1);
+        assert_eq!(first.txs.len(), 1);
     }
 
     #[test]
