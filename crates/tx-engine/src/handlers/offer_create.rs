@@ -2691,9 +2691,8 @@ fn cross_offers(
 
             // Move funds: the maker receives order_in, while the taker pays
             // gross_in including any input-issuer transfer fee.
-            // Legacy Taker semantics: `order_out` is the NET the taker receives;
-            // the owner's debit is grossed up by the output issuer's transfer
-            // fee inside `pay_out`.
+            // `order_out` is the net amount the taker receives. The maker pays
+            // the output issuer's transfer fee separately in `pay_out`.
             // Post-fixUniversalNumber, rippled's Flow rounds trust-line balance
             // updates to nearest (Number); the legacy pre-2013 path truncated the
             // smaller term, which loses precision when a large balance is credited
@@ -2761,15 +2760,7 @@ fn cross_offers(
                     false,
                 )?;
             }
-            pay_out(
-                ctx,
-                taker,
-                taker_acct,
-                &owner,
-                taker,
-                &order_out,
-                number_switchover,
-            )?;
+            pay_out(ctx, taker, taker_acct, &owner, taker, &order_out, full_take)?;
             if source_balance.is_some() {
                 mixed_clob_quality |= clob_quality.is_some_and(|quality| quality != dir_quality);
                 clob_quality = Some(dir_quality);
@@ -9982,9 +9973,8 @@ fn pay_in_book_payment(
 /// clobber it; a distinct recipient (cross-currency payment to another account)
 /// is credited through the view instead.
 ///
-/// This is the legacy Taker (OfferCreate crossing) path: `amount` is the NET
-/// the recipient receives and the offer's TakerGets reduction, while the owner
-/// is unconditionally debited the grossed-up amount (`amount * transfer_rate`).
+/// In the direct OfferCreate crossing, `amount` is the net amount the recipient
+/// receives and the offer's TakerGets reduction. The owner pays the gross debit.
 /// The cross-currency Payment path uses [`pay_out_gross`] instead, where the
 /// fee is charged out of a gross input and skipped when the issuer is a party.
 fn pay_out(
@@ -9994,7 +9984,7 @@ fn pay_out(
     owner: &AccountId,
     recipient: &AccountId,
     amount: &Leg,
-    round: bool,
+    full_take: bool,
 ) -> Result<(), TransactionResult> {
     if amount.is_xrp {
         credit_xrp(ctx, owner, -amount.drops)?;
@@ -10008,14 +9998,20 @@ fn pay_out(
         }
         return Ok(());
     }
-    let rate = transfer_rate(ctx, &amount.issuer);
-    let gross = grossed(&amount.iou, &rate);
+    let round = ctx.rules.enabled(&feature_id("fixUniversalNumber"));
     // When the offer owner is itself the output issuer it has no trust line on
     // its side to debit — it issues its own IOU directly (rippled's rippleCredit
     // skips the issuer's self-line). Debiting the nonexistent self-line otherwise
     // fails the whole crossing with tecPATH_DRY and the taker's offer rests
     // uncrossed instead of consuming the issuer's resting offers.
     if owner != &amount.issuer {
+        let gross = if full_take && round && recipient != &amount.issuer {
+            let rate = transfer_rate_value(ctx, &amount.issuer);
+            let _scale = crate::amm_helpers::amm_number_scale_guard(ctx.rules);
+            gross_full_book_output(&amount.iou, rate)
+        } else {
+            grossed(&amount.iou, &transfer_rate(ctx, &amount.issuer))
+        };
         credit_line(
             ctx,
             owner,
@@ -10312,6 +10308,22 @@ fn grossed(amount: &IOUAmount, rate: &IOUAmount) -> IOUAmount {
         Ok(rxrpl_amount::Amount::Iou(v)) => v,
         _ => *amount,
     }
+}
+
+/// BookStep's full IOU offer debit uses mulRatio with roundUp=false. Keep
+/// guard digits for Number's normalization and omit the extra upward step.
+fn gross_full_book_output(amount: &IOUAmount, rate: u32) -> IOUAmount {
+    const PARITY: u128 = 1_000_000_000;
+    if amount.is_zero() || u128::from(rate) == PARITY {
+        return *amount;
+    }
+    debug_assert!(!amount.sign_bit() && u128::from(rate) > PARITY);
+    let product = u128::from(amount.mantissa()) * u128::from(rate);
+    // Scale and trim to the 18-digit intermediate used by IOUAmount::mulRatio.
+    let quotient = product / PARITY;
+    let room = 17 - quotient.ilog10();
+    let mantissa = product * 10u128.pow(room) / PARITY;
+    Number::new(false, mantissa as u64, amount.exponent() - room as i32).to_iou()
 }
 
 /// BookStep's input transfer fee uses rippled `mulRatio(..., roundUp=true)`.
@@ -12362,6 +12374,22 @@ mod taker_crossing_tests {
                 .to_decimal_string(),
             "-2178.567102560522"
         );
+    }
+
+    #[test]
+    fn full_book_output_fee_normalizes_halfway_debits_to_even() {
+        let rules = rxrpl_amendment::Rules::from_enabled([super::feature_id("fixUniversalNumber")]);
+        let _scale = crate::amm_helpers::amm_number_scale_guard(&rules);
+        for (output, gross) in [
+            ("1.226326826711", "1.228166316951066"),
+            ("1.226326826713", "1.22816631695307"),
+        ] {
+            let output = IOUAmount::from_decimal_string(output).unwrap();
+            assert_eq!(
+                super::gross_full_book_output(&output, 1_001_500_000).to_decimal_string(),
+                gross
+            );
+        }
     }
 
     #[test]
