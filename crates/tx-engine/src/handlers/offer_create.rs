@@ -1337,7 +1337,13 @@ impl Transactor for OfferCreateTransactor {
             let flow_remaining_pays =
                 Leg::parse(&remaining_pays).ok_or(TransactionResult::TefInternal)?;
             remaining_offer(
-                is_sell,
+                if !is_sell {
+                    RemainderSide::Buy
+                } else if ctx.rules.enabled(&feature_id("fixReducedOffersV1")) {
+                    RemainderSide::Sell
+                } else {
+                    RemainderSide::LegacyFlowSell
+                },
                 orig_quality,
                 &flow_buy_remaining_output(&flow_remaining_pays, &pays_leg, is_sell, crossed),
                 &Leg::parse(&remaining_gets).ok_or(TransactionResult::TefInternal)?,
@@ -1890,6 +1896,12 @@ fn credit_xrp(
     Ok(())
 }
 
+#[derive(Default)]
+struct OfferBookPass {
+    inputs: Vec<Number>,
+    outputs: Vec<Number>,
+}
+
 /// Cross the new offer against the inverse book, filling crossable resting
 /// offers best-price-first. Returns the taker's remaining `(TakerPays,
 /// TakerGets)` and whether any fill occurred. The taker's own AccountRoot XRP
@@ -1942,6 +1954,8 @@ fn cross_offers(
     // dir qualities are round-even left the threshold 1 ULP low, so the walk
     // broke before an exactly-equal-priced resting offer and crossed nothing.
     let number_switchover = ctx.rules.enabled(&feature_id("fixUniversalNumber"));
+    let strict_output_limit = ctx.rules.enabled(&feature_id("fixReducedOffersV1"));
+    let strict_input_limit = ctx.rules.enabled(&feature_id("fixReducedOffersV2"));
     let passive = ctx.tx.get("Flags").and_then(|v| v.as_u64()).unwrap_or(0) & TF_PASSIVE != 0;
     let threshold =
         flow_crossing_threshold(ctx, taker, &in_leg, &out_leg, number_switchover, passive);
@@ -1989,6 +2003,7 @@ fn cross_offers(
     // exact AMM and CLOB deliveries so a later partial offer uses the aggregate
     // remainder, rather than repeated rounded subtraction (105502845/TX16).
     let mut direct_outputs = Vec::new();
+    let mut direct_amm_outputs = Vec::new();
     let mut bridge_outputs = Vec::new();
     let mut direct_amm_used = false;
     let mut direct_fib_pass_used = false;
@@ -2044,6 +2059,7 @@ fn cross_offers(
         None
     };
     let mut clob_source_spent = Vec::new();
+    let mut book_passes = Vec::<OfferBookPass>::new();
     let mut direct_amm_source_spent = Vec::new();
     let mut aggregate_direct_source_exhausted = false;
     let mut clob_quality = None;
@@ -2344,7 +2360,9 @@ fn cross_offers(
                     && !is_sell
                     && let Some((delivered, _)) = amm_fill
                 {
-                    direct_outputs.push(leg_to_number(&delivered));
+                    let output = leg_to_number(&delivered);
+                    direct_outputs.push(output);
+                    direct_amm_outputs.push(output);
                     direct_amm_used = true;
                     if bridge.is_none() {
                         (remaining_out, remaining_out_num) =
@@ -2531,7 +2549,23 @@ fn cross_offers(
                 } else {
                     transfer_rate_value(ctx, &offer_out.issuer)
                 };
-            let avail_out = leg_min(&offer_out, &net_book_payment_input(&funds, output_rate));
+            let (avail_out, maker_funds_bind) = if number_switchover && output_rate != 1_000_000_000
+            {
+                let _scale = crate::amm_helpers::amm_number_scale_guard(ctx.rules);
+                let owner_gives = gross_book_output_with_guard_digits(&offer_out.iou, output_rate);
+                if funds.iou < owner_gives {
+                    let mut net = offer_out.clone();
+                    net.iou = book_net_transfer_amount(&funds.iou, output_rate);
+                    (leg_min(&offer_out, &net), true)
+                } else {
+                    (offer_out.clone(), false)
+                }
+            } else {
+                (
+                    leg_min(&offer_out, &net_book_payment_input(&funds, output_rate)),
+                    false,
+                )
+            };
             // flowCross cannot spend more than the source `sendMax` captured
             // before the walk. Decrement that shared budget after every fill;
             // the unspent offer remainder stays based on the original amount and
@@ -2545,9 +2579,19 @@ fn cross_offers(
                 };
             // The source budget includes the issuer's transfer fee. Price the
             // offer against the net amount that its owner will receive.
-            let net_source_remaining = net_book_payment_input(&source_remaining, input_rate);
-            let mut net_spendable_in =
-                net_offer_input_budget(&remaining_in, &source_remaining, input_rate);
+            let (net_source_remaining, mut net_spendable_in) =
+                if number_switchover && input_rate != 1_000_000_000 {
+                    let _scale = crate::amm_helpers::amm_number_scale_guard(ctx.rules);
+                    let mut net = source_remaining.clone();
+                    net.iou = book_net_transfer_amount(&source_remaining.iou, input_rate);
+                    let spendable = leg_min(&remaining_in, &net);
+                    (net, spendable)
+                } else {
+                    (
+                        net_book_payment_input(&source_remaining, input_rate),
+                        net_offer_input_budget(&remaining_in, &source_remaining, input_rate),
+                    )
+                };
             let mut aggregate_direct_source_budget_bound = false;
             // Flow's direct source step accounts for the sum of its saved
             // inputs. Repeatedly rounding the residual budget can leave an
@@ -2580,7 +2624,8 @@ fn cross_offers(
             // at this offer's quality (it sells its whole TakerGets); a buy take is
             // bounded by the taker's remaining TakerPays demand.
             let rate = rxrpl_amount::from_rate(dir_quality).unwrap_or(IOUAmount::ZERO);
-            let affordable_out = out_for_in(&net_spendable_in, &rate, &offer_out);
+            let affordable_out =
+                book_input_limited_output(&net_spendable_in, &rate, &offer_out, strict_input_limit);
             let desired_out = if is_sell {
                 avail_out.clone()
             } else {
@@ -2639,33 +2684,19 @@ fn cross_offers(
                 // repricing the integral output would leave artificial IOU dust.
                 (take_out.clone(), net_spendable_in.clone())
             } else {
-                let order_in = if !leg_ge(&take_out, &avail_out) {
-                    // Demand-limited (funded offer, take bounded by the taker's
-                    // remaining demand): the taker pays the strict ceil price at
-                    // the offer's original book quality, as rippled's
-                    // `Quality::ceilOutStrict`. Pricing from the offer's current
-                    // (drifted) amounts under-prices an XRP take by a drop.
-                    leg_min(&in_for_out(&take_out, &rate, &offer_in), &offer_in)
-                } else if offer_in.is_xrp {
-                    // BookStep limits an underfunded offer at its original
-                    // directory quality, rounding the XRP input down to whole
-                    // drops. The offer's current fields may have drifted after
-                    // earlier fills (105500938); rounding upward instead
-                    // over-charges other funded takes (105500121/122).
-                    leg_min(
-                        &in_for_out_round(&take_out, &rate, &offer_in, false),
+                // limitStepOut rounds the demand price up. The owner's funds
+                // cap in forEachOffer rounds the price down under
+                // fixReducedOffersV1. The legacy ceilOut always rounds up.
+                let order_in = leg_min(
+                    &book_output_limited_input(
+                        &take_out,
+                        &rate,
                         &offer_in,
-                    )
-                } else {
-                    // Funds-limited IOU take: BookStep limits the offer at its
-                    // book quality with `ceilOutStrict(..., roundUp=false)`.
-                    // This preserves BA71A68E's ...005 while rounding
-                    // 105500333/49DE960D down from ...484 to ...483.
-                    leg_min(
-                        &in_for_out_round(&take_out, &rate, &offer_in, false),
-                        &offer_in,
-                    )
-                };
+                        !leg_ge(&take_out, &avail_out),
+                        strict_output_limit,
+                    ),
+                    &offer_in,
+                );
                 (take_out.clone(), order_in)
             };
 
@@ -2701,12 +2732,23 @@ fn cross_offers(
             // updates to nearest (Number); the legacy pre-2013 path truncated the
             // smaller term, which loses precision when a large balance is credited
             // a small amount (e.g. a 10^10 balance minus ~3e3 diverges 3 ULP).
-            let gross_in = gross_book_payment_input(
-                &order_in,
-                &source_remaining,
-                input_rate,
-                leg_ge(&order_in, &net_source_remaining),
-            );
+            let input_budget_binds = leg_ge(&order_in, &net_source_remaining);
+            let gross_in =
+                if number_switchover && input_rate != 1_000_000_000 && !input_budget_binds {
+                    // BookStep's mulRatio rounds up after normalizing the ratio
+                    // through Number with its guard digits intact.
+                    let _scale = crate::amm_helpers::amm_number_scale_guard(ctx.rules);
+                    let mut gross = order_in.clone();
+                    gross.iou = gross_book_input_with_guard_digits(&order_in.iou, input_rate);
+                    leg_min(&gross, &source_remaining)
+                } else {
+                    gross_book_payment_input(
+                        &order_in,
+                        &source_remaining,
+                        input_rate,
+                        input_budget_binds,
+                    )
+                };
             // An output-limited XRP buy rounds its input up to whole drops.
             // When that fill is the entire BookStep pass, StrandFlow compares
             // its realised quality against the limit independently of earlier
@@ -2764,11 +2806,37 @@ fn cross_offers(
                     false,
                 )?;
             }
-            pay_out(ctx, taker, taker_acct, &owner, taker, &order_out, full_take)?;
+            let owner_gives = if number_switchover && !order_out.is_xrp {
+                let _scale = crate::amm_helpers::amm_number_scale_guard(ctx.rules);
+                Some(if maker_funds_bind && leg_ge(&order_out, &avail_out) {
+                    funds.iou
+                } else {
+                    gross_book_output_with_guard_digits(&order_out.iou, output_rate)
+                })
+            } else {
+                None
+            };
+            pay_out(
+                ctx,
+                taker,
+                taker_acct,
+                &owner,
+                taker,
+                &order_out,
+                owner_gives,
+            )?;
             if source_balance.is_some() {
                 mixed_clob_quality |= clob_quality.is_some_and(|quality| quality != dir_quality);
                 clob_quality = Some(dir_quality);
                 clob_source_spent.push(leg_to_number(&gross_in));
+            }
+            if number_switchover {
+                if !clob_crossed_in_band {
+                    book_passes.push(OfferBookPass::default());
+                }
+                let pass = book_passes.last_mut().expect("started book pass");
+                pass.inputs.push(leg_to_number(&gross_in));
+                pass.outputs.push(leg_to_number(&order_out));
             }
             clob_offer_attempted = true;
             clob_crossed_in_band = true;
@@ -2865,6 +2933,30 @@ fn cross_offers(
             // offer and make a tfSell cross spend above its TakerGets ceiling.
             remaining_in = leftover_leg(&remaining_in, &order_in, number_switchover);
             source_remaining = leftover_leg(&source_remaining, &gross_in, number_switchover);
+            if number_switchover && !in_leg.is_xrp && !non_clob_source_spent {
+                // BookStep sums the offers within its quality band. StrandFlow
+                // subtracts the sum of those pass amounts from the original
+                // sendMax before pricing the next pass.
+                let _scale = crate::amm_helpers::amm_number_scale_guard(ctx.rules);
+                let inputs: Vec<_> = book_passes
+                    .iter()
+                    .map(|pass| sum_smallest_to_largest(&pass.inputs))
+                    .collect();
+                let actual = number_to_leg(&sum_smallest_to_largest(&inputs), &in_leg);
+                source_remaining =
+                    leftover_leg(source_budget, &leg_min(source_budget, &actual), true);
+                if is_sell {
+                    let net = net_offer_crossing_input(
+                        &actual,
+                        &if taker == &in_leg.issuer {
+                            parity_rate()
+                        } else {
+                            transfer_rate(ctx, &in_leg.issuer)
+                        },
+                    );
+                    remaining_in = leftover_leg(&in_leg, &leg_min(&in_leg, &net), true);
+                }
+            }
             if aggregate_direct_source_budget_bound && leg_ge(&order_in, &net_spendable_in) {
                 // The saved-input sum has reached sendMax even if sequential
                 // subtraction still shows a representable residual.
@@ -2953,6 +3045,7 @@ fn cross_offers(
                     && let Some(output) = direct_fib_output
                 {
                     direct_outputs.push(output);
+                    direct_amm_outputs.push(output);
                     direct_amm_used = true;
                 }
                 non_clob_source_spent |= leg_gt(&source_before_direct, &source_remaining);
@@ -2985,8 +3078,11 @@ fn cross_offers(
                 is_sell,
                 /*cap_ending_spot_price=*/ false,
             )?;
-            if let Some((_, spent)) = amm_fill.as_ref() {
+            if let Some((delivered, spent)) = amm_fill.as_ref() {
                 direct_amm_source_spent.push(leg_to_number(spent));
+                if number_switchover && !is_sell {
+                    direct_amm_outputs.push(leg_to_number(delivered));
+                }
             }
             // This tail is quality-capped, not an output-limited BookStep fill.
             // Do not append its delivery to `direct_outputs` or rewrite
@@ -3029,10 +3125,12 @@ fn cross_offers(
         direct_outputs.len(),
         remaining_out.is_zero() || remaining_out_num.is_zero(),
     ) {
-        let _scale = rxrpl_amount::number::MantissaScaleGuard::new(
-            rxrpl_amount::number::MantissaScale::Small,
-        );
-        (remaining_out, remaining_out_num) = aggregate_output_remainder(&out_leg, &direct_outputs);
+        let _scale = crate::amm_helpers::amm_number_scale_guard(ctx.rules);
+        let outputs: Vec<_> = book_passes
+            .iter()
+            .map(|pass| sum_smallest_to_largest(&pass.outputs))
+            .collect();
+        (remaining_out, remaining_out_num) = aggregate_output_remainder(&out_leg, &outputs);
     }
 
     if number_switchover
@@ -3041,7 +3139,12 @@ fn cross_offers(
         && !remaining_out.is_zero()
         && !bridge_outputs.is_empty()
     {
-        let mut outputs = direct_outputs.clone();
+        let _scale = crate::amm_helpers::amm_number_scale_guard(ctx.rules);
+        let mut outputs: Vec<_> = book_passes
+            .iter()
+            .map(|pass| sum_smallest_to_largest(&pass.outputs))
+            .collect();
+        outputs.extend(direct_amm_outputs);
         outputs.extend(bridge_outputs);
         (remaining_out, remaining_out_num) = aggregate_output_remainder(&out_leg, &outputs);
     }
@@ -3077,7 +3180,25 @@ fn cross_offers(
         }
     }
 
-    if should_reconcile_direct_destination(
+    if !non_clob_source_spent && book_passes.iter().any(|pass| pass.inputs.len() > 1) {
+        let _scale = crate::amm_helpers::amm_number_scale_guard(ctx.rules);
+        // The endpoint steps settle the sum for each winning BookStep
+        // sandbox, in application order.
+        if let Some(source) = source_balance.as_ref() {
+            let inputs: Vec<_> = book_passes
+                .iter()
+                .map(|pass| sum_smallest_to_largest(&pass.inputs))
+                .collect();
+            reconcile_flow_source_balance_passes(ctx, source, &inputs);
+        }
+        if let Some(destination) = destination_balance.as_ref() {
+            let outputs: Vec<_> = book_passes
+                .iter()
+                .map(|pass| sum_smallest_to_largest(&pass.outputs))
+                .collect();
+            reconcile_flow_destination_balance_passes(ctx, destination, &outputs);
+        }
+    } else if should_reconcile_direct_destination(
         number_switchover,
         bridge.is_some(),
         is_sell,
@@ -3416,10 +3537,11 @@ fn try_amm_step(
         }
         // A tfSell fill can deliver more than the remaining TakerPays demand;
         // clamp the demand at zero rather than underflowing the drops/mantissa.
+        let number_switchover = ctx.rules.enabled(&feature_id("fixUniversalNumber"));
         *remaining_out = if is_sell && leg_ge(&delivered, remaining_out) {
             leg_sub(remaining_out, remaining_out)
         } else {
-            leg_sub(remaining_out, &delivered)
+            leftover_leg(remaining_out, &delivered, number_switchover)
         };
         let net_spent = if gross_input_budget {
             net_book_payment_input(&spent, input_rate)
@@ -3429,7 +3551,6 @@ fn try_amm_step(
         // Flow carries the post-AMM input budget through Number subtraction
         // once fixUniversalNumber is active. Truncating the AMM debit here can
         // leave one extra IOU ULP for the next BookStep partial take.
-        let number_switchover = ctx.rules.enabled(&feature_id("fixUniversalNumber"));
         subtract_amm_input_budgets(
             remaining_in,
             source_remaining,
@@ -3523,6 +3644,7 @@ fn try_bridge_step(
     // vault or lending amendments enable the larger mantissa.
     let _number_scale = crate::amm_helpers::amm_number_scale_guard(ctx.rules);
     let mut budget = leg_min(remaining_in, source_remaining);
+    let number_switchover = ctx.rules.enabled(&feature_id("fixUniversalNumber"));
     let prior_in = leg_to_number(in_leg).sub(&leg_to_number(remaining_in));
     let prior_out = leg_to_number(out_leg).sub(&leg_to_number(remaining_out));
     // Flow uses Fibonacci AMM chunks only while both the direct and bridge
@@ -3652,7 +3774,7 @@ fn try_bridge_step(
             demand = if leg_ge(&delivered, &demand) {
                 leg_sub(&demand, &demand)
             } else {
-                leg_sub(&demand, &delivered)
+                leftover_leg(&demand, &delivered, number_switchover)
             };
         }
         amm_ctx.update();
@@ -3713,7 +3835,6 @@ fn try_bridge_step(
     };
     let delivered = leg_from_magnitude(&total_out.to_iou(), out_leg);
     bridge_outputs.extend(pass_outs);
-    let number_switchover = ctx.rules.enabled(&feature_id("fixUniversalNumber"));
     *remaining_in =
         bridge_offer_input_remainder(remaining_in, &net_spent, number_switchover, took_self_offer);
     *source_remaining = leftover_leg(source_remaining, &spent, number_switchover);
@@ -3888,6 +4009,33 @@ fn out_for_in(in_amt: &Leg, rate: &IOUAmount, offer_out: &Leg) -> Leg {
     let out_iou =
         IOUAmount::div_round(&in_iou, rate, /*round_up*/ false).unwrap_or(IOUAmount::ZERO);
     leg_from_magnitude(&out_iou, offer_out)
+}
+
+/// BookStep::limitStepIn uses the legacy upward ceilIn until fixReducedOffersV2.
+fn book_input_limited_output(input: &Leg, rate: &IOUAmount, output: &Leg, strict: bool) -> Leg {
+    let amount = rxrpl_amount::Amount::div_round(
+        &leg_to_amount(input),
+        &rxrpl_amount::Amount::Iou(*rate),
+        output.is_xrp,
+        !strict,
+    )
+    .map(|amount| amount_to_leg(&amount, output));
+    amount.unwrap_or_else(|_| leg_sub(output, output))
+}
+
+/// TOffer::limitOut permits directed rounding after fixReducedOffersV1.
+fn book_output_limited_input(
+    output: &Leg,
+    rate: &IOUAmount,
+    input: &Leg,
+    round_up: bool,
+    strict: bool,
+) -> Leg {
+    if strict {
+        in_for_out_round(output, rate, input, round_up)
+    } else {
+        in_for_out_taker(output, rate, input)
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6575,8 +6723,10 @@ fn amm_hop(
     let pool_spent = number_to_leg(&spent_num, budget_in);
     let source_spent = if input_fee_applies {
         let mut gross = pool_spent.clone();
-        gross.iou =
-            gross_amm_book_input(&pool_spent.iou, transfer_rate_value(ctx, &budget_in.issuer));
+        gross.iou = gross_book_input_with_guard_digits(
+            &pool_spent.iou,
+            transfer_rate_value(ctx, &budget_in.issuer),
+        );
         gross
     } else {
         pool_spent.clone()
@@ -10028,7 +10178,7 @@ fn pay_out(
     owner: &AccountId,
     recipient: &AccountId,
     amount: &Leg,
-    full_take: bool,
+    owner_gives: Option<IOUAmount>,
 ) -> Result<(), TransactionResult> {
     if amount.is_xrp {
         credit_xrp(ctx, owner, -amount.drops)?;
@@ -10049,13 +10199,8 @@ fn pay_out(
     // fails the whole crossing with tecPATH_DRY and the taker's offer rests
     // uncrossed instead of consuming the issuer's resting offers.
     if owner != &amount.issuer {
-        let gross = if full_take && round && recipient != &amount.issuer {
-            let rate = transfer_rate_value(ctx, &amount.issuer);
-            let _scale = crate::amm_helpers::amm_number_scale_guard(ctx.rules);
-            gross_full_book_output(&amount.iou, rate)
-        } else {
-            grossed(&amount.iou, &transfer_rate(ctx, &amount.issuer))
-        };
+        let gross = owner_gives
+            .unwrap_or_else(|| grossed(&amount.iou, &transfer_rate(ctx, &amount.issuer)));
         credit_line(
             ctx,
             owner,
@@ -10184,35 +10329,7 @@ fn should_credit_full_take_owner_ulp(
 /// before IOUAmount normalizes through Number. Truncating the quotient at the
 /// original 16-digit mantissa loses the guard digits needed for that rounding.
 fn book_net_transfer_amount(gross: &IOUAmount, rate: u32) -> IOUAmount {
-    if gross.is_zero() {
-        return *gross;
-    }
-    // This caller has a positive canonical IOU (mantissa < 10^16) and
-    // transfer_rate_value returns a fee rate > 10^9. The unscaled quotient is
-    // below 10^16; mulRatio's decimal expansion reaches at most 10^18,
-    // which fits the signed 64-bit intermediate used by rippled.
-    debug_assert!(!gross.sign_bit());
-    debug_assert!(rate > 1_000_000_000);
-    let denominator = u128::from(rate);
-    let product = u128::from(gross.mantissa()) * 1_000_000_000;
-    let mut quotient = product / denominator;
-    let mut remainder = product % denominator;
-    let mut exponent = gross.exponent();
-    if remainder != 0 {
-        // IOUAmount.cpp mulRatio: kFl64 - ceil(log10(quotient)). The
-        // intermediate is truncated only after filling this available room.
-        let ceil_log10 = (quotient - 1).ilog10() + 1;
-        let room = 18u32.saturating_sub(ceil_log10);
-        if room > 0 {
-            let scale = 10u128.pow(room);
-            quotient *= scale;
-            remainder *= scale;
-            quotient += remainder / denominator;
-            exponent -= room as i32;
-        }
-    }
-    debug_assert!(quotient <= i64::MAX as u128);
-    rxrpl_amount::number::Number::new(false, quotient as u64, exponent).to_iou()
+    book_iou_ratio(gross, 1_000_000_000, rate, false)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -10354,54 +10471,51 @@ fn grossed(amount: &IOUAmount, rate: &IOUAmount) -> IOUAmount {
     }
 }
 
-/// BookStep's full IOU offer debit uses mulRatio with roundUp=false. Keep
-/// guard digits for Number's normalization and omit the extra upward step.
-fn gross_full_book_output(amount: &IOUAmount, rate: u32) -> IOUAmount {
-    const PARITY: u128 = 1_000_000_000;
-    if amount.is_zero() || u128::from(rate) == PARITY {
-        return *amount;
-    }
-    debug_assert!(!amount.sign_bit() && u128::from(rate) > PARITY);
-    let product = u128::from(amount.mantissa()) * u128::from(rate);
-    // Scale and trim to the 18-digit intermediate used by IOUAmount::mulRatio.
-    let quotient = product / PARITY;
-    let room = 17 - quotient.ilog10();
-    let mantissa = product * 10u128.pow(room) / PARITY;
-    Number::new(false, mantissa as u64, amount.exponent() - room as i32).to_iou()
+/// The maker's IOU debit (ownerGives) uses mulRatio with roundUp=false.
+fn gross_book_output_with_guard_digits(amount: &IOUAmount, rate: u32) -> IOUAmount {
+    book_iou_ratio(amount, rate, 1_000_000_000, false)
 }
 
-/// BookStep's input transfer fee uses rippled `mulRatio(..., roundUp=true)`.
-/// Its signed 64-bit intermediate retains available guard digits before IOU
-/// normalization;
-/// a nonzero final remainder then advances the normalized amount once more.
-/// At 105503160/TX21, BTC 0.001079810327359199 at rate 1.0015 first
-/// normalizes to gross ...238 and the remaining ratio fraction makes ...239.
-/// STAmount multiplication and the simpler IOU mul_ratio both yield ...238.
-fn gross_amm_book_input(net: &IOUAmount, rate: u32) -> IOUAmount {
-    if net.is_zero() || rate <= 1_000_000_000 || net.sign_bit() {
+/// The fee-inclusive step input uses mulRatio with roundUp=true.
+fn gross_book_input_with_guard_digits(net: &IOUAmount, rate: u32) -> IOUAmount {
+    if rate <= 1_000_000_000 || net.sign_bit() {
         return *net;
     }
-    let denominator = 1_000_000_000u128;
-    let product = u128::from(net.mantissa()) * u128::from(rate);
+    book_iou_ratio(net, rate, 1_000_000_000, true)
+}
+
+/// IOUAmount::mulRatio keeps guard digits in a signed 64-bit intermediate.
+/// Number normalizes that intermediate before the requested direction can
+/// advance the result by one unit for a still-unrepresented fraction.
+fn book_iou_ratio(
+    amount: &IOUAmount,
+    numerator: u32,
+    denominator: u32,
+    round_up: bool,
+) -> IOUAmount {
+    if amount.is_zero() || numerator == denominator {
+        return *amount;
+    }
+    debug_assert!(!amount.sign_bit());
+    // Each BookStep transfer-fee ratio has QUALITY_ONE on one side and an
+    // issuer's transfer rate on the other. The quotient is strictly positive.
+    let denominator = u128::from(denominator);
+    let product = u128::from(amount.mantissa()) * u128::from(numerator);
     let mut quotient = product / denominator;
     let mut remainder = product % denominator;
-    let mut exponent = net.exponent();
+    let mut exponent = amount.exponent();
     if remainder != 0 {
-        // IOUAmount.cpp: roomToGrow = floor(log10(INT64_MAX)) - ceil(log10(low)).
         let ceil_log10 = (quotient - 1).ilog10() + 1;
         let room = 18u32.saturating_sub(ceil_log10);
-        if room > 0 {
-            let scale = 10u128.pow(room);
-            quotient *= scale;
-            remainder *= scale;
-            quotient += remainder / denominator;
-            remainder %= denominator;
-            exponent -= room as i32;
-        }
+        let scale = 10u128.pow(room);
+        remainder *= scale;
+        quotient = quotient * scale + remainder / denominator;
+        remainder %= denominator;
+        exponent -= room as i32;
     }
     debug_assert!(quotient <= i64::MAX as u128);
-    let normalized = rxrpl_amount::number::Number::new(false, quotient as u64, exponent).to_iou();
-    if remainder == 0 {
+    let normalized = Number::new(false, quotient as u64, exponent).to_iou();
+    if !round_up || remainder == 0 {
         return normalized;
     }
     IOUAmount::from_parts(normalized.mantissa() + 1, normalized.exponent(), false)
@@ -11952,11 +12066,17 @@ fn fill_bridged(
     consume_leg(ctx, t2, &flow2.order_out, &flow2.order_in, avail2)
 }
 
-/// rippled `BasicTaker::remaining_offer` (T.cpp:141): rescale the leftover back to
-/// the ORIGINAL offer quality so the shared placement path keys the book
-/// directory on the unchanged rate. Returns tx-oriented `(pays, gets)`.
+#[derive(Clone, Copy)]
+enum RemainderSide {
+    Buy,
+    Sell,
+    LegacyFlowSell,
+}
+
+/// Rescale the leftover at the original offer quality. Returns the
+/// transaction's `(TakerPays, TakerGets)`.
 fn remaining_offer(
-    is_sell: bool,
+    side: RemainderSide,
     orig_quality: u64,
     remaining_out: &Leg,
     remaining_in: &Leg,
@@ -11977,13 +12097,13 @@ fn remaining_offer(
         );
     }
     let rate = from_rate(orig_quality).unwrap_or(IOUAmount::ZERO);
-    if is_sell {
+    if !matches!(side, RemainderSide::Buy) {
         let gets = remaining_in.clone();
         let pays = rxrpl_amount::Amount::div_round(
             &leg_to_amount(remaining_in),
             &rxrpl_amount::Amount::Iou(rate),
             out_leg.is_xrp,
-            false,
+            matches!(side, RemainderSide::LegacyFlowSell),
         )
         .map(|x| amount_to_leg(&x, out_leg))
         .unwrap_or_else(|_| out_leg.clone());
@@ -12274,7 +12394,11 @@ fn taker_cross(
     };
 
     let (remaining_pays, remaining_gets) = remaining_offer(
-        is_sell,
+        if is_sell {
+            RemainderSide::Sell
+        } else {
+            RemainderSide::Buy
+        },
         orig_quality,
         &remaining_out,
         &remaining_in,
@@ -12310,6 +12434,7 @@ mod taker_crossing_tests {
         sum_smallest_to_largest, terminal_amm_reaches_deferred_clob, terminal_budget_binds,
         zero_cost_funded_xrp_offer, zero_cost_xrp_clob_fill,
     };
+    use super::{RemainderSide, book_input_limited_output, book_output_limited_input};
     use rxrpl_amount::number::Number;
     use rxrpl_amount::{IOUAmount, from_rate, get_rate, get_rate_round_even, offer_quality};
     use rxrpl_primitives::AccountId;
@@ -12430,7 +12555,8 @@ mod taker_crossing_tests {
         ] {
             let output = IOUAmount::from_decimal_string(output).unwrap();
             assert_eq!(
-                super::gross_full_book_output(&output, 1_001_500_000).to_decimal_string(),
+                super::gross_book_output_with_guard_digits(&output, 1_001_500_000)
+                    .to_decimal_string(),
                 gross
             );
         }
@@ -12855,7 +12981,7 @@ mod taker_crossing_tests {
         );
         let quality = get_rate(&leg_as_quality_iou(&sold), &requested.iou).unwrap();
         let (pays, gets) = remaining_offer(
-            false,
+            RemainderSide::Buy,
             quality,
             &normalized,
             &xrp(12_868_512),
@@ -14268,7 +14394,7 @@ mod taker_crossing_tests {
         )
         .unwrap();
         let (pays, gets) = remaining_offer(
-            true, // sell
+            RemainderSide::Sell, // sell
             orig_q,
             &iou("30"), // remaining_out (pays) — ignored for sell
             &iou("50"), // remaining_in (gets)
@@ -14282,6 +14408,48 @@ mod taker_crossing_tests {
     }
 
     #[test]
+    fn reduced_offer_limits_use_the_amended_rounding_directions() {
+        let one = iou("1").iou;
+        // Legacy ceilOut can lose a fractional drop below 0.1. The strict
+        // demand cap rounds up and the strict maker-funds cap rounds down.
+        let output = iou("2.01");
+        let input = xrp(10);
+        assert_eq!(
+            book_output_limited_input(&output, &one, &input, true, false).drops,
+            2
+        );
+        assert_eq!(
+            book_output_limited_input(&output, &one, &input, true, true).drops,
+            3
+        );
+        assert_eq!(
+            book_output_limited_input(&output, &one, &input, false, true).drops,
+            2
+        );
+
+        assert_eq!(
+            book_input_limited_output(&iou("6.25"), &one, &input, false).drops,
+            7
+        );
+        assert_eq!(
+            book_input_limited_output(&iou("6.25"), &one, &input, true).drops,
+            6
+        );
+    }
+
+    #[test]
+    fn flow_sell_remainder_rounds_down_after_fix_reduced_offers_v1() {
+        let output = xrp(100);
+        let input = iou("100");
+        let quality = get_rate(&input.iou, &leg_as_quality_iou(&output)).unwrap();
+        let remaining_in = iou("6.25");
+        let remainder =
+            |side| remaining_offer(side, quality, &output, &remaining_in, &output, &input, true);
+        assert_eq!(remainder(RemainderSide::LegacyFlowSell).0, "7");
+        assert_eq!(remainder(RemainderSide::Sell).0, "6");
+    }
+
+    #[test]
     fn ledger_105500434_sell_remainder_rounds_output_down() {
         let pays = iou("0.078815052");
         let gets = xrp(126_900_000);
@@ -14289,7 +14457,7 @@ mod taker_crossing_tests {
             get_rate_round_even(&leg_as_quality_iou(&gets), &leg_as_quality_iou(&pays)).unwrap();
 
         let (remaining_pays, remaining_gets) = remaining_offer(
-            true,
+            RemainderSide::Sell,
             orig_q,
             &iou("0.04880669731935999"),
             &xrp(78_583_592),
@@ -14321,7 +14489,7 @@ mod taker_crossing_tests {
         let orig_quality =
             get_rate_round_even(&leg_as_quality_iou(&input), &leg_as_quality_iou(&output)).unwrap();
         let (remaining_pays, remaining_gets) = remaining_offer(
-            true,
+            RemainderSide::Sell,
             orig_quality,
             &output,
             &remaining,
@@ -14355,7 +14523,7 @@ mod taker_crossing_tests {
         let orig_quality =
             get_rate_round_even(&leg_as_quality_iou(&input), &leg_as_quality_iou(&output)).unwrap();
         let (remaining_pays, remaining_gets) = remaining_offer(
-            true,
+            RemainderSide::Sell,
             orig_quality,
             &output,
             &remaining,
@@ -14404,7 +14572,7 @@ mod taker_crossing_tests {
         )
         .unwrap();
         let (pays, gets) = remaining_offer(
-            false, // buy
+            RemainderSide::Buy, // buy
             orig_q,
             &iou("30"), // remaining_out (pays)
             &iou("50"), // remaining_in (gets) — ignored for buy
@@ -14431,7 +14599,7 @@ mod taker_crossing_tests {
         )
         .unwrap();
         let (remaining_pays, remaining_gets) = remaining_offer(
-            false,
+            RemainderSide::Buy,
             orig_q,
             &xrp(1_000_018),
             // `cross_offers`' independent subtraction produces this positive
@@ -14473,7 +14641,7 @@ mod taker_crossing_tests {
         .unwrap();
         // Exhausted (a side is zero) -> zero residual.
         let (pays, gets) = remaining_offer(
-            false,
+            RemainderSide::Buy,
             orig_q,
             &iou("0"),
             &iou("50"),
@@ -14485,7 +14653,7 @@ mod taker_crossing_tests {
         assert_eq!(gets["value"], "0");
         // Untouched (nothing crossed) -> original amounts.
         let (pays, gets) = remaining_offer(
-            false,
+            RemainderSide::Buy,
             orig_q,
             &iou("100"),
             &iou("200"),
@@ -15289,7 +15457,7 @@ mod amm_transfer_fee_tests {
         assert_eq!(output.to_xrp_drops(), 62_602_418);
         let pool_net = pool_input.to_iou();
         assert_eq!(pool_net.to_decimal_string(), "0.001079810327359199");
-        let gross = gross_amm_book_input(&pool_net, 1_001_500_000);
+        let gross = gross_book_input_with_guard_digits(&pool_net, 1_001_500_000);
         assert_eq!(gross.to_decimal_string(), "0.001081430042850239");
         assert_eq!(
             IOUAmount::add_round(&source_before, &gross)
@@ -15304,8 +15472,11 @@ mod amm_transfer_fee_tests {
             "1.768280686191949"
         );
         assert_eq!(
-            gross_amm_book_input(&IOUAmount::from_decimal_string("1").unwrap(), 1_001_500_000)
-                .to_decimal_string(),
+            gross_book_input_with_guard_digits(
+                &IOUAmount::from_decimal_string("1").unwrap(),
+                1_001_500_000
+            )
+            .to_decimal_string(),
             "1.0015"
         );
     }
@@ -16128,8 +16299,12 @@ mod taker_bridge_integration {
         let owner_before: Value =
             serde_json::from_slice(&sandbox.read(&keylet::account(&taker)).unwrap()).unwrap();
         assert_eq!(owner_before["OwnerCount"], 1);
-        let rules =
-            Rules::from_enabled([feature_id("FlowCross"), feature_id("fixUniversalNumber")]);
+        let rules = Rules::from_enabled([
+            feature_id("FlowCross"),
+            feature_id("fixUniversalNumber"),
+            feature_id("fixReducedOffersV1"),
+            feature_id("fixReducedOffersV2"),
+        ]);
         let flags = if ioc {
             TF_SELL | TF_IMMEDIATE_OR_CANCEL
         } else {
@@ -18557,6 +18732,7 @@ mod flow_cross_own_unfunded {
         let rules = Rules::from_enabled([
             feature_id("FlowCross"),
             feature_id("fixUniversalNumber"),
+            feature_id("fixReducedOffersV1"),
             feature_id("fixAMMv1_2"),
         ]);
         let seller = decode_account_id(SELLER).unwrap();
@@ -20402,8 +20578,12 @@ mod flow_cross_own_unfunded {
             "Flags": TF_SELL | TF_IMMEDIATE_OR_CANCEL,
             "TakerGets": bbr("1056.354569"), "TakerPays": usd("204.240553"),
         });
-        let rules =
-            Rules::from_enabled([feature_id("FlowCross"), feature_id("fixUniversalNumber")]);
+        let rules = Rules::from_enabled([
+            feature_id("FlowCross"),
+            feature_id("fixUniversalNumber"),
+            feature_id("fixReducedOffersV1"),
+            feature_id("fixReducedOffersV2"),
+        ]);
         assert_eq!(
             OfferCreateTransactor
                 .apply(&mut ApplyContext {
