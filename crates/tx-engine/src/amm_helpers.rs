@@ -1,4 +1,7 @@
 /// AMM helper functions for the constant-product market maker.
+use rxrpl_amendment::{Rules, feature::feature_id};
+use rxrpl_amount::number::{Number, RoundModeGuard, RoundingMode, root2};
+use rxrpl_amount::{Amount, IOUAmount};
 use rxrpl_codec::address::classic::encode_account_id;
 use rxrpl_primitives::{AccountId, Hash256};
 use rxrpl_protocol::{TransactionResult, keylet};
@@ -448,54 +451,148 @@ pub fn rounded_asset_up_xrp(
 }
 
 /// `lpTokensIn` (eq 7): LP tokens burned to withdraw an asset, given the
-/// withdraw/pool ratio `fr` (works for XRP or IOU legs). Mirrors rippled under
-/// fixAMMv1_3: the final multiply rounds tokens up (maximise burn). The caller
-/// applies `adjust_lp_tokens_withdraw`.
-pub fn lp_tokens_in_ratio(
-    fr: &rxrpl_amount::number::Number,
-    total_lp: &rxrpl_amount::IOUAmount,
-    tfee: u16,
-) -> rxrpl_amount::IOUAmount {
-    use rxrpl_amount::number::{Number, RoundModeGuard, RoundingMode, root2};
+/// withdraw/pool ratio `fr`. With fixAMMv1_3 the final multiply rounds up.
+fn lp_tokens_in_ratio(fr: &Number, total_lp: &IOUAmount, tfee: u16, round: bool) -> IOUAmount {
     let two = Number::from_int(2);
     let f1 = Number::from_int(tfee as i64).div(&Number::from_int(100_000)); // getFee
     let c = fr.mul(&f1).add(&two).sub(&f1);
     let disc = root2(c.mul(&c).sub(&Number::from_int(4).mul(fr)));
-    let frac = c.sub(&disc).div(&two);
+    let delta = c.sub(&disc);
     let t = Number::from_iou(total_lp);
+    if !round {
+        return t.mul(&delta).div(&two).to_iou();
+    }
+    let frac = delta.div(&two);
     let _g = RoundModeGuard::new(RoundingMode::Upward);
     t.mul(&frac).to_iou()
 }
 
-/// Single-asset withdraw: LP tokens burned to withdraw `withdraw` of an asset
-/// with pool balance `pool`. Mirrors rippled `lpTokensIn` (eq 7) under
-/// fixAMMv1_3 (rounds tokens up), then `adjustLPTokens` (withdraw variant).
-pub fn lp_tokens_in_single(
-    pool: u64,
-    withdraw: u64,
-    total_lp: &rxrpl_amount::IOUAmount,
-    tfee: u16,
-) -> rxrpl_amount::IOUAmount {
-    use rxrpl_amount::number::Number;
-    let fr = Number::from_int(withdraw as i64).div(&Number::from_int(pool as i64));
-    let raw = lp_tokens_in_ratio(&fr, total_lp, tfee);
-    adjust_lp_tokens_withdraw(total_lp, &raw)
+fn withdraw_number(amount: Amount) -> Number {
+    match amount {
+        Amount::Xrp(drops) => Number::from_int(drops),
+        Amount::Iou(iou) => Number::from_iou(&iou),
+    }
 }
 
-/// `ammAssetOut` (eq 8) fraction: `(t1*t1 - t1*(2-f)) / (t1*f - 1)` where
-/// `t1 = tokens/T`. Shared by the XRP and IOU output helpers.
-fn amm_asset_out_frac(
-    total_lp: &rxrpl_amount::IOUAmount,
-    tokens: &rxrpl_amount::IOUAmount,
+fn withdraw_sub(a: Amount, b: Amount) -> Amount {
+    match (a, b) {
+        (Amount::Xrp(a), Amount::Xrp(b)) => Amount::Xrp(a - b),
+        (Amount::Iou(a), Amount::Iou(b)) => {
+            Amount::Iou(Number::from_iou(&a).sub(&Number::from_iou(&b)).to_iou())
+        }
+        _ => unreachable!("a single withdrawal uses one asset"),
+    }
+}
+
+fn withdraw_gt(a: Amount, b: Amount) -> bool {
+    match (a, b) {
+        (Amount::Xrp(a), Amount::Xrp(b)) => a > b,
+        (Amount::Iou(a), Amount::Iou(b)) => a > b,
+        _ => unreachable!("a single withdrawal uses one asset"),
+    }
+}
+
+/// `ammAssetOut` (eq 8) converts the payout onto the asset's grid.
+fn amm_asset_out_single(
+    pool: Amount,
+    total_lp: &IOUAmount,
+    tokens: &IOUAmount,
     tfee: u16,
-) -> rxrpl_amount::number::Number {
-    use rxrpl_amount::number::Number;
+    round: bool,
+) -> Amount {
     let t1 = Number::from_iou(tokens).div(&Number::from_iou(total_lp));
     let f = Number::from_int(tfee as i64).div(&Number::from_int(100_000));
     let two = Number::from_int(2);
     let num = t1.mul(&t1).sub(&t1.mul(&two.sub(&f)));
     let den = t1.mul(&f).sub(&Number::from_int(1));
-    num.div(&den)
+    let to_asset = |value: Number| match pool {
+        Amount::Xrp(_) => Amount::Xrp(value.to_i64()),
+        Amount::Iou(_) => Amount::Iou(value.to_iou()),
+    };
+    if !round {
+        return to_asset(withdraw_number(pool).mul(&num).div(&den));
+    }
+    let frac = num.div(&den);
+    let _g = RoundModeGuard::new(RoundingMode::Downward);
+    to_asset(withdraw_number(pool).mul(&frac))
+}
+
+/// Price `singleWithdraw` and apply the LP and pool checks from `withdraw`.
+pub fn single_withdraw_amounts(
+    rules: &Rules,
+    pool: Amount,
+    requested: Amount,
+    total_lp: &IOUAmount,
+    holder_lp: &IOUAmount,
+    tfee: u16,
+) -> Result<(IOUAmount, Amount), TransactionResult> {
+    if total_lp.is_zero() {
+        return Err(TransactionResult::TecAmmEmpty);
+    }
+    if pool.is_zero() || pool.is_negative() || total_lp.is_negative() {
+        return Err(TransactionResult::TecInternalError);
+    }
+    if withdraw_gt(requested, pool) || *holder_lp <= IOUAmount::ZERO {
+        return Err(TransactionResult::TecAmmBalance);
+    }
+
+    let round = rules.enabled(&feature_id("fixAMMv1_3"));
+    let fix_amm_v1_1 = rules.enabled(&feature_id("fixAMMv1_1"));
+    let tokens_in = |amount| {
+        let fr = withdraw_number(amount).div(&withdraw_number(pool));
+        let tokens = lp_tokens_in_ratio(&fr, total_lp, tfee, round);
+        if round {
+            adjust_lp_tokens_withdraw(total_lp, &tokens)
+        } else {
+            tokens
+        }
+    };
+    let asset_out = |tokens: &IOUAmount| amm_asset_out_single(pool, total_lp, tokens, tfee, round);
+    let mut tokens = tokens_in(requested);
+    if tokens.is_zero() {
+        return Err(if round {
+            TransactionResult::TecAmmInvalidTokens
+        } else {
+            TransactionResult::TecAmmFailed
+        });
+    }
+
+    let mut payout = requested;
+    if round {
+        // adjustAssetOutByTokens: round-trip the adjusted burn. If the result
+        // exceeds the request, subtract the excess from the request and price
+        // it once more before capping the payout.
+        payout = asset_out(&tokens);
+        if withdraw_gt(payout, requested) {
+            let reduced = withdraw_sub(requested, withdraw_sub(payout, requested));
+            tokens = tokens_in(reduced);
+            payout = asset_out(&tokens);
+        }
+        if withdraw_gt(payout, requested) {
+            payout = requested;
+        }
+    } else {
+        // Before fixAMMv1_3, withdraw() adjusts LP tokens after singleWithdraw.
+        let adjusted = adjust_lp_tokens_withdraw(total_lp, &tokens);
+        if !adjusted.is_zero() && adjusted < tokens {
+            let actual = asset_out(if fix_amm_v1_1 { &adjusted } else { &tokens });
+            if fix_amm_v1_1 || withdraw_gt(requested, actual) {
+                payout = actual;
+            }
+        }
+        tokens = adjusted;
+    }
+
+    if tokens <= IOUAmount::ZERO || tokens > *holder_lp {
+        return Err(TransactionResult::TecAmmInvalidTokens);
+    }
+    if fix_amm_v1_1 && tokens > *total_lp {
+        return Err(TransactionResult::TecInternalError);
+    }
+    if tokens == *total_lp || !withdraw_gt(pool, payout) {
+        return Err(TransactionResult::TecAmmBalance);
+    }
+    Ok((tokens, payout))
 }
 
 /// `ammAssetOut` (eq 8): XRP drops paid out for burning `tokens` LP, minimised
@@ -506,10 +603,9 @@ pub fn amm_asset_out_single_xrp(
     tokens: &rxrpl_amount::IOUAmount,
     tfee: u16,
 ) -> u64 {
-    use rxrpl_amount::number::{Number, RoundModeGuard, RoundingMode};
-    let frac = amm_asset_out_frac(total_lp, tokens, tfee);
-    let _g = RoundModeGuard::new(RoundingMode::Downward);
-    Number::from_int(pool as i64).mul(&frac).to_xrp_drops()
+    amm_asset_out_single(Amount::Xrp(pool as i64), total_lp, tokens, tfee, true)
+        .drops()
+        .unwrap() as u64
 }
 
 /// `ammAssetOut` (eq 8): IOU value paid out for burning `tokens` LP, minimised
@@ -520,10 +616,8 @@ pub fn amm_asset_out_single_iou(
     tokens: &rxrpl_amount::IOUAmount,
     tfee: u16,
 ) -> rxrpl_amount::number::Number {
-    use rxrpl_amount::number::{Number, RoundModeGuard, RoundingMode};
-    let frac = amm_asset_out_frac(total_lp, tokens, tfee);
-    let _g = RoundModeGuard::new(RoundingMode::Downward);
-    Number::from_iou(&pool.mul(&frac).to_iou())
+    let output = amm_asset_out_single(Amount::Iou(pool.to_iou()), total_lp, tokens, tfee, true);
+    Number::from_iou(&output.iou().unwrap())
 }
 
 /// `getRoundedLPTokens(T, frac, Withdraw)`: `adjustLPTokens(T, multiply(T, frac,
@@ -1168,6 +1262,87 @@ pub fn adjust_lp_balance(
 mod tests {
     use super::*;
     use rxrpl_amount::number::Number;
+
+    #[test]
+    fn single_asset_withdraw_xrp_reprices_only_an_overshoot() {
+        let rules = Rules::from_enabled([feature_id("fixAMMv1_1"), feature_id("fixAMMv1_3")]);
+        let _scale = amm_number_scale_guard(&rules);
+        for (pool, requested, supply, fee, burn, payout) in [
+            (1000, 360, "100", 0, "20", 360),
+            (1000, 1, "100", 0, "0.0500125062539", 0),
+            (
+                4_547_019_884_180_932,
+                500_000_000_000_000,
+                "91645721.0445199",
+                1000,
+                "5210061.2365428",
+                499_999_999_999_997,
+            ),
+        ] {
+            let total = parse_iou_value(supply);
+            assert_eq!(
+                single_withdraw_amounts(
+                    &rules,
+                    Amount::Xrp(pool),
+                    Amount::Xrp(requested),
+                    &total,
+                    &total,
+                    fee,
+                ),
+                Ok((parse_iou_value(burn), Amount::Xrp(payout))),
+                "withdraw {requested} drops from {pool}"
+            );
+        }
+    }
+
+    #[test]
+    fn single_asset_withdraw_legacy_reprices_with_adjusted_tokens_only_after_fix_amm_v1_1() {
+        let legacy = Rules::from_enabled([feature_id("fixUniversalNumber")]);
+        let first =
+            Rules::from_enabled([feature_id("fixUniversalNumber"), feature_id("fixAMMv1_1")]);
+        let _scale = amm_number_scale_guard(&legacy);
+        let total = parse_iou_value("91645721.0445199");
+        for (rules, payout) in [(&legacy, "5000000"), (&first, "5000000.000000027")] {
+            assert_eq!(
+                single_withdraw_amounts(
+                    rules,
+                    Amount::Iou(parse_iou_value("45470198.84180932")),
+                    Amount::Iou(parse_iou_value("5000000")),
+                    &total,
+                    &total,
+                    1000,
+                ),
+                Ok((
+                    parse_iou_value("5210061.23654285"),
+                    Amount::Iou(parse_iou_value(payout)),
+                ))
+            );
+        }
+    }
+
+    #[test]
+    fn single_asset_withdraw_zero_burn_uses_amendment_result() {
+        let first = Rules::from_enabled([feature_id("fixAMMv1_1")]);
+        let modern = Rules::from_enabled([feature_id("fixAMMv1_1"), feature_id("fixAMMv1_3")]);
+        let _scale = amm_number_scale_guard(&modern);
+        let total = parse_iou_value("100");
+        for (rules, result) in [
+            (&first, TransactionResult::TecAmmFailed),
+            (&modern, TransactionResult::TecAmmInvalidTokens),
+        ] {
+            assert_eq!(
+                single_withdraw_amounts(
+                    rules,
+                    Amount::Xrp(10_000_000_000_000_000),
+                    Amount::Xrp(1),
+                    &total,
+                    &total,
+                    0,
+                ),
+                Err(result)
+            );
+        }
+    }
 
     // Mainnet tx 90BC32E8… (ledger 105255844): XRP->BEAR AMM swap, SendMax 100
     // drops, tfee 967. rippled delivers exactly 0.03775571 BEAR. The 19-digit
