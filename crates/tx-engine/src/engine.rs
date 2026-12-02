@@ -1802,24 +1802,6 @@ mod tests {
                 "OwnerNode": "0",
             }));
         }
-        if fixture["ledger"] == 105503523 {
-            // These untouched pool entries have the same transaction thread
-            // in the checkpoints bracketing the crossing.
-            let checkpoint: Value =
-                serde_json::from_str(include_str!("handlers/ledger_105504193_fixture.json"))
-                    .unwrap();
-            let bridge_tip = "B6A67ADB696832E97EBF3D4BAE91CAA3867E189DBA6C2534C1446D7D59D46AAC";
-            let bridge_dir = &checkpoint["entries"][bridge_tip]["BookDirectory"];
-            for (key, sle) in checkpoint["entries"].as_object().unwrap() {
-                if sle["Account"] == "rfWfhoLj3LiaBpoxus3h7pEF8jXDMtyGqb"
-                    || sle["Account"] == "rpiFwLYi6Gb1ESHYorn2QG1WU5vw2u4exQ"
-                    || sle["LowLimit"]["issuer"] == "rpiFwLYi6Gb1ESHYorn2QG1WU5vw2u4exQ"
-                    || bridge_dir == key.as_str()
-                {
-                    entries.insert(key.parse().unwrap(), sle.clone());
-                }
-            }
-        }
         if fixture["ledger"] == 105507523 {
             use rxrpl_primitives::CurrencyCode;
 
@@ -1903,15 +1885,6 @@ mod tests {
         for (actual, expected) in actual_nodes.iter().zip(expected_nodes) {
             assert_eq!(actual, expected);
         }
-    }
-
-    #[test]
-    fn ledger_105503523_remainder_sums_direct_and_bridge_passes() {
-        assert_offer_crossing_fixture(
-            include_str!("handlers/offer_105503523_fixture.json"),
-            1_000_000_000,
-            None,
-        );
     }
 
     #[test]

@@ -2277,7 +2277,7 @@ fn apply_paths_payment_multi(
             .then(|| send_max_num.div(&deliver_req));
 
     let mut amm_ctx = crate::handlers::flow::AmmContext::new(strands.len() > 1);
-    let (delivered_num, _spent_num, mut preserve_output_ulp, pass_count) =
+    let (delivered_num, _spent_num, mut preserve_output_ulp, pass_inputs) =
         crate::handlers::offer_create::flow_multi(
             ctx,
             &src_id,
@@ -2289,6 +2289,7 @@ fn apply_paths_payment_multi(
             limit_rate.as_ref(),
             &mut amm_ctx,
         );
+    let pass_count = pass_inputs.len();
     let mut source_xrp_exhausted = false;
     if let Some(before) = source_xrp_before {
         let settled = before.saturating_sub(helpers::get_balance(&acct));
