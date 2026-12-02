@@ -410,7 +410,7 @@ fn frozen(account_flags: u32, line: &Value, issuer_side: Side) -> bool {
         || helpers::get_flags(line) & issuer_side.flag(LSF_LOW_FREEZE) != 0
 }
 
-fn lp_token_frozen(
+pub(super) fn lp_token_frozen(
     view: &dyn ReadView,
     holder: &AccountId,
     issuer: &Value,

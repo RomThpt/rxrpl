@@ -3,6 +3,10 @@
 mod offer_453_tests;
 
 #[cfg(test)]
+#[path = "offer_479_tests.rs"]
+mod offer_479_tests;
+
+#[cfg(test)]
 #[path = "offer_bridge_amm_tests.rs"]
 mod offer_bridge_amm_tests;
 
@@ -14,6 +18,7 @@ use rxrpl_amount::{
 use rxrpl_codec::address::classic::{decode_account_id, encode_account_id};
 use rxrpl_primitives::{AccountId, Hash256};
 use rxrpl_protocol::TransactionResult;
+use rxrpl_protocol::flags::account_root::{LSF_GLOBAL_FREEZE, LSF_REQUIRE_AUTH};
 use rxrpl_protocol::keylet;
 use serde_json::Value;
 use std::collections::{HashSet, VecDeque};
@@ -21,6 +26,14 @@ use std::collections::{HashSet, VecDeque};
 use crate::helpers;
 use crate::owner_dir::{add_to_book_dir, add_to_owner_dir};
 use crate::transactor::{ApplyContext, PreclaimContext, PreflightContext, Transactor};
+use crate::view::read_view::ReadView;
+
+const LSF_DISALLOW_INCOMING_TRUSTLINE: u32 = 0x2000_0000;
+const LSF_LOW_AUTH: u32 = 0x0004_0000;
+const LSF_HIGH_AUTH: u32 = 0x0008_0000;
+const LSF_LOW_FREEZE: u32 = 0x0040_0000;
+const LSF_HIGH_FREEZE: u32 = 0x0080_0000;
+const LSF_DEEP_FREEZE: u32 = 0x0600_0000;
 
 fn u64_hex(n: u64) -> String {
     format!("{n:016X}")
@@ -1034,6 +1047,169 @@ fn tick_round_amounts(
 /// Places an order on the decentralized exchange.
 pub struct OfferCreateTransactor;
 
+fn preclaim_offer(ctx: &PreclaimContext<'_>, tap_retry: bool) -> Result<(), TransactionResult> {
+    let account_str = helpers::get_account(ctx.tx)?;
+    let account = decode_account_id(account_str).map_err(|_| TransactionResult::TemMalformed)?;
+    let bytes = ctx
+        .view
+        .read(&keylet::account(&account))
+        .ok_or(TransactionResult::TerNoAccount)?;
+    let root = serde_json::from_slice(&bytes).map_err(|_| TransactionResult::TefInternal)?;
+    let pays = Leg::parse(&ctx.tx["TakerPays"]).ok_or(TransactionResult::TemBadOffer)?;
+    let gets = Leg::parse(&ctx.tx["TakerGets"]).ok_or(TransactionResult::TemBadOffer)?;
+    let pays_issuer = offer_issuer(ctx.view, &pays);
+    let gets_issuer = offer_issuer(ctx.view, &gets);
+    if [&pays_issuer, &gets_issuer]
+        .into_iter()
+        .flatten()
+        .any(|issuer| helpers::get_flags(issuer) & LSF_GLOBAL_FREEZE != 0)
+    {
+        return Err(TransactionResult::TecFrozen);
+    }
+
+    if !offer_is_funded(
+        ctx.view,
+        ctx.rules,
+        &account,
+        &root,
+        &gets,
+        gets_issuer.as_ref(),
+    ) {
+        return Err(TransactionResult::TecUnfundedOffer);
+    }
+    if ctx.tx["OfferSequence"]
+        .as_u64()
+        .is_some_and(|seq| seq >= u64::from(helpers::get_sequence(&root)))
+    {
+        return Err(TransactionResult::TemBadSequence);
+    }
+    if ctx.tx["Expiration"]
+        .as_u64()
+        .is_some_and(|exp| exp <= u64::from(ctx.view.parent_close_time()))
+    {
+        return Err(TransactionResult::TecExpired);
+    }
+    if !pays.is_xrp {
+        check_accept_asset(ctx, &account, &pays, pays_issuer.as_ref(), tap_retry)?;
+    }
+    if ctx.rules.enabled(&feature_id("PermissionedDEX")) {
+        if let Some(domain_id) = ctx.tx.get("DomainID").and_then(Value::as_str) {
+            check_domain_membership(ctx, &account, domain_id)?;
+        }
+    }
+    Ok(())
+}
+
+fn offer_issuer(view: &dyn ReadView, asset: &Leg) -> Option<Value> {
+    if asset.is_xrp {
+        return None;
+    }
+    view.read(&keylet::account(&asset.issuer))
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+}
+
+fn offer_is_funded(
+    view: &dyn ReadView,
+    rules: &rxrpl_amendment::Rules,
+    account: &AccountId,
+    root: &Value,
+    gets: &Leg,
+    issuer: Option<&Value>,
+) -> bool {
+    if gets.is_xrp {
+        return helpers::get_balance(root)
+            > view.fees().account_reserve(helpers::get_owner_count(root));
+    }
+    if gets.issuer == *account {
+        return true;
+    }
+    let issuer_is_low = gets.issuer < *account;
+    let freeze = if issuer_is_low {
+        LSF_LOW_FREEZE
+    } else {
+        LSF_HIGH_FREEZE
+    };
+    let Some(line) = offer_trust_line(view, account, gets) else {
+        return false;
+    };
+    if helpers::get_flags(&line) & (freeze | LSF_DEEP_FREEZE) != 0
+        || issuer.is_some_and(|root| helpers::get_flags(root) & LSF_GLOBAL_FREEZE != 0)
+    {
+        return false;
+    }
+    if rules.enabled(&feature_id("fixFrozenLPTokenTransfer"))
+        && !issuer.is_some_and(|root| {
+            matches!(
+                super::check_cash::lp_token_frozen(view, account, root),
+                Ok(Some(false))
+            )
+        })
+    {
+        return false;
+    }
+    // The RippleState balance is stored from the low account's perspective.
+    line["Balance"]["value"]
+        .as_str()
+        .and_then(|value| IOUAmount::from_decimal_string(value).ok())
+        .is_some_and(|balance| !balance.is_zero() && balance.is_negative() == issuer_is_low)
+}
+
+fn offer_trust_line(view: &dyn ReadView, holder: &AccountId, asset: &Leg) -> Option<Value> {
+    view.read(&keylet::trust_line(holder, &asset.issuer, &asset.currency))
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+}
+
+fn check_accept_asset(
+    ctx: &PreclaimContext<'_>,
+    holder: &AccountId,
+    asset: &Leg,
+    issuer: Option<&Value>,
+    tap_retry: bool,
+) -> Result<(), TransactionResult> {
+    let issuer = issuer.ok_or(if tap_retry {
+        TransactionResult::TerNoAccount
+    } else {
+        TransactionResult::TecNoIssuer
+    })?;
+    if asset.issuer == *holder {
+        return Ok(());
+    }
+
+    let issuer_flags = helpers::get_flags(issuer);
+    let require_auth = issuer_flags & LSF_REQUIRE_AUTH != 0;
+    let require_line = require_auth
+        || (issuer_flags & LSF_DISALLOW_INCOMING_TRUSTLINE != 0
+            && ctx.rules.enabled(&feature_id("fixCleanup3_4_0")));
+    let Some(line) = offer_trust_line(ctx.view, holder, asset) else {
+        return if require_line {
+            Err(if tap_retry {
+                TransactionResult::TerNoLine
+            } else {
+                TransactionResult::TecNoLine
+            })
+        } else {
+            Ok(())
+        };
+    };
+    let flags = helpers::get_flags(&line);
+    let issuer_auth = if asset.issuer < *holder {
+        LSF_LOW_AUTH
+    } else {
+        LSF_HIGH_AUTH
+    };
+    if require_auth && flags & issuer_auth == 0 {
+        return Err(if tap_retry {
+            TransactionResult::TerNoAuth
+        } else {
+            TransactionResult::TecNoAuth
+        });
+    }
+    if flags & LSF_DEEP_FREEZE != 0 {
+        return Err(TransactionResult::TecFrozen);
+    }
+    Ok(())
+}
+
 impl Transactor for OfferCreateTransactor {
     fn preflight(&self, ctx: &PreflightContext<'_>) -> Result<(), TransactionResult> {
         if ctx.tx.get("TakerPays").is_none() {
@@ -1041,6 +1217,19 @@ impl Transactor for OfferCreateTransactor {
         }
         if ctx.tx.get("TakerGets").is_none() {
             return Err(TransactionResult::TemBadOffer);
+        }
+        // MPT offers require MPTokensV2 support.
+        if ["TakerPays", "TakerGets"]
+            .iter()
+            .any(|field| ctx.tx[field].get("mpt_issuance_id").is_some())
+        {
+            return Err(TransactionResult::TemDisabled);
+        }
+        if ctx.tx["Expiration"].as_u64() == Some(0) {
+            return Err(TransactionResult::TemBadExpiration);
+        }
+        if ctx.tx["OfferSequence"].as_u64() == Some(0) {
+            return Err(TransactionResult::TemBadSequence);
         }
 
         // Cannot have both sides be XRP
@@ -1074,29 +1263,11 @@ impl Transactor for OfferCreateTransactor {
     }
 
     fn preclaim(&self, ctx: &PreclaimContext<'_>) -> Result<(), TransactionResult> {
-        let account_str = helpers::get_account(ctx.tx)?;
-        let account_id =
-            decode_account_id(account_str).map_err(|_| TransactionResult::TemMalformed)?;
-        let key = keylet::account(&account_id);
+        preclaim_offer(ctx, false)
+    }
 
-        if !ctx.view.exists(&key) {
-            return Err(TransactionResult::TerNoAccount);
-        }
-
-        // PermissionedDEX gates only domain-scoped offers (those carrying a
-        // DomainID); an open offer trades on the public book unrestricted. rippled
-        // authorises a domain offer only for members of the domain named by the
-        // tx's DomainID (the DomainID is the PermissionedDomain object's index) —
-        // the trader must hold an accepted credential matching the domain's
-        // AcceptedCredentials. This has nothing to do with the traded assets'
-        // issuers.
-        if ctx.rules.enabled(&feature_id("PermissionedDEX")) {
-            if let Some(domain_id) = ctx.tx.get("DomainID").and_then(|v| v.as_str()) {
-                check_domain_membership(ctx, &account_id, domain_id)?;
-            }
-        }
-
-        Ok(())
+    fn preclaim_retriable(&self, ctx: &PreclaimContext<'_>) -> Result<(), TransactionResult> {
+        preclaim_offer(ctx, true)
     }
 
     fn apply(&self, ctx: &mut ApplyContext<'_>) -> Result<TransactionResult, TransactionResult> {
@@ -1134,31 +1305,6 @@ impl Transactor for OfferCreateTransactor {
         // engine (parent sandbox) before doApply, so they are charged even when
         // this transaction ends in a tec claim below.
 
-        // Unfunded check (rippled preclaim): an offer must be at least partially
-        // funded in the asset it sells (TakerGets), else tecUNFUNDED_OFFER — fee
-        // and sequence charged, no offer placed, no crossing. accountFunds: an
-        // IOU side is the holder's trust-line balance (the issuer of its own
-        // currency is always funded); an XRP side is the liquid balance above the
-        // owner reserve (`xrpLiquid`).
-        let owner_count = acct.get("OwnerCount").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-        let funded = match Leg::parse(&taker_gets) {
-            Some(g) if g.is_xrp => {
-                // preclaim runs before the fee is taken; add it back to the
-                // post-fee balance the parent sandbox left us.
-                let pre_fee = helpers::get_balance(&acct).saturating_add(helpers::get_fee(ctx.tx));
-                pre_fee > ctx.fees.account_reserve(owner_count)
-            }
-            Some(g) => !owner_funds_leg(ctx, &account_id, &g).is_zero(),
-            None => true,
-        };
-        if !funded {
-            let nb = serde_json::to_vec(&acct).map_err(|_| TransactionResult::TemMalformed)?;
-            ctx.view
-                .update(acct_key, nb)
-                .map_err(|_| TransactionResult::TemMalformed)?;
-            return Ok(TransactionResult::TecUnfundedOffer);
-        }
-
         // OfferSequence (cancel-and-replace): rippled deletes the account's own
         // offer at that sequence before crossing — removed from its book and
         // owner directories with the owner reserve released. It is not an error
@@ -1182,6 +1328,21 @@ impl Transactor for OfferCreateTransactor {
                 crate::owner_dir::remove_from_owner_dir(ctx.view, &account_id, &cancel_key)?;
                 let _ = ctx.view.erase(&cancel_key);
                 helpers::adjust_owner_count(&mut acct, -1);
+            }
+        }
+
+        // The fee may have consumed the last liquid XRP since preclaim.
+        if let Some(gets) = Leg::parse(&taker_gets) {
+            let issuer = offer_issuer(ctx.view, &gets);
+            if !offer_is_funded(
+                ctx.view,
+                ctx.rules,
+                &account_id,
+                &acct,
+                &gets,
+                issuer.as_ref(),
+            ) {
+                return Ok(TransactionResult::TecUnfundedOffer);
             }
         }
 
@@ -10861,22 +11022,11 @@ fn check_domain_membership(
 /// deep-frozen line can neither receive nor send). XRP and the issuer's own
 /// asset are never deep-frozen.
 fn is_deep_frozen(ctx: &mut ApplyContext<'_>, account: &AccountId, asset: &Leg) -> bool {
-    const LSF_LOW_DEEP_FREEZE: u64 = 0x0200_0000;
-    const LSF_HIGH_DEEP_FREEZE: u64 = 0x0400_0000;
     if asset.is_xrp || &asset.issuer == account {
         return false;
     }
-    let Some(tl_bytes) =
-        ctx.view
-            .read(&keylet::trust_line(account, &asset.issuer, &asset.currency))
-    else {
-        return false;
-    };
-    let Ok(tl) = serde_json::from_slice::<Value>(&tl_bytes) else {
-        return false;
-    };
-    let flags = tl.get("Flags").and_then(Value::as_u64).unwrap_or(0);
-    flags & (LSF_LOW_DEEP_FREEZE | LSF_HIGH_DEEP_FREEZE) != 0
+    offer_trust_line(ctx.view, account, asset)
+        .is_some_and(|line| helpers::get_flags(&line) & LSF_DEEP_FREEZE != 0)
 }
 
 fn reap_own_unfunded_inverse_tip(
