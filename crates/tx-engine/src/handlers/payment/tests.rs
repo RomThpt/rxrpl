@@ -1581,8 +1581,8 @@ fn put_trust_line(ledger: &mut Ledger, holder: &str, issuer: &str, currency: &st
     let tl = serde_json::json!({
         "LedgerEntryType": "RippleState",
         "Balance": { "currency": currency, "issuer": issuer, "value": format!("{stored}") },
-        "LowLimit": { "currency": currency, "issuer": low_addr, "value": "0" },
-        "HighLimit": { "currency": currency, "issuer": high_addr, "value": "1000" },
+        "LowLimit": { "currency": currency, "issuer": low_addr, "value": if holder_is_low { "1000" } else { "0" } },
+        "HighLimit": { "currency": currency, "issuer": high_addr, "value": if holder_is_low { "0" } else { "1000" } },
         "Flags": 0,
     });
     ledger
@@ -2154,7 +2154,13 @@ fn ledger_105504459_direct_iou_requires_destination_capacity() {
 
     let fees = FeeSettings::default();
     let source_before = ledger.get_state(&source_key).unwrap().to_vec();
-    let destination_before = ledger.get_state(&destination_key).unwrap().to_vec();
+    let mut destination_line: Value =
+        serde_json::from_slice(ledger.get_state(&destination_key).unwrap()).unwrap();
+    destination_line["LowLimit"]["value"] = "0".into();
+    let destination_before = serde_json::to_vec(&destination_line).unwrap();
+    ledger
+        .put_state(destination_key, destination_before.clone())
+        .unwrap();
     let rules = Rules::new();
     let tx = serde_json::json!({
         "TransactionType": "Payment",
@@ -2398,6 +2404,246 @@ fn ledger_105507035_same_issue_send_max_respects_destination_limit() {
                     nodes[0]["ModifiedNode"]["LedgerIndex"],
                     account_key.to_string()
                 );
+            }
+        }
+    }
+}
+
+#[test]
+fn ledger_105505004_direct_iou_with_over_limit_destination_is_dry() {
+    check_direct_iou_limit_fixture(105505004);
+}
+
+#[test]
+fn ledger_105506435_direct_iou_with_over_limit_low_destination_is_dry() {
+    check_direct_iou_limit_fixture(105506435);
+}
+
+#[test]
+fn ledger_105506436_direct_iou_with_over_limit_high_destination_is_dry() {
+    check_direct_iou_limit_fixture(105506436);
+}
+
+#[test]
+fn ledger_105506445_direct_iou_with_zero_balance_and_limit_is_dry() {
+    check_direct_iou_limit_fixture(105506445);
+}
+
+fn check_direct_iou_limit_fixture(sequence: u32) {
+    let fixtures: Value =
+        serde_json::from_str(include_str!("direct_iou_limit_fixtures.json")).unwrap();
+    let fixture = &fixtures[sequence.to_string()];
+    let tx = &fixture["tx"];
+    let oracle = &fixture["oracle_meta"];
+    let source_node = &oracle["AffectedNodes"][0]["ModifiedNode"];
+    let source_key: Hash256 = source_node["LedgerIndex"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let mut source_before = source_node["FinalFields"].clone();
+    source_before
+        .as_object_mut()
+        .unwrap()
+        .extend(source_node["PreviousFields"].as_object().unwrap().clone());
+    for field in ["LedgerEntryType", "PreviousTxnID", "PreviousTxnLgrSeq"] {
+        source_before[field] = source_node[field].clone();
+    }
+
+    let mut ledger = Ledger::genesis();
+    ledger.header.sequence = sequence;
+    ledger
+        .put_state(
+            source_key,
+            rxrpl_codec::binary::encode(&source_before).unwrap(),
+        )
+        .unwrap();
+    for account in [&tx["Destination"], &tx["Amount"]["issuer"]] {
+        put_account(&mut ledger, account.as_str().unwrap(), "100000000", None);
+    }
+    let mut lines_before = Vec::new();
+    for entry in fixture["trust_lines_before"].as_array().unwrap() {
+        let key: Hash256 = entry["LedgerIndex"].as_str().unwrap().parse().unwrap();
+        let mut line = entry.clone();
+        line.as_object_mut().unwrap().remove("LedgerIndex");
+        let before = rxrpl_codec::binary::encode(&line).unwrap();
+        ledger.put_state(key, before.clone()).unwrap();
+        lines_before.push((key, before));
+    }
+    let mut registry = crate::registry::TransactorRegistry::new();
+    crate::handlers::register_phase_a(&mut registry);
+    let engine = crate::engine::TxEngine::new_without_sig_check(registry);
+    let rules = Rules::from_enabled([feature_id("fixUniversalNumber")]);
+
+    let result = engine
+        .apply(tx, &mut ledger, &rules, &FeeSettings::default())
+        .unwrap();
+    assert_eq!(result, TransactionResult::TecPathDry);
+    let txid = rxrpl_protocol::tx::compute_tx_hash(tx).unwrap();
+    assert_eq!(txid.to_string(), fixture["txid"].as_str().unwrap());
+    let (_, metadata) =
+        rxrpl_codec::binary::decode_tx_leaf(ledger.tx_map.get(&txid).unwrap()).unwrap();
+    assert_eq!(metadata["TransactionResult"], oracle["TransactionResult"]);
+    assert_eq!(metadata["AffectedNodes"], oracle["AffectedNodes"]);
+    assert_eq!(
+        metadata.get("DeliveredAmount"),
+        oracle.get("DeliveredAmount")
+    );
+
+    let mut source_after = source_node["FinalFields"].clone();
+    source_after["LedgerEntryType"] = source_node["LedgerEntryType"].clone();
+    source_after["PreviousTxnID"] = fixture["txid"].clone();
+    source_after["PreviousTxnLgrSeq"] = sequence.into();
+    assert_eq!(
+        ledger.get_state(&source_key).unwrap(),
+        rxrpl_codec::binary::encode(&source_after).unwrap()
+    );
+    for (key, before) in lines_before {
+        assert_eq!(ledger.get_state(&key).unwrap(), before, "trust line {key}");
+    }
+}
+
+#[test]
+fn direct_iou_payment_caps_each_debt_direction() {
+    use TransactionResult::{TecPathDry, TecPathPartial};
+    use rxrpl_protocol::flags::payment::{TF_LIMIT_QUALITY, TF_PARTIAL_PAYMENT};
+
+    // Balances are from each holder's perspective. A negative destination
+    // balance is a holding the issuer can redeem without charging its rate.
+    for (source, issuer_limit, dest, dest_limit, send_max, flags, minimum, expected) in [
+        ("100", "0", "6", "5", None, 0, None, Err(TecPathDry)),
+        ("100", "0", "3", "5", None, 0, None, Err(TecPathPartial)),
+        (
+            "100",
+            "0",
+            "3",
+            "5",
+            None,
+            TF_PARTIAL_PAYMENT,
+            None,
+            Ok(("97.5", "5", Some("2"))),
+        ),
+        (
+            "100",
+            "0",
+            "-6",
+            "0",
+            None,
+            TF_LIMIT_QUALITY,
+            None,
+            Ok(("95", "-1", None)),
+        ),
+        ("100", "0", "-3", "0", None, 0, None, Err(TecPathPartial)),
+        (
+            "100",
+            "0",
+            "-3",
+            "0",
+            None,
+            TF_PARTIAL_PAYMENT,
+            Some("4"),
+            Err(TecPathPartial),
+        ),
+        (
+            "100",
+            "0",
+            "-3",
+            "0",
+            None,
+            TF_PARTIAL_PAYMENT,
+            Some("3"),
+            Ok(("97", "0", Some("3"))),
+        ),
+        (
+            "100",
+            "0",
+            "-3",
+            "10",
+            Some("5.5"),
+            0,
+            None,
+            Ok(("94.5", "2", None)),
+        ),
+        (
+            "3",
+            "4",
+            "0",
+            "10",
+            Some("5.75"),
+            0,
+            None,
+            Ok(("-2.6", "5", None)),
+        ),
+        ("-4", "4", "0", "10", None, 0, None, Err(TecPathDry)),
+    ] {
+        let mut ledger = Ledger::genesis();
+        put_account(&mut ledger, ISSUER, "100000000", Some(1_250_000_000));
+        put_account(&mut ledger, ALICE, "50000000", None);
+        put_account(&mut ledger, BOB, "50000000", None);
+        let issuer = decode_account_id(ISSUER).unwrap();
+        let currency = helpers::currency_to_bytes("USD");
+        let mut put_line = |holder, balance, holder_limit, issuer_limit| {
+            let holder_id = decode_account_id(holder).unwrap();
+            let balance = IOUAmount::from_decimal_string(balance).unwrap();
+            let holder_side = iou("USD", holder, holder_limit);
+            let issuer_side = iou("USD", ISSUER, issuer_limit);
+            let (low, high, stored) = if holder_id.as_bytes() < issuer.as_bytes() {
+                (holder_side, issuer_side, balance)
+            } else {
+                (issuer_side, holder_side, balance.negate())
+            };
+            let line = serde_json::json!({
+                "LedgerEntryType": "RippleState", "Flags": 0,
+                "Balance": iou("USD", "rrrrrrrrrrrrrrrrrrrrBZbvji", &stored.to_decimal_string()),
+                "LowLimit": low, "HighLimit": high,
+            });
+            let key = keylet::trust_line(&holder_id, &issuer, &currency);
+            ledger
+                .put_state(key, serde_json::to_vec(&line).unwrap())
+                .unwrap();
+            key
+        };
+        let source_key = put_line(ALICE, source, "1000", issuer_limit);
+        let dest_key = put_line(BOB, dest, dest_limit, "1000");
+        let mut tx = serde_json::json!({
+            "TransactionType": "Payment", "Account": ALICE, "Destination": BOB,
+            "Amount": iou("USD", ISSUER, "5"), "Flags": flags, "Fee": "10",
+        });
+        if let Some(maximum) = send_max {
+            tx["SendMax"] = iou("USD", ISSUER, maximum);
+        }
+        if let Some(minimum) = minimum {
+            tx["DeliverMin"] = iou("USD", ISSUER, minimum);
+        }
+        let fees = FeeSettings::default();
+        let view = LedgerView::with_fees(&ledger, fees.clone());
+        let mut sandbox = Sandbox::new(&view);
+        let rules = Rules::from_enabled([feature_id("fixUniversalNumber")]);
+        let mut ctx = ApplyContext {
+            tx: &tx,
+            view: &mut sandbox,
+            rules: &rules,
+            fees: &fees,
+        };
+        let actual = PaymentTransactor.apply(&mut ctx);
+        match expected {
+            Ok((source_after, dest_after, delivered)) => {
+                assert_eq!(actual, Ok(TransactionResult::TesSuccess), "{tx}");
+                for (holder, expected) in [(ALICE, source_after), (BOB, dest_after)] {
+                    let holder = decode_account_id(holder).unwrap();
+                    let balance = exact_iou_holding(&sandbox, &holder, &issuer, &currency).unwrap();
+                    assert_eq!(balance.to_decimal_string(), expected, "{tx}");
+                }
+                assert_eq!(
+                    sandbox.take_delivered_amount(),
+                    delivered.map(|value| iou("USD", ISSUER, value))
+                );
+            }
+            Err(error) => {
+                assert_eq!(actual, Err(error), "{tx}");
+                assert_eq!(sandbox.read(&source_key), view.read(&source_key));
+                assert_eq!(sandbox.read(&dest_key), view.read(&dest_key));
+                assert_eq!(sandbox.take_delivered_amount(), None);
             }
         }
     }
