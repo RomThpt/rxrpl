@@ -1,3 +1,4 @@
+use rxrpl_amendment::feature::feature_id;
 use rxrpl_codec::address::classic::decode_account_id;
 use rxrpl_protocol::{TransactionResult, keylet};
 
@@ -92,7 +93,6 @@ impl Transactor for OracleSetTransactor {
             serde_json::json!({
                 "LedgerEntryType": "Oracle",
                 "Owner": account_str,
-                "OracleDocumentID": doc_id,
                 "Flags": 0,
                 // Owner-directory page hint (SoeRequired).
                 "OwnerNode": format!("{:016X}", owner_node.unwrap()),
@@ -207,6 +207,12 @@ impl Transactor for OracleSetTransactor {
             entry["PriceDataSeries"] = serde_json::Value::Array(merged);
         }
 
+        if entry.get("OracleDocumentID").is_none()
+            && ctx.rules.enabled(&feature_id("fixIncludeKeyletFields"))
+        {
+            entry["OracleDocumentID"] = serde_json::Value::from(doc_id);
+        }
+
         let entry_data = serde_json::to_vec(&entry).map_err(|_| TransactionResult::TefInternal)?;
 
         if is_create {
@@ -233,13 +239,20 @@ impl Transactor for OracleSetTransactor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::TxEngine;
     use crate::fees::FeeSettings;
+    use crate::registry::TransactorRegistry;
     use crate::transactor::{ApplyContext, PreclaimContext, PreflightContext};
     use crate::view::ledger_view::LedgerView;
     use crate::view::read_view::ReadView;
     use crate::view::sandbox::Sandbox;
     use rxrpl_amendment::Rules;
+    use rxrpl_codec::binary::decode_tx_leaf;
     use rxrpl_ledger::Ledger;
+    use rxrpl_ledger::sle_codec::{decode_state, encode_sle};
+    use rxrpl_primitives::Hash256;
+    use rxrpl_protocol::TransactionType;
+    use serde_json::{Value, json};
 
     const ALICE: &str = "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh";
 
@@ -259,6 +272,81 @@ mod tests {
             .put_state(key, serde_json::to_vec(&account).unwrap())
             .unwrap();
         ledger
+    }
+
+    fn oracle_engine() -> TxEngine {
+        let mut registry = TransactorRegistry::new();
+        registry.register(TransactionType::OracleSet, OracleSetTransactor);
+        TxEngine::new(registry)
+    }
+
+    #[test]
+    fn ledger_105508683_backfills_oracle_document_id() {
+        let fixture: Value =
+            serde_json::from_str(include_str!("ledger_105508683_oracle_set.json")).unwrap();
+        let tx = &fixture["tx"];
+        let expected = &fixture["oracle_meta"];
+        let txid = fixture["txid"].as_str().unwrap().parse().unwrap();
+        let mut ledger = Ledger::genesis();
+        ledger.header.sequence = fixture["ledger"].as_u64().unwrap() as u32;
+        // The metadata records this transaction after one earlier transaction.
+        ledger
+            .add_transaction(Hash256::new([0; 32]), vec![0])
+            .unwrap();
+
+        let nodes = expected["AffectedNodes"].as_array().unwrap();
+        for affected in nodes {
+            let node = &affected["ModifiedNode"];
+            let key = node["LedgerIndex"].as_str().unwrap().parse().unwrap();
+            let mut entry = node["FinalFields"].clone();
+            if node["LedgerEntryType"] == "Oracle" {
+                // This was an addition, so it has no value in PreviousFields.
+                entry.as_object_mut().unwrap().remove("OracleDocumentID");
+            }
+            entry
+                .as_object_mut()
+                .unwrap()
+                .extend(node["PreviousFields"].as_object().unwrap().clone());
+            for field in ["LedgerEntryType", "PreviousTxnID", "PreviousTxnLgrSeq"] {
+                entry[field] = node[field].clone();
+            }
+            let bytes = encode_sle(&serde_json::to_vec(&entry).unwrap()).unwrap();
+            ledger.put_state(key, bytes).unwrap();
+        }
+
+        let rules = Rules::from_enabled(
+            [
+                "PriceOracle",
+                "fixPriceOracleOrder",
+                "fixIncludeKeyletFields",
+            ]
+            .map(feature_id),
+        );
+        let fees = FeeSettings {
+            base_fee: 10,
+            reserve_base: 1_000_000,
+            reserve_increment: 200_000,
+        };
+        let result = oracle_engine()
+            .apply(tx, &mut ledger, &rules, &fees)
+            .unwrap();
+        assert_eq!(json!(result.code()), expected["TransactionResult"]);
+        let (stored_tx, metadata) = decode_tx_leaf(ledger.tx_map.get(&txid).unwrap()).unwrap();
+        assert_eq!(&stored_tx, tx);
+        assert_eq!(&metadata, expected);
+
+        for affected in nodes {
+            let node = &affected["ModifiedNode"];
+            let key = node["LedgerIndex"].as_str().unwrap().parse().unwrap();
+            let mut expected_entry = node["FinalFields"].clone();
+            expected_entry["LedgerEntryType"] = node["LedgerEntryType"].clone();
+            expected_entry["PreviousTxnID"] = fixture["txid"].clone();
+            expected_entry["PreviousTxnLgrSeq"] = fixture["ledger"].clone();
+            assert_eq!(
+                decode_state(ledger.get_state(&key).unwrap()).unwrap(),
+                expected_entry
+            );
+        }
     }
 
     #[test]
@@ -358,12 +446,22 @@ mod tests {
     }
 
     #[test]
-    fn apply_creates_oracle_entry() {
+    fn apply_creates_oracle_entry_with_amendment_gated_document_id() {
+        for include_keylet_fields in [false, true] {
+            check_create_oracle_entry(include_keylet_fields);
+        }
+    }
+
+    fn check_create_oracle_entry(include_keylet_fields: bool) {
         let ledger = setup_account();
         let fees = FeeSettings::default();
         let view = LedgerView::with_fees(&ledger, fees.clone());
         let mut sandbox = Sandbox::new(&view);
-        let rules = Rules::new();
+        let rules = if include_keylet_fields {
+            Rules::from_enabled([feature_id("fixIncludeKeyletFields")])
+        } else {
+            Rules::from_enabled([feature_id("fixPriceOracleOrder")])
+        };
 
         let tx = serde_json::json!({
             "TransactionType": "OracleSet",
@@ -392,6 +490,10 @@ mod tests {
 
         let entry_bytes = sandbox.read(&oracle_key).unwrap();
         let entry: serde_json::Value = serde_json::from_slice(&entry_bytes).unwrap();
+        assert_eq!(
+            entry.get("OracleDocumentID").and_then(Value::as_u64),
+            include_keylet_fields.then_some(1)
+        );
         assert_eq!(entry["Provider"].as_str().unwrap(), "chainlink");
         assert_eq!(entry["Owner"].as_str().unwrap(), ALICE);
         // The created Oracle carries the owner-directory page hint (sfOwnerNode)
@@ -406,5 +508,64 @@ mod tests {
         let account_bytes = sandbox.read(&account_key).unwrap();
         let account: serde_json::Value = serde_json::from_slice(&account_bytes).unwrap();
         assert_eq!(account["OwnerCount"].as_u64().unwrap(), 1);
+    }
+
+    #[test]
+    fn apply_updates_oracle_document_id_only_if_amended_and_absent() {
+        // Use a distinct stored ID to detect a write to an already present field.
+        for (amendment, stored_id, expected_id) in [
+            ("fixPriceOracleOrder", None, None),
+            ("fixIncludeKeyletFields", None, Some(1)),
+            ("fixIncludeKeyletFields", Some(0), Some(0)),
+        ] {
+            let mut ledger = setup_account();
+            let account_id = decode_account_id(ALICE).unwrap();
+            let key = keylet::oracle(&account_id, 1);
+            let mut entry = json!({
+                "LedgerEntryType": "Oracle",
+                "Owner": ALICE,
+                "PriceDataSeries": [
+                    {"PriceData": {"BaseAsset": "XRP", "QuoteAsset": "USD", "AssetPrice": "500"}}
+                ],
+                "LastUpdateTime": 1000,
+            });
+            if let Some(id) = stored_id {
+                entry["OracleDocumentID"] = json!(id);
+            }
+            ledger
+                .put_state(key, serde_json::to_vec(&entry).unwrap())
+                .unwrap();
+            let fees = FeeSettings::default();
+            let view = LedgerView::with_fees(&ledger, fees.clone());
+            let mut sandbox = Sandbox::new(&view);
+            let rules = Rules::from_enabled([feature_id(amendment)]);
+            let tx = json!({
+                "TransactionType": "OracleSet",
+                "Account": ALICE,
+                "OracleDocumentID": 1,
+                "LastUpdateTime": 1001,
+                "PriceDataSeries": [
+                    {"PriceData": {"BaseAsset": "XRP", "QuoteAsset": "USD", "AssetPrice": "501"}}
+                ],
+                "Fee": "12",
+                "Sequence": 1,
+            });
+            let mut ctx = ApplyContext {
+                tx: &tx,
+                view: &mut sandbox,
+                rules: &rules,
+                fees: &fees,
+            };
+            assert_eq!(
+                OracleSetTransactor.apply(&mut ctx),
+                Ok(TransactionResult::TesSuccess)
+            );
+            let updated: Value = serde_json::from_slice(&sandbox.read(&key).unwrap()).unwrap();
+            assert_eq!(updated["LastUpdateTime"], 1001);
+            assert_eq!(
+                updated.get("OracleDocumentID").and_then(Value::as_u64),
+                expected_id
+            );
+        }
     }
 }
