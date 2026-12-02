@@ -62,10 +62,14 @@ continues only when the repaired account hash matches the oracle. Divergent
 rows include `resynced` or `resync_error`, and the survey summary counts
 successful repairs in `resynced`. Survey mode conflicts with `--output-state`.
 
-`--canonical-only` reports the canonical attempt after a divergence and skips
-the retry in the oracle's `TransactionIndex` order. The summary includes
-`"canonical_only": true` when enabled. It can be used with survey mode or
-checkpoint output.
+When canonical replay diverges, the worker can infer ordering salt bits from
+the oracle's `TransactionIndex` and retry canonical multi-pass replay. Live
+builds know the accepted consensus set hash. Historical ledgers omit unapplied
+transactions that can change that hash. Successful recoveries report
+`"salt_recovered": true` and increment the summary's `salt_recovered` count.
+`--canonical-only` keeps salt recovery and skips direct replay in oracle order.
+The summary includes `"canonical_only": true` when enabled. Use
+`--no-salt-recovery` to disable salt inference for diagnostics.
 
 ## Protocol conventions
 

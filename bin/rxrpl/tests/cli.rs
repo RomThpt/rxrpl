@@ -58,6 +58,7 @@ fn canonical_only_combines_with_resync_or_output_state() {
             "2",
             "--compact",
             "--canonical-only",
+            "--no-salt-recovery",
             flag,
             value,
         ]);
@@ -65,6 +66,7 @@ fn canonical_only_combines_with_resync_or_output_state() {
             cli.command,
             Commands::ReplaySegment {
                 canonical_only: true,
+                no_salt_recovery: true,
                 compact: true,
                 ..
             }

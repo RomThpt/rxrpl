@@ -21,6 +21,7 @@ use rxrpl_ledger::{Ledger, LedgerHeader};
 use rxrpl_primitives::Hash256;
 use rxrpl_shamap::{SHAMap, SHAMapError, SortedAccountStateBuilder, transaction_set_root};
 
+use crate::canonical_tx_set::decode_account_and_seq;
 use crate::play_forward::{
     TxSet, all_handlers_engine, fees_for_ledger, replay_forward, replay_forward_observed_order,
     transaction_id,
@@ -69,9 +70,10 @@ pub struct TxReport {
 /// Per-ledger replay result: the three hashes computed vs the mainnet header.
 pub struct LedgerReport {
     pub seq: u64,
-    /// True when the closed-ledger `TransactionIndex` order was required because
-    /// the original consensus candidate-set salt was absent from the XSCP pack.
+    /// True when directly replaying in `TransactionIndex` order matched.
     pub observed_order_replay: bool,
+    /// True when canonical replay matched with inferred salt bits.
+    pub salt_recovered: bool,
     pub account_hash_match: bool,
     pub tx_hash_match: bool,
     pub ledger_hash_match: bool,
@@ -104,14 +106,17 @@ pub struct ReplaySummary {
     pub ledger_hash_mismatches: usize,
     pub drops_mismatches: usize,
     pub observed_order_replays: usize,
+    pub salt_recovered: usize,
     pub stopped_early: bool,
     pub resynced: usize,
 }
 
 #[derive(Clone, Copy, Default)]
 pub struct ReplayOptions<'a> {
-    /// Report canonical execution without retrying in oracle transaction order.
+    /// Disable the fallback that applies transactions directly in oracle order.
     pub canonical_only: bool,
+    /// Disable inference of canonical ordering salt bits from oracle order.
+    pub no_salt_recovery: bool,
     /// Shell command used to fetch oracle state after a divergence.
     pub resync_cmd: Option<&'a str>,
 }
@@ -135,6 +140,53 @@ fn observed_order_txset(rec: &LedgerRecord) -> Result<TxSet, String> {
         .into_iter()
         .map(|(_, txid, blob)| (txid, blob))
         .collect())
+}
+
+/// A live build salts CanonicalTXSet with the accepted consensus map hash.
+/// Closed-ledger history only has applied transactions, so its set hash can
+/// differ. Infer the ordering bits that `TransactionIndex` reveals and keep
+/// the computed hash's bits wherever the history leaves them undetermined.
+fn recover_canonical_salt(
+    mut salt: Hash256,
+    observed_accounts: impl IntoIterator<Item = [u8; 20]>,
+) -> Hash256 {
+    let mut constrained = [0u8; 20];
+    let mut constrain = |before: [u8; 20], after: [u8; 20]| {
+        let Some((byte, (a, b))) = before
+            .into_iter()
+            .zip(after)
+            .enumerate()
+            .find(|(_, (a, b))| a != b)
+        else {
+            return true;
+        };
+        // The salted keys compare big-endian. At the first differing bit,
+        // XOR must clear the earlier account's bit and set the later one's.
+        let bit = 0x80u8 >> (a ^ b).leading_zeros();
+        let change = (salt.0[byte] ^ a) & bit;
+        if constrained[byte] & change != 0 {
+            return false;
+        }
+        salt.0[byte] ^= change;
+        constrained[byte] |= bit;
+        true
+    };
+
+    let mut previous = None;
+    let mut displaced = Vec::new();
+    for account in observed_accounts {
+        if previous.is_some_and(|before| !constrain(before, account)) {
+            displaced.push(account);
+        } else {
+            previous = Some(account);
+        }
+    }
+    // Deferred transactions also run in canonical order within each pass.
+    // Pass boundaries are unknown, so only keep compatible tail constraints.
+    for pair in displaced.windows(2) {
+        constrain(pair[0], pair[1]);
+    }
+    salt
 }
 
 fn take<'a>(b: &'a [u8], off: &mut usize, n: usize) -> Result<&'a [u8], String> {
@@ -736,6 +788,7 @@ where
         ledger_hash_mismatches: 0,
         drops_mismatches: 0,
         observed_order_replays: 0,
+        salt_recovered: 0,
         stopped_early: false,
         resynced: 0,
     };
@@ -756,20 +809,41 @@ where
         let set_hash = transaction_set_root(&txids);
         let fees = fees_for_ledger(&parent);
 
-        let canonical_outcome = replay_forward(&parent, set_hash, txset, &hdr, &engine, &fees)
+        let mut outcome = replay_forward(&parent, set_hash, txset, &hdr, &engine, &fees)
             .map_err(|e| format!("replay of ledger {seq} failed: {e:?}"))?;
-        let mut outcome = canonical_outcome;
         let mut observed_order_replay = false;
-        if !options.canonical_only
-            && (!outcome.is_faithful() || outcome.failed != 0)
+        let mut salt_recovered = false;
+        if (!outcome.is_faithful() || outcome.failed != 0)
+            && (!options.no_salt_recovery || !options.canonical_only)
             && let Ok(ordered) = observed_order_txset(rec)
-            && let Ok(observed) =
-                replay_forward_observed_order(&parent, ordered, &hdr, &engine, &fees)
-            && observed.is_faithful()
-            && observed.failed == 0
         {
-            outcome = observed;
-            observed_order_replay = true;
+            if !options.no_salt_recovery {
+                let salt = recover_canonical_salt(
+                    set_hash,
+                    ordered
+                        .iter()
+                        .map(|(_, blob)| decode_account_and_seq(blob).0),
+                );
+                if salt != set_hash
+                    && let Ok(recovered) =
+                        replay_forward(&parent, salt, ordered.clone(), &hdr, &engine, &fees)
+                    && recovered.is_faithful()
+                    && recovered.failed == 0
+                {
+                    outcome = recovered;
+                    salt_recovered = true;
+                }
+            }
+            if !salt_recovered
+                && !options.canonical_only
+                && let Ok(observed) =
+                    replay_forward_observed_order(&parent, ordered, &hdr, &engine, &fees)
+                && observed.is_faithful()
+                && observed.failed == 0
+            {
+                outcome = observed;
+                observed_order_replay = true;
+            }
         }
 
         let txs = emitted_meta(&outcome.ledger, &rec.txs)?;
@@ -791,6 +865,7 @@ where
         let mut report = LedgerReport {
             seq,
             observed_order_replay,
+            salt_recovered,
             account_hash_match: outcome.account_hash_match,
             tx_hash_match: outcome.tx_hash_match,
             ledger_hash_match: outcome.ledger_hash_match,
@@ -817,6 +892,7 @@ where
         summary.ledger_hash_mismatches += usize::from(!report.ledger_hash_match);
         summary.drops_mismatches += usize::from(!report.drops_match);
         summary.observed_order_replays += usize::from(report.observed_order_replay);
+        summary.salt_recovered += usize::from(report.salt_recovered);
         let must_stop = !report.account_hash_match || !report.drops_match || report.failed != 0;
 
         let carried = if let Some(command) = options.resync_cmd
@@ -1397,6 +1473,57 @@ mod tests {
         );
     }
 
+    #[test]
+    fn salt_recovery_overrides_only_the_first_differing_bits() {
+        let salt = Hash256([0x65; 32]);
+        let account = |first, last| {
+            let mut id = [0; 20];
+            id[0] = first;
+            id[19] = last;
+            id
+        };
+        let a = account(0x80, 0x50);
+        let mut expected = salt;
+        expected.0[0] = 0x85;
+        expected.0[19] = 0x65 | 0x10;
+        assert_eq!(recover_canonical_salt(salt, []), salt);
+        assert_eq!(recover_canonical_salt(salt, [a, a]), salt);
+        assert_eq!(
+            recover_canonical_salt(
+                salt,
+                [
+                    a,
+                    a,
+                    account(0x80, 0x40),
+                    account(0xc0, 0),
+                    account(0x00, 0),
+                    account(0x20, 0),
+                ]
+            ),
+            expected,
+        );
+    }
+
+    #[test]
+    fn salt_recovery_displaces_conflicts_and_uses_compatible_tail_order() {
+        let salt = Hash256([0xd5; 32]);
+        let mut expected = salt;
+        // 00 -> 80 fixes bit 7 to zero. The conflicting accounts form a tail
+        // where 60 -> 40 fixes bit 5, and 40 -> 60 cannot undo it.
+        expected.0[0] = 0x65;
+        assert_eq!(
+            recover_canonical_salt(
+                salt,
+                [0x00, 0x80, 0x60, 0x40, 0x60, 0x70].map(|first| {
+                    let mut id = [0; 20];
+                    id[0] = first;
+                    id
+                })
+            ),
+            expected,
+        );
+    }
+
     fn empty_parent(sequence: u32) -> Ledger {
         let mut state = SHAMap::account_state();
         let mut header = LedgerHeader::new();
@@ -1424,6 +1551,148 @@ mod tests {
             &fees_for_ledger(parent),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn recovered_salt_replays_the_canonical_retry_pass() {
+        use crate::canonical_tx_set::canonical_order;
+        use rxrpl_codec::address::classic::encode_account_id;
+        use rxrpl_primitives::AccountId;
+        use rxrpl_protocol::keylet;
+        use serde_json::json;
+
+        let accounts = [
+            AccountId([0x20; 20]),
+            AccountId([0x80; 20]),
+            AccountId([0x40; 20]),
+        ];
+        let [first, funder, unfunded] = accounts.map(|id| encode_account_id(&id));
+        let mut parent = Ledger::genesis();
+        for (id, address) in [(accounts[0], &first), (accounts[1], &funder)] {
+            let sle = rxrpl_codec::binary::encode(&json!({
+                "LedgerEntryType": "AccountRoot", "Account": address, "Balance": "1000000000",
+                "Sequence": 1, "OwnerCount": 0, "Flags": 0,
+                "PreviousTxnID": Hash256::ZERO, "PreviousTxnLgrSeq": 1,
+            }))
+            .unwrap();
+            parent.put_state(keylet::account(&id), sle).unwrap();
+        }
+        parent.close(10, 0).unwrap();
+        let mut state = tempfile::NamedTempFile::new().unwrap();
+        write_state_pack(&mut state, 1, &parent.state_map).unwrap();
+
+        let tx = |json| {
+            let blob = rxrpl_codec::binary::encode(&json).unwrap();
+            (transaction_id(&blob), blob)
+        };
+        let fund = tx(json!({
+            "TransactionType": "Payment", "Account": funder, "Destination": unfunded,
+            "Amount": "250000000", "Fee": "10", "Sequence": 1,
+        }));
+        let deferred = tx(json!({
+            "TransactionType": "AccountSet", "Account": unfunded, "SetFlag": 1,
+            "Fee": "10", "Sequence": 1,
+        }));
+        let (first_tx, recorded_hash) = (0..256)
+            .find_map(|tag| {
+                let first_tx = tx(json!({
+                    "TransactionType": "AccountSet", "Account": first, "SourceTag": tag,
+                    "Fee": "10", "Sequence": 1,
+                }));
+                let hash = transaction_set_root(&[first_tx.0, fund.0, deferred.0]);
+                (hash.0[0] & 0x80 != 0).then_some((first_tx, hash))
+            })
+            .unwrap();
+        let recorded = vec![deferred.clone(), fund.clone(), first_tx.clone()];
+
+        // Include an unapplied candidate whose presence flips the top salt bit.
+        let (extra, accepted_hash) = (0..256)
+            .find_map(|tag| {
+                let extra = tx(json!({
+                    "TransactionType": "AccountSet", "Account": first, "SourceTag": tag,
+                    "SetFlag": 1, "ClearFlag": 1, "Fee": "10", "Sequence": 1,
+                }));
+                let hash = transaction_set_root(&[first_tx.0, fund.0, deferred.0, extra.0]);
+                (hash.0[0] & 0x80 == 0).then_some((extra, hash))
+            })
+            .unwrap();
+        let mut accepted = recorded.clone();
+        accepted.push(extra);
+        let close = LedgerHeader {
+            close_time: 20,
+            close_time_resolution: 10,
+            ..LedgerHeader::new()
+        };
+        let engine = all_handlers_engine();
+        let fees = fees_for_ledger(&parent);
+        let oracle =
+            replay_forward(&parent, accepted_hash, accepted, &close, &engine, &fees).unwrap();
+        assert_eq!((oracle.applied, oracle.failed), (3, 1));
+        let mut records: Vec<_> = recorded.iter().map(|(_, blob)| tx_record(blob)).collect();
+        let oracle_meta = emitted_meta(&oracle.ledger, &records).unwrap();
+        for (record, report) in records.iter_mut().zip(oracle_meta) {
+            record.meta_blob = report.meta_blob;
+        }
+        let pack = ledger_pack(
+            1,
+            &[
+                (1, parent.header.to_raw_bytes(), Vec::new()),
+                (2, oracle.ledger.header.to_raw_bytes(), records),
+            ],
+        );
+
+        let replay = |options| {
+            let mut reports = Vec::new();
+            let (summary, _) =
+                replay_segment_from_file(state.path(), &[&pack], 1, 2, 2, options, |report| {
+                    reports.push(report);
+                    Ok(())
+                })
+                .unwrap();
+            (summary, reports.pop().unwrap())
+        };
+        let canonical_only = ReplayOptions {
+            canonical_only: true,
+            ..ReplayOptions::default()
+        };
+        let (summary, original) = replay(ReplayOptions {
+            no_salt_recovery: true,
+            ..canonical_only
+        });
+        assert_eq!(summary.salt_recovered, 0);
+        assert!(!original.tx_hash_match && !original.ledger_hash_match);
+
+        let (summary, recovered) = replay(canonical_only);
+        assert_eq!(summary.salt_recovered, 1);
+        assert_eq!(summary.observed_order_replays, 0);
+        assert!(recovered.salt_recovered && !recovered.observed_order_replay);
+        assert!(
+            recovered.account_hash_match
+                && recovered.tx_hash_match
+                && recovered.ledger_hash_match
+                && recovered.drops_match
+        );
+        assert_eq!((recovered.applied, recovered.failed), (3, 0));
+        let indices: Vec<_> = recovered
+            .txs
+            .iter()
+            .map(|report| {
+                rxrpl_codec::binary::decode(&report.meta_blob).unwrap()["TransactionIndex"]
+                    .as_u64()
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(indices, [2, 1, 0]);
+
+        // The recovered salt still sorts the unfunded account before the
+        // funding payment. Its observed index 2 requires a retry pass.
+        let salt = recover_canonical_salt(recorded_hash, accounts.map(|id| id.0));
+        let order: Vec<_> = canonical_order(salt, recorded)
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        let position = |txid| order.iter().position(|id| *id == txid).unwrap();
+        assert!(position(deferred.0) < position(fund.0));
     }
 
     #[test]
@@ -1520,7 +1789,10 @@ mod tests {
         let first = canonical[0].0;
         let second = canonical[1].0;
 
-        let (summary, resume, reports) = replay(ReplayOptions::default());
+        let (summary, resume, reports) = replay(ReplayOptions {
+            no_salt_recovery: true,
+            ..ReplayOptions::default()
+        });
         assert_eq!(summary.observed_order_replays, 1);
         assert!(reports[0].observed_order_replay);
         assert!(
@@ -1533,7 +1805,8 @@ mod tests {
 
         let options = ReplayOptions {
             canonical_only: true,
-            resync_cmd: None,
+            no_salt_recovery: true,
+            ..ReplayOptions::default()
         };
         let (summary, resume, reports) = replay(options);
         assert_eq!(summary.observed_order_replays, 0);

@@ -249,6 +249,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             output_state,
             resync_cmd,
             canonical_only,
+            no_salt_recovery,
             compact,
         } => {
             let checkpoint = resolve_replay_range(checkpoint, start, end)?;
@@ -261,6 +262,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 output_state: output_state.as_deref(),
                 resync_cmd: resync_cmd.as_deref(),
                 canonical_only,
+                no_salt_recovery,
                 compact,
             });
         }
@@ -583,6 +585,7 @@ struct ReplaySegmentOptions<'a> {
     output_state: Option<&'a std::path::Path>,
     resync_cmd: Option<&'a str>,
     canonical_only: bool,
+    no_salt_recovery: bool,
     compact: bool,
 }
 
@@ -596,6 +599,7 @@ fn cmd_replay_segment(
         output_state,
         resync_cmd,
         canonical_only,
+        no_salt_recovery,
         compact,
     }: ReplaySegmentOptions<'_>,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -616,6 +620,7 @@ fn cmd_replay_segment(
     };
     let options = ReplayOptions {
         canonical_only,
+        no_salt_recovery,
         resync_cmd,
     };
     let (summary, resume_ledger) =
@@ -654,6 +659,7 @@ fn cmd_replay_segment(
             "ledger_hash_mismatches": summary.ledger_hash_mismatches,
             "drops_mismatches": summary.drops_mismatches,
             "observed_order_replays": summary.observed_order_replays,
+            "salt_recovered": summary.salt_recovered,
             "stopped_early": summary.stopped_early,
         }
     });
@@ -707,6 +713,9 @@ fn replay_ledger_json(r: &rxrpl_node::replay_worker::LedgerReport, compact: bool
         "expected_drops": r.expected_drops,
         "txs": txs,
     });
+    if r.salt_recovered {
+        line["salt_recovered"] = Value::Bool(true);
+    }
     match &r.resync {
         Some(Ok(())) => line["resynced"] = Value::Bool(true),
         Some(Err(error)) => line["resync_error"] = Value::from(error.as_str()),
@@ -739,6 +748,7 @@ mod tests {
         LedgerReport {
             seq: 42,
             observed_order_replay: false,
+            salt_recovered: false,
             account_hash_match: true,
             tx_hash_match: true,
             ledger_hash_match: true,
@@ -806,6 +816,21 @@ mod tests {
                 "ABCD"
             );
         }
+    }
+
+    #[test]
+    fn replay_rows_mark_only_successful_salt_recovery() {
+        let mut recovered = report();
+        assert!(
+            replay_ledger_json(&recovered, true)
+                .get("salt_recovered")
+                .is_none()
+        );
+        recovered.salt_recovered = true;
+        let row = replay_ledger_json(&recovered, true);
+        assert_eq!(row["salt_recovered"], true);
+        assert_eq!(row["observed_order_replay"], false);
+        assert!(row["txs"][0].get("meta").is_none());
     }
 
     #[test]
