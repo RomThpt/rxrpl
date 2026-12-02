@@ -1638,6 +1638,325 @@ mod tests {
         }
     }
 
+    fn assert_offer_crossing_fixture(json: &str, transfer_rate: u32, amm: Option<(&str, u16)>) {
+        use rxrpl_primitives::Hash256;
+        use std::collections::BTreeMap;
+
+        let fixture: Value = serde_json::from_str(json).unwrap();
+        let tx = &fixture["tx"];
+        let expected = &fixture["oracle_meta"];
+        let mut entries = BTreeMap::<Hash256, Value>::new();
+        let mut offers = Vec::new();
+        for node in expected["AffectedNodes"].as_array().unwrap() {
+            let (action, node) = node.as_object().unwrap().iter().next().unwrap();
+            if action == "CreatedNode" {
+                continue;
+            }
+            let key = node["LedgerIndex"].as_str().unwrap().parse().unwrap();
+            let mut fields = node["FinalFields"].as_object().unwrap().clone();
+            if let Some(previous) = node["PreviousFields"].as_object() {
+                fields.extend(previous.clone());
+            }
+            for name in ["PreviousTxnID", "PreviousTxnLgrSeq"] {
+                if let Some(previous) = node.get(name) {
+                    fields.insert(name.into(), previous.clone());
+                }
+            }
+            fields.insert("LedgerEntryType".into(), node["LedgerEntryType"].clone());
+            let mut sle = Value::Object(fields);
+            match sle["LedgerEntryType"].as_str().unwrap() {
+                "DirectoryNode" => {
+                    // A surviving owner page can also hold unrelated entries
+                    // that do not appear in this transaction's metadata.
+                    sle["Indexes"] = if action == "ModifiedNode" && sle.get("Owner").is_some() {
+                        serde_json::json!([Hash256::ZERO.to_string()])
+                    } else {
+                        serde_json::json!([])
+                    };
+                }
+                "Offer" => offers.push((key, sle.clone())),
+                _ => {}
+            }
+            entries.insert(key, sle);
+        }
+
+        // Metadata suppresses Indexes. Reinsert the affected offers in their
+        // recorded pages. Use sequence order where the page order is absent.
+        offers.sort_by_key(|(_, offer)| offer["Sequence"].as_u64().unwrap());
+        for (key, offer) in offers {
+            let account = offer["Account"].as_str().unwrap();
+            let owner = keylet::owner_dir(&decode_account_id(account).unwrap());
+            let book = offer["BookDirectory"].as_str().unwrap().parse().unwrap();
+            for (root, page, owner_dir) in [(owner, "OwnerNode", true), (book, "BookNode", false)] {
+                let page = u64::from_str_radix(offer[page].as_str().unwrap(), 16).unwrap();
+                let dir = entries
+                    .entry(keylet::dir_node(&root, page))
+                    .or_insert_with(|| {
+                        let mut dir = serde_json::json!({
+                            "LedgerEntryType": "DirectoryNode",
+                            "RootIndex": root.to_string(),
+                            "Flags": 0,
+                            "Indexes": [],
+                        });
+                        if owner_dir {
+                            dir["Owner"] = account.into();
+                        } else {
+                            dir["ExchangeRate"] = root.to_string()[48..].into();
+                        }
+                        dir
+                    });
+                dir["Indexes"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(key.to_string().into());
+                if owner_dir && page != 0 && !entries.contains_key(&root) {
+                    // The owner-directory walk needs a link to the affected
+                    // page even when the root did not change.
+                    entries.insert(
+                        root,
+                        serde_json::json!({
+                            "LedgerEntryType": "DirectoryNode", "RootIndex": root.to_string(),
+                            "Owner": account, "Flags": 0, "Indexes": [],
+                            "IndexNext": format!("{page:016X}"),
+                            "IndexPrevious": format!("{page:016X}"),
+                        }),
+                    );
+                }
+            }
+        }
+        for node in expected["AffectedNodes"].as_array().unwrap() {
+            let offer = &node["CreatedNode"];
+            if offer["LedgerEntryType"] != "Offer" {
+                continue;
+            }
+            if let Some(page) = offer["NewFields"]["OwnerNode"].as_str() {
+                let owner = offer["NewFields"]["Account"].as_str().unwrap();
+                let root = keylet::owner_dir(&decode_account_id(owner).unwrap());
+                entries.entry(root).or_insert_with(|| {
+                    serde_json::json!({
+                        "LedgerEntryType": "DirectoryNode", "RootIndex": root.to_string(),
+                        "Owner": owner, "Flags": 0, "Indexes": [],
+                        "IndexNext": page, "IndexPrevious": page,
+                    })
+                });
+            }
+        }
+        // Untouched issuer accounts are absent from transaction metadata.
+        for amount in [&tx["TakerGets"], &tx["TakerPays"]] {
+            if let Some(issuer) = amount["issuer"].as_str() {
+                let key = keylet::account(&decode_account_id(issuer).unwrap());
+                entries.entry(key).or_insert_with(|| {
+                    serde_json::json!({
+                        "LedgerEntryType": "AccountRoot", "Account": issuer, "Balance": "10000000",
+                        "Flags": 0x0080_0000, "OwnerCount": 0, "Sequence": 1,
+                        "TransferRate": transfer_rate,
+                    })
+                });
+            }
+        }
+        if let Some((amount, trading_fee)) = amm {
+            let pool = entries
+                .values()
+                .find(|sle| sle.get("AMMID").is_some())
+                .unwrap();
+            let account = pool["Account"].as_str().unwrap();
+            let key = pool["AMMID"].as_str().unwrap().parse().unwrap();
+            let xrp = serde_json::json!({"currency": "XRP"});
+            let issued = serde_json::json!({
+                "currency": tx[amount]["currency"], "issuer": tx[amount]["issuer"]
+            });
+            let lp = crate::amm_helpers::lp_currency_from_assets(&xrp, &issued).unwrap();
+            entries.insert(key, serde_json::json!({
+                "LedgerEntryType": "AMM", "Account": account, "TradingFee": trading_fee, "Flags": 0,
+                "Asset": xrp, "Asset2": issued,
+                "LPTokenBalance": {"currency": hex::encode_upper(lp), "issuer": account, "value": "1"},
+                "OwnerNode": "0",
+            }));
+        }
+        if fixture["ledger"] == 105503523 {
+            // These untouched pool entries have the same transaction thread
+            // in the checkpoints bracketing the crossing.
+            let checkpoint: Value =
+                serde_json::from_str(include_str!("handlers/ledger_105504193_fixture.json"))
+                    .unwrap();
+            let bridge_tip = "B6A67ADB696832E97EBF3D4BAE91CAA3867E189DBA6C2534C1446D7D59D46AAC";
+            let bridge_dir = &checkpoint["entries"][bridge_tip]["BookDirectory"];
+            for (key, sle) in checkpoint["entries"].as_object().unwrap() {
+                if sle["Account"] == "rfWfhoLj3LiaBpoxus3h7pEF8jXDMtyGqb"
+                    || sle["Account"] == "rpiFwLYi6Gb1ESHYorn2QG1WU5vw2u4exQ"
+                    || sle["LowLimit"]["issuer"] == "rpiFwLYi6Gb1ESHYorn2QG1WU5vw2u4exQ"
+                    || bridge_dir == key.as_str()
+                {
+                    entries.insert(key.parse().unwrap(), sle.clone());
+                }
+            }
+        }
+        if fixture["ledger"] == 105507523 {
+            use rxrpl_primitives::CurrencyCode;
+
+            // The observed XRP and XAH deltas imply a Fibonacci AMM quote.
+            // Supply a worse, untouched direct tip to keep that strand active.
+            let owner = "rU8QEjAbNbXDnBR7kx9TLPXsAEng3axsz4";
+            let sequence = 1;
+            let key = keylet::offer(&decode_account_id(owner).unwrap(), sequence);
+            let asset = |name| {
+                let amount: &Value = &tx[name];
+                (
+                    amount["currency"]
+                        .as_str()
+                        .unwrap()
+                        .parse::<CurrencyCode>()
+                        .unwrap()
+                        .to_bytes(),
+                    decode_account_id(amount["issuer"].as_str().unwrap()).unwrap(),
+                )
+            };
+            let (in_currency, in_issuer) = asset("TakerGets");
+            let (out_currency, out_issuer) = asset("TakerPays");
+            let book = keylet::book_dir(&in_currency, &in_issuer, &out_currency, &out_issuer);
+            let quality = "57232BFF5F46C000"; // 990 XAH per RLUSD
+            let mut dir = book.to_string();
+            dir.replace_range(48.., quality);
+            entries.insert(
+                dir.parse().unwrap(),
+                serde_json::json!({
+                    "LedgerEntryType": "DirectoryNode", "RootIndex": dir,
+                    "ExchangeRate": quality, "Flags": 0, "Indexes": [key.to_string()],
+                }),
+            );
+            let mut in_amount = tx["TakerGets"].clone();
+            in_amount["value"] = "990".into();
+            entries.insert(
+                key,
+                serde_json::json!({
+                    "LedgerEntryType": "Offer", "Account": owner, "Sequence": sequence,
+                    "BookDirectory": dir, "BookNode": "0", "OwnerNode": "0", "Flags": 0,
+                    "TakerGets": tx["TakerPays"], "TakerPays": in_amount,
+                }),
+            );
+        }
+        let mut ledger = Ledger::genesis();
+        ledger.header.sequence = fixture["ledger"].as_u64().unwrap() as u32;
+        for (key, sle) in entries {
+            let bytes =
+                rxrpl_ledger::sle_codec::encode_sle(&serde_json::to_vec(&sle).unwrap()).unwrap();
+            ledger.put_state(key, bytes).unwrap();
+        }
+        let checkpoint: Value =
+            serde_json::from_str(include_str!("handlers/offer_105504216_fixture.json")).unwrap();
+        let rules = Rules::from_enabled(
+            checkpoint["entries"][keylet::amendments().to_string()]["Amendments"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|id| id.as_str().unwrap().parse().unwrap()),
+        );
+        let fees = FeeSettings {
+            base_fee: 10,
+            reserve_base: 1_000_000,
+            reserve_increment: 200_000,
+        };
+        let engine = test_engine_with(
+            TransactionType::OfferCreate,
+            crate::handlers::offer_create::OfferCreateTransactor,
+        );
+        assert_eq!(
+            i64::from(engine.apply(tx, &mut ledger, &rules, &fees).unwrap().code()),
+            expected["TransactionResult"].as_i64().unwrap(),
+        );
+        let id = fixture["txid"].as_str().unwrap().parse().unwrap();
+        let (_, actual) =
+            rxrpl_codec::binary::decode_tx_leaf(ledger.tx_map.get(&id).unwrap()).unwrap();
+        assert_eq!(actual["TransactionResult"], expected["TransactionResult"]);
+        let actual_nodes = actual["AffectedNodes"].as_array().unwrap();
+        let expected_nodes = expected["AffectedNodes"].as_array().unwrap();
+        assert_eq!(actual_nodes.len(), expected_nodes.len());
+        for (actual, expected) in actual_nodes.iter().zip(expected_nodes) {
+            assert_eq!(actual, expected);
+        }
+    }
+
+    #[test]
+    fn ledger_105503523_remainder_sums_direct_and_bridge_passes() {
+        assert_offer_crossing_fixture(
+            include_str!("handlers/offer_105503523_fixture.json"),
+            1_000_000_000,
+            None,
+        );
+    }
+
+    #[test]
+    fn ledger_105505136_amm_output_uses_number_subtraction() {
+        assert_offer_crossing_fixture(
+            include_str!("handlers/offer_105505136_fixture.json"),
+            1_000_000_000,
+            Some(("TakerPays", 1_000)),
+        );
+    }
+
+    #[test]
+    fn ledger_105505835_sell_remainder_sums_crossing_passes() {
+        assert_offer_crossing_fixture(
+            include_str!("handlers/offer_105505835_fixture.json"),
+            1_000_000_000,
+            None,
+        );
+    }
+
+    #[test]
+    fn ledger_105507244_book_pass_credits_one_destination_amount() {
+        assert_offer_crossing_fixture(
+            include_str!("handlers/offer_105507244_fixture.json"),
+            1_000_000_000,
+            None,
+        );
+    }
+
+    #[test]
+    fn ledger_105507523_bridge_book_hop_reduces_maker_output() {
+        assert_offer_crossing_fixture(
+            include_str!("handlers/offer_105507523_fixture.json"),
+            1_000_000_000,
+            Some(("TakerGets", 981)),
+        );
+    }
+
+    #[test]
+    fn ledger_105508064_book_pass_debits_one_source_amount() {
+        assert_offer_crossing_fixture(
+            include_str!("handlers/offer_105508064_fixture.json"),
+            1_000_000_000,
+            None,
+        );
+    }
+
+    #[test]
+    fn ledger_105509355_final_offer_uses_aggregate_remaining_input() {
+        assert_offer_crossing_fixture(
+            include_str!("handlers/offer_105509355_fixture.json"),
+            1_000_000_000,
+            None,
+        );
+    }
+
+    #[test]
+    fn ledger_105509749_book_input_transfer_fee_keeps_guard_digits() {
+        assert_offer_crossing_fixture(
+            include_str!("handlers/offer_105509749_fixture.json"),
+            1_002_000_000,
+            None,
+        );
+    }
+
+    #[test]
+    fn ledger_105509764_book_input_transfer_fee_keeps_guard_digits() {
+        assert_offer_crossing_fixture(
+            include_str!("handlers/offer_105509764_fixture.json"),
+            1_002_000_000,
+            None,
+        );
+    }
+
     #[test]
     fn preclaim_tec_charges_fee_and_consumes_sequence() {
         // rippled includes a preclaim tec, charging the fee and bumping the
