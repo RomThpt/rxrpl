@@ -1254,7 +1254,8 @@ fn preclaim_source_not_found() {
 
 #[test]
 fn preclaim_insufficient_balance() {
-    let ledger = setup_ledger_with_account(SRC_ADDRESS, 500);
+    let mut ledger = setup_ledger_with_account(SRC_ADDRESS, 500);
+    add_account(&mut ledger, DST_ADDRESS, 5_000_000);
     let fees = FeeSettings::default();
     let view = LedgerView::with_fees(&ledger, fees.clone());
     let tx = make_payment_tx(SRC_ADDRESS, DST_ADDRESS, "1000000", "10");
@@ -1287,10 +1288,10 @@ fn preclaim_valid_with_existing_destination() {
 
 #[test]
 fn preclaim_valid_create_account() {
-    let ledger = setup_ledger_with_account(SRC_ADDRESS, 10_000_000);
+    let ledger = setup_ledger_with_account(SRC_ADDRESS, 20_000_000);
     let fees = FeeSettings::default();
     let view = LedgerView::with_fees(&ledger, fees.clone());
-    let tx = make_payment_tx(SRC_ADDRESS, DST_ADDRESS, "1000000", "10");
+    let tx = make_payment_tx(SRC_ADDRESS, DST_ADDRESS, "10000000", "10");
     let rules = Rules::new();
     let ctx = PreclaimContext {
         tx: &tx,
@@ -1474,24 +1475,65 @@ fn apply_creates_new_destination_account() {
 }
 
 #[test]
-fn apply_below_reserve_fails_to_create_destination() {
-    let ledger = setup_ledger_with_account(SRC_ADDRESS, 50_000_000);
+fn preclaim_xrp_below_reserve_fails_to_create_destination() {
+    let ledger = setup_ledger_with_account(SRC_ADDRESS, 500);
     let fees = FeeSettings::default();
-    let view = LedgerView::with_fees(&ledger, fees.clone());
-    let mut sandbox = Sandbox::new(&view);
-    // 1 drop is way below the 10 XRP reserve.
-    let tx = make_payment_tx(SRC_ADDRESS, DST_ADDRESS, "1", "10");
+    let view = LedgerView::with_fees(&ledger, fees);
+    let mut tx = make_payment_tx(SRC_ADDRESS, DST_ADDRESS, "1000000", "10");
     let rules = Rules::new();
 
-    let mut ctx = ApplyContext {
-        tx: &tx,
-        view: &mut sandbox,
-        rules: &rules,
-        fees: &fees,
-    };
+    for send_max in [None, Some(iou("USD", DST_ADDRESS, "1"))] {
+        if let Some(send_max) = send_max {
+            tx["SendMax"] = send_max;
+            tx["Paths"] = serde_json::json!([[{"currency": "XRP"}]]);
+        }
+        let ctx = PreclaimContext {
+            tx: &tx,
+            view: &view,
+            rules: &rules,
+        };
+        assert_eq!(
+            PaymentTransactor.preclaim(&ctx),
+            Err(TransactionResult::TecNoDstInsuf)
+        );
+    }
+}
 
-    let result = PaymentTransactor.apply(&mut ctx);
-    assert_eq!(result, Err(TransactionResult::TecNoDstInsuf));
+#[test]
+fn destination_tag_precedes_deposit_authorization() {
+    let mut ledger = setup_ledger_with_account(SRC_ADDRESS, 50_000_000);
+    let destination = serde_json::json!({
+        "LedgerEntryType": "AccountRoot",
+        "Account": DST_ADDRESS,
+        "Balance": "50000000",
+        "Sequence": 1,
+        "OwnerCount": 0,
+        "Flags": LSF_REQUIRE_DEST_TAG | LSF_DEPOSIT_AUTH,
+    });
+    let destination_key = keylet::account(&decode_account_id(DST_ADDRESS).unwrap());
+    ledger
+        .put_state(destination_key, serde_json::to_vec(&destination).unwrap())
+        .unwrap();
+    let mut tx = make_payment_tx(SRC_ADDRESS, DST_ADDRESS, "1", "10");
+    tx["Amount"] = iou("USD", SRC_ADDRESS, "1");
+    tx["Paths"] = serde_json::json!([[{"account": SRC_ADDRESS}]]);
+    tx["Sequence"] = 1.into();
+    let rules = Rules::new();
+    let fees = FeeSettings::default();
+    let mut registry = crate::registry::TransactorRegistry::new();
+    crate::handlers::register_phase_a(&mut registry);
+    let engine = crate::engine::TxEngine::new_without_sig_check(registry);
+
+    assert_eq!(
+        engine.apply(&tx, &mut ledger, &rules, &fees).unwrap(),
+        TransactionResult::TecDstTagNeeded
+    );
+    tx["Sequence"] = 2.into();
+    tx["DestinationTag"] = 0.into();
+    assert_eq!(
+        engine.apply(&tx, &mut ledger, &rules, &fees).unwrap(),
+        TransactionResult::TecNoPermission
+    );
 }
 
 #[test]
@@ -2497,6 +2539,237 @@ fn check_direct_iou_limit_fixture(sequence: u32) {
     );
     for (key, before) in lines_before {
         assert_eq!(ledger.get_state(&key).unwrap(), before, "trust line {key}");
+    }
+}
+
+#[test]
+fn ledger_105509467_explicit_path_to_missing_destination() {
+    check_missing_destination_fixture(105509467);
+}
+
+#[test]
+fn ledger_105509953_explicit_path_to_missing_destination() {
+    check_missing_destination_fixture(105509953);
+}
+
+fn check_missing_destination_fixture(sequence: u32) {
+    let fixtures: Value =
+        serde_json::from_str(include_str!("missing_destination_fixtures.json")).unwrap();
+    let fixture = &fixtures[sequence.to_string()];
+    let tx = &fixture["tx"];
+    let oracle = &fixture["oracle_meta"];
+    let source_node = &oracle["AffectedNodes"][0]["ModifiedNode"];
+    let source_key: Hash256 = source_node["LedgerIndex"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let mut source_before = source_node["FinalFields"].clone();
+    source_before
+        .as_object_mut()
+        .unwrap()
+        .extend(source_node["PreviousFields"].as_object().unwrap().clone());
+    for field in ["LedgerEntryType", "PreviousTxnID", "PreviousTxnLgrSeq"] {
+        source_before[field] = source_node[field].clone();
+    }
+
+    let mut ledger = Ledger::genesis();
+    ledger.header.sequence = sequence;
+    ledger
+        .put_state(
+            source_key,
+            rxrpl_codec::binary::encode(&source_before).unwrap(),
+        )
+        .unwrap();
+    put_account(
+        &mut ledger,
+        tx["Amount"]["issuer"].as_str().unwrap(),
+        "100000000",
+        None,
+    );
+    let mut registry = crate::registry::TransactorRegistry::new();
+    crate::handlers::register_phase_a(&mut registry);
+    let engine = crate::engine::TxEngine::new_without_sig_check(registry);
+
+    assert_eq!(
+        engine
+            .apply(tx, &mut ledger, &Rules::new(), &FeeSettings::default())
+            .unwrap(),
+        TransactionResult::TecNoDst
+    );
+    let txid = rxrpl_protocol::tx::compute_tx_hash(tx).unwrap();
+    assert_eq!(txid.to_string(), fixture["txid"].as_str().unwrap());
+    let (_, metadata) =
+        rxrpl_codec::binary::decode_tx_leaf(ledger.tx_map.get(&txid).unwrap()).unwrap();
+    assert_eq!(metadata["TransactionResult"], oracle["TransactionResult"]);
+    assert_eq!(metadata["AffectedNodes"], oracle["AffectedNodes"]);
+
+    let mut source_after = source_node["FinalFields"].clone();
+    source_after["LedgerEntryType"] = source_node["LedgerEntryType"].clone();
+    source_after["PreviousTxnID"] = fixture["txid"].clone();
+    source_after["PreviousTxnLgrSeq"] = sequence.into();
+    assert_eq!(
+        ledger.get_state(&source_key).unwrap(),
+        rxrpl_codec::binary::encode(&source_after).unwrap()
+    );
+    let destination = decode_account_id(tx["Destination"].as_str().unwrap()).unwrap();
+    assert!(ledger.get_state(&keylet::account(&destination)).is_none());
+}
+
+#[test]
+fn ledger_105507538_amm_delivery_below_minimum_claims_only_fee_and_ticket() {
+    let fixture: Value =
+        serde_json::from_str(include_str!("ledger_105507538_deliver_min.json")).unwrap();
+    let tx = &fixture["tx"];
+    let oracle = &fixture["oracle_meta"];
+    let mut ledger = Ledger::genesis();
+    ledger.header.sequence = 105507538;
+    let oracle_nodes = oracle["AffectedNodes"].as_array().unwrap();
+    let ticket_key = &oracle_nodes[0]["DeletedNode"]["LedgerIndex"];
+    let sibling = Hash256::new([1; 32]).to_string();
+    let mut liquidity_before = Vec::new();
+    for (nodes, is_liquidity) in [
+        (oracle_nodes, false),
+        (fixture["liquidity_nodes"].as_array().unwrap(), true),
+    ] {
+        for node in nodes {
+            let modified = node.get("ModifiedNode");
+            let entry = modified.unwrap_or(&node["DeletedNode"]);
+            let key: Hash256 = entry["LedgerIndex"].as_str().unwrap().parse().unwrap();
+            let mut before = entry["FinalFields"].clone();
+            if let Some(fields) = entry["PreviousFields"].as_object() {
+                before.as_object_mut().unwrap().extend(fields.clone());
+            }
+            before["LedgerEntryType"] = entry["LedgerEntryType"].clone();
+            for field in ["PreviousTxnID", "PreviousTxnLgrSeq"] {
+                if let Some(previous) = entry.get(field) {
+                    before[field] = previous.clone();
+                }
+            }
+            if entry["LedgerEntryType"] == "DirectoryNode" {
+                // Directory metadata omits Indexes. Keep a second index on the
+                // page so ticket consumption modifies it as in the oracle.
+                before["Indexes"] = serde_json::json!([sibling, ticket_key]);
+            }
+            let bytes = rxrpl_codec::binary::encode(&before).unwrap();
+            ledger.put_state(key, bytes.clone()).unwrap();
+            if is_liquidity {
+                liquidity_before.push((key, bytes));
+            }
+        }
+    }
+
+    let intermediate = &tx["Paths"][0][0];
+    let output = serde_json::json!({
+        "currency": tx["Amount"]["currency"], "issuer": tx["Amount"]["issuer"],
+    });
+    for issuer in [&intermediate["issuer"], &output["issuer"]] {
+        put_account(&mut ledger, issuer.as_str().unwrap(), "100000000", None);
+    }
+    const SECOND_POOL: &str = "rNpDRaqTDX7hVJmJcxatxcfUo753pvv6MG";
+    put_account(&mut ledger, SECOND_POOL, "100000000", None);
+    // Both AMM entries are unchanged by swaps and are absent from metadata.
+    // The trade fees reproduce the observed quotes from the recorded reserves.
+    let native = Value::String("XRP".into());
+    for (input, output, pool, fee) in [
+        (
+            &native,
+            intermediate,
+            "r93wkPVVrRJbtSbkkeYtEi9W4AERCi2J7a",
+            67,
+        ),
+        (intermediate, &output, SECOND_POOL, 0),
+    ] {
+        let key = crate::amm_helpers::compute_amm_key(input, output).unwrap();
+        let amm = serde_json::json!({
+            "LedgerEntryType": "AMM", "Account": pool, "TradingFee": fee,
+            "Asset": input, "Asset2": output, "Flags": 0,
+        });
+        ledger
+            .put_state(key, serde_json::to_vec(&amm).unwrap())
+            .unwrap();
+    }
+
+    let rules = Rules::from_enabled([
+        feature_id("AMM"),
+        feature_id("FlowCross"),
+        feature_id("FlowSortStrands"),
+        feature_id("fixUniversalNumber"),
+        feature_id("fixAMMv1_2"),
+        feature_id("fixAMMv1_3"),
+        feature_id("fixReducedOffersV1"),
+        feature_id("fixReducedOffersV2"),
+        feature_id("fixPreviousTxnID"),
+        feature_id("SortedDirectories"),
+    ]);
+    let fees = FeeSettings {
+        base_fee: 10,
+        reserve_base: 1_000_000,
+        reserve_increment: 200_000,
+    };
+    {
+        let view = LedgerView::with_fees(&ledger, fees.clone());
+        let mut sandbox = Sandbox::new(&view);
+        let mut exact_floor = tx.clone();
+        exact_floor["DeliverMin"] = fixture["quoted_delivery"].clone();
+        let mut ctx = ApplyContext {
+            tx: &exact_floor,
+            view: &mut sandbox,
+            rules: &rules,
+            fees: &fees,
+        };
+        assert_eq!(
+            PaymentTransactor.apply(&mut ctx),
+            Ok(TransactionResult::TesSuccess)
+        );
+        assert_eq!(
+            sandbox.take_delivered_amount(),
+            Some(fixture["quoted_delivery"].clone())
+        );
+    }
+
+    let mut registry = crate::registry::TransactorRegistry::new();
+    crate::handlers::register_phase_a(&mut registry);
+    let engine = crate::engine::TxEngine::new_without_sig_check(registry);
+    assert_eq!(
+        engine.apply(tx, &mut ledger, &rules, &fees).unwrap(),
+        TransactionResult::TecPathPartial
+    );
+    let txid = rxrpl_protocol::tx::compute_tx_hash(tx).unwrap();
+    assert_eq!(txid.to_string(), fixture["txid"].as_str().unwrap());
+    let (_, metadata) =
+        rxrpl_codec::binary::decode_tx_leaf(ledger.tx_map.get(&txid).unwrap()).unwrap();
+    assert_eq!(metadata["TransactionResult"], oracle["TransactionResult"]);
+    assert_eq!(metadata["AffectedNodes"], oracle["AffectedNodes"]);
+    assert!(metadata.get("DeliveredAmount").is_none());
+    assert!(
+        ledger
+            .get_state(&ticket_key.as_str().unwrap().parse().unwrap())
+            .is_none()
+    );
+    let directory = &oracle_nodes[1]["ModifiedNode"];
+    let directory_key = directory["LedgerIndex"].as_str().unwrap().parse().unwrap();
+    let mut directory_after = directory["FinalFields"].clone();
+    directory_after["LedgerEntryType"] = directory["LedgerEntryType"].clone();
+    directory_after["PreviousTxnID"] = fixture["txid"].clone();
+    directory_after["PreviousTxnLgrSeq"] = 105507538.into();
+    directory_after["Indexes"] = serde_json::json!([sibling]);
+    assert_eq!(
+        ledger.get_state(&directory_key).unwrap(),
+        rxrpl_codec::binary::encode(&directory_after).unwrap()
+    );
+    let source = &oracle_nodes[2]["ModifiedNode"];
+    let source_key = source["LedgerIndex"].as_str().unwrap().parse().unwrap();
+    let mut source_after = source["FinalFields"].clone();
+    source_after["LedgerEntryType"] = source["LedgerEntryType"].clone();
+    source_after["PreviousTxnID"] = fixture["txid"].clone();
+    source_after["PreviousTxnLgrSeq"] = 105507538.into();
+    assert_eq!(
+        ledger.get_state(&source_key).unwrap(),
+        rxrpl_codec::binary::encode(&source_after).unwrap()
+    );
+    for (key, before) in liquidity_before {
+        assert_eq!(ledger.get_state(&key).unwrap(), before);
     }
 }
 

@@ -3,7 +3,9 @@ use rxrpl_amount::{IOUAmount, number::Number};
 use rxrpl_codec::address::classic::decode_account_id;
 use rxrpl_crypto::sha512_half::sha512_half;
 use rxrpl_primitives::{AccountId, Hash256};
-use rxrpl_protocol::flags::account_root::LSF_PASSWORD_SPENT;
+use rxrpl_protocol::flags::account_root::{
+    LSF_DEPOSIT_AUTH, LSF_PASSWORD_SPENT, LSF_REQUIRE_DEST_TAG,
+};
 use rxrpl_protocol::{TransactionResult, keylet};
 use serde_json::Value;
 
@@ -206,21 +208,23 @@ impl Transactor for PaymentTransactor {
         let dst_id = decode_account_id(destination_str)
             .map_err(|_| TransactionResult::TemInvalidAccountId)?;
 
+        if let Some(dst_account) = Self::read_account(ctx.view, &dst_id) {
+            if helpers::get_flags(&dst_account) & LSF_REQUIRE_DEST_TAG != 0
+                && ctx.tx.get("DestinationTag").is_none()
+            {
+                return Err(TransactionResult::TecDstTagNeeded);
+            }
+        } else {
+            // Check the delivered asset, even when SendMax spends a different asset.
+            let amount = helpers::get_xrp_amount(ctx.tx).ok_or(TransactionResult::TecNoDst)?;
+            if amount < ctx.view.fees().account_reserve(0) {
+                return Err(TransactionResult::TecNoDstInsuf);
+            }
+        }
+
         if let Some(ids) = payment_credential_ids(ctx.tx, ctx.rules)? {
             authorized_payment_credentials(ctx.view, &ids, &src_id, &dst_id)?;
         }
-
-        // Check destination exists
-        let dst_key = keylet::account(&dst_id);
-        let dst_bytes = ctx.view.read(&dst_key);
-        let _dst_exists = dst_bytes.is_some();
-
-        // NOTE: DepositAuth (tecNO_PERMISSION) and RequireDestTag
-        // (tecDST_TAG_NEEDED) are tec-returning checks; rippled claims a tec
-        // (fee + seq charged). Since the engine now consumes fee + seq centrally
-        // in the parent sandbox *before* doApply, these checks were moved to the
-        // start of `Payment::apply` so they land as apply-tecs (kept on tec)
-        // rather than free preclaim returns.
 
         // Cross-currency payment: the source spends SendMax (a different asset),
         // not Amount, so the Amount-vs-balance funding check below does not
@@ -280,43 +284,24 @@ impl Transactor for PaymentTransactor {
             }
         }
 
-        // DepositAuth / RequireDestTag: these return a `tec` that rippled claims
-        // (fee + seq charged). The engine consumes fee + seq centrally in the
-        // parent sandbox *before* doApply, so these checks run here at the start
-        // of apply (instead of preclaim) to land as apply-tecs that survive on
-        // tec. Mirrors rippled checking them in preclaim while still claiming.
-        {
+        if account_str != destination_str {
             let dst_id = decode_account_id(destination_str)
                 .map_err(|_| TransactionResult::TemInvalidAccountId)?;
-            let dst_key = keylet::account(&dst_id);
-            if let Some(bytes) = ctx.view.read(&dst_key) {
-                if let Ok(dst_account) = serde_json::from_slice::<serde_json::Value>(&bytes) {
-                    let dst_flags = dst_account
-                        .get("Flags")
-                        .and_then(|v| v.as_u64())
-                        .unwrap_or(0) as u32;
-                    const LSF_DEPOSIT_AUTH: u32 = 0x01000000;
-                    const LSF_REQUIRE_DEST_TAG: u32 = 0x00020000;
-                    if dst_flags & LSF_DEPOSIT_AUTH != 0 && account_str != destination_str {
-                        let src_id = decode_account_id(account_str)
-                            .map_err(|_| TransactionResult::TemInvalidAccountId)?;
-                        let preauth_key = keylet::deposit_preauth(&dst_id, &src_id);
-                        let authorized = if ctx.view.exists(&preauth_key) {
-                            true
-                        } else if let Some(ids) = &credential_ids {
-                            authorized_payment_credentials(ctx.view, ids, &src_id, &dst_id)?
-                        } else {
-                            false
-                        };
-                        if !authorized {
-                            return Err(TransactionResult::TecNoPermission);
-                        }
-                    }
-                    if dst_flags & LSF_REQUIRE_DEST_TAG != 0
-                        && helpers::get_u32_field(ctx.tx, "DestinationTag").is_none()
-                    {
-                        return Err(TransactionResult::TecDstTagNeeded);
-                    }
+            if Self::read_account(ctx.view, &dst_id)
+                .is_some_and(|dst| helpers::get_flags(&dst) & LSF_DEPOSIT_AUTH != 0)
+            {
+                let src_id = decode_account_id(account_str)
+                    .map_err(|_| TransactionResult::TemInvalidAccountId)?;
+                let preauth_key = keylet::deposit_preauth(&dst_id, &src_id);
+                let authorized = if ctx.view.exists(&preauth_key) {
+                    true
+                } else if let Some(ids) = &credential_ids {
+                    authorized_payment_credentials(ctx.view, ids, &src_id, &dst_id)?
+                } else {
+                    false
+                };
+                if !authorized {
+                    return Err(TransactionResult::TecNoPermission);
                 }
             }
         }
@@ -637,14 +622,6 @@ impl Transactor for PaymentTransactor {
                 .update(dst_key, dst_data)
                 .map_err(|_| TransactionResult::TefInternal)?;
         } else {
-            // Destination does not exist: must send at least account_reserve
-            // (typically 10 XRP) to fund the new AccountRoot. Otherwise
-            // rippled returns tecNO_DST_INSUF_XRP.
-            let reserve = ctx.fees.account_reserve(0);
-            if amount < reserve {
-                return Err(TransactionResult::TecNoDstInsuf);
-            }
-
             // Pre-DeletableAccounts, a brand-new AccountRoot starts at
             // Sequence 1 (30000008 Payment 5703AAB5). After the amendment,
             // Sequence is the current ledger seq so a resurrected account
@@ -1344,16 +1321,6 @@ fn get_deliver_min_iou(tx: &serde_json::Value) -> Option<(&str, &str, &str)> {
     ))
 }
 
-/// `DeliverMin` as a raw magnitude — XRP drops for an amount string, IOU value
-/// for an object — regardless of the asset. `None` when the field is absent.
-fn get_deliver_min_value(tx: &serde_json::Value) -> Option<f64> {
-    let dm = tx.get("DeliverMin")?;
-    if let Some(s) = dm.as_str() {
-        return s.parse().ok();
-    }
-    dm.get("value").and_then(|v| v.as_str())?.parse().ok()
-}
-
 /// Read the issuer's TransferRate as a multiplier (1.0 = no fee).
 fn issuer_transfer_rate_units(
     ctx: &ApplyContext<'_>,
@@ -1472,13 +1439,13 @@ fn apply_conversion(
         if !delivered_meets_target(&delivered, &amount) {
             return Err(TransactionResult::TecPathPartial);
         }
-    } else if let Some(dmin) = get_deliver_min_value(ctx.tx) {
+    } else if let Some(dmin) = ctx.tx.get("DeliverMin") {
         // rippled Payment::doApply: under tfPartialPayment the delivery may fall
         // short of Amount but must still reach DeliverMin. When the AMM/book can
         // only convert a sub-DeliverMin dust amount, the whole path result is
         // rejected with tecPATH_PARTIAL — the child sandbox (the swap) is
         // discarded, so only the fee is charged, matching mainnet.
-        if delivered_amount(&delivered) + 1e-9 < dmin {
+        if !delivered_meets_minimum(&delivered, dmin) {
             return Err(TransactionResult::TecPathPartial);
         }
     }
@@ -1901,7 +1868,7 @@ fn apply_paths_payment(
             return Err(TransactionResult::TecPathPartial);
         }
     } else if let Some(target) = ctx.tx.get("DeliverMin") {
-        if !delivered_meets_target(&delivered, target) {
+        if !delivered_meets_minimum(&delivered, target) {
             return Err(TransactionResult::TecPathPartial);
         }
     }
@@ -2443,6 +2410,8 @@ fn apply_paths_payment_multi(
     } {
         let meets_minimum = if default_book {
             num_le(&value_to_number(minimum), &actual)
+        } else if partial {
+            delivered_meets_minimum(&delivered, minimum)
         } else {
             delivered_meets_target(&delivered, minimum)
         };
@@ -2555,8 +2524,6 @@ fn iou_receive_room(
     if room.negative() { Number::ZERO } else { room }
 }
 
-/// Whether `delivered` reaches `target` (gate only — f64 comparison is fine for
-/// a success/fail decision; the byte-exact amounts come from the Taker engine).
 /// Numeric magnitude of a delivered amount, whether it is an XRP drop string or
 /// an IOU `{value}` object.
 fn delivered_amount(v: &serde_json::Value) -> f64 {
@@ -2571,6 +2538,22 @@ fn delivered_amount(v: &serde_json::Value) -> f64 {
 
 fn delivered_meets_target(delivered: &serde_json::Value, target: &serde_json::Value) -> bool {
     delivered_amount(delivered) + 1e-9 >= delivered_amount(target)
+}
+
+fn delivered_meets_minimum(delivered: &Value, target: &Value) -> bool {
+    if let (Some(delivered), Some(target)) = (delivered.as_str(), target.as_str()) {
+        return delivered
+            .parse::<u64>()
+            .ok()
+            .zip(target.parse::<u64>().ok())
+            .is_some_and(|(delivered, target)| delivered >= target);
+    }
+
+    let issued_amount =
+        |amount: &Value| IOUAmount::from_decimal_string(amount.get("value")?.as_str()?).ok();
+    issued_amount(delivered)
+        .zip(issued_amount(target))
+        .is_some_and(|(delivered, target)| delivered >= target)
 }
 
 fn json_sub_amounts(
