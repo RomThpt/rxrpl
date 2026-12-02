@@ -938,15 +938,15 @@ fn apply_iou(
         return Ok(TransactionResult::TesSuccess);
     }
 
-    if dest_id != issuer_id && iou_receive_capacity(ctx, &dest_id, &issuer_id, &cur_bytes).is_zero()
-    {
+    let destination_capacity =
+        (dest_id != issuer_id).then(|| iou_receive_capacity(ctx, &dest_id, &issuer_id, &cur_bytes));
+    if destination_capacity.is_some_and(|capacity| capacity.is_zero()) {
         let partial_payment =
             helpers::get_flags(ctx.tx) & rxrpl_protocol::flags::payment::TF_PARTIAL_PAYMENT != 0;
         let destination_holding =
             crate::amm_helpers::iou_holding_number(ctx.view, &dest_id, &issuer_id, &cur_bytes);
-        // Explicit paths always honor the destination limit. The legacy
-        // pathless route permits a zero-limit endpoint, except when a partial
-        // payment would increase an already-positive over-limit balance.
+        // Explicit paths and partial payments into a positive holding
+        // reject a destination with no room.
         if ctx.tx.get("Paths").is_some()
             || (partial_payment
                 && !destination_holding.is_zero()
@@ -1002,6 +1002,28 @@ fn apply_iou(
     }
     if let Some((sm_cur, sm_iss, sm_val)) = get_send_max_iou(ctx.tx) {
         if sm_cur == currency && sm_iss == issuer {
+            use rxrpl_protocol::flags::payment::{
+                TF_LIMIT_QUALITY, TF_NO_RIPPLE_DIRECT, TF_PARTIAL_PAYMENT,
+            };
+            // The default strand issues into an existing positive holding.
+            // Check the destination's room in delivered units before SendMax.
+            if let Some(capacity) = destination_capacity
+                && ctx.tx.get("Paths").is_none()
+                && helpers::get_flags(ctx.tx)
+                    & (TF_PARTIAL_PAYMENT | TF_NO_RIPPLE_DIRECT | TF_LIMIT_QUALITY)
+                    == 0
+                && exact_iou_holding(ctx.view, &dest_id, &issuer_id, &cur_bytes)
+                    .is_some_and(|holding| holding > IOUAmount::ZERO)
+            {
+                if capacity.is_zero() {
+                    return Err(TransactionResult::TecPathDry);
+                }
+                if let Ok(requested) = IOUAmount::from_decimal_string(value)
+                    && requested > capacity.to_iou()
+                {
+                    return Err(TransactionResult::TecPathPartial);
+                }
+            }
             let sm: f64 = sm_val.parse().unwrap_or(0.0);
             if src_debit_value > sm + 1e-9 {
                 return Err(TransactionResult::TecPathPartial);
