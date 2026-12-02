@@ -2151,7 +2151,7 @@ fn cross_offers(
         let source_balance = flow_source_balance(ctx, taker, &strands);
         let limit =
             Number::from_iou(&from_rate(threshold).map_err(|_| TransactionResult::TefInternal)?);
-        let (delivered, spent_total, _) = flow_multi(
+        let (delivered, spent_total, _, _) = flow_multi(
             ctx,
             taker,
             taker_acct,
@@ -3883,7 +3883,7 @@ fn continue_crossing_strands(
     };
     let limit_rate =
         Number::from_iou(&from_rate(threshold).map_err(|_| TransactionResult::TefInternal)?);
-    let (actual_out, actual_in, _) = flow_multi(
+    let (actual_out, actual_in, _, _) = flow_multi(
         ctx,
         taker,
         taker_acct,
@@ -4361,8 +4361,13 @@ fn cross_book_hop_with_reaps(
     let mut remaining_in = budget_in.clone();
     let mut consumed_whole_offer = false;
     let mut xrp_half_up: Option<AccountId> = None;
+    let settle_output_by_band = direct_payment_demand
+        && number_switchover
+        && !skip_output_credit
+        && !demand_out.is_xrp
+        && dest != &demand_out.issuer;
     let dest_line_key = keylet::trust_line(dest, &demand_out.issuer, &demand_out.currency);
-    let dest_line_before = if !skip_output_credit && !demand_out.is_xrp {
+    let dest_line_before = if !settle_output_by_band && !skip_output_credit && !demand_out.is_xrp {
         ctx.view.read(&dest_line_key).and_then(|b| {
             let v: Value = serde_json::from_slice(&b).ok()?;
             v.get("Balance")?.get("value")?.as_str().map(str::to_string)
@@ -4384,6 +4389,29 @@ fn cross_book_hop_with_reaps(
     let mut delivered = leg_from_magnitude(&IOUAmount::ZERO, demand_out);
     delivered.drops = 0;
     let mut delivered_parts: Vec<Number> = Vec::new();
+    let mut band_credits = Vec::new();
+    let settle_band = |ctx: &mut ApplyContext<'_>, credits: &mut Vec<IOUAmount>| {
+        if credits.is_empty() {
+            return Ok(());
+        }
+        // BookStep sums each quality band's fills as IOUAmounts. The
+        // destination DirectStep then credits that sum to the live balance.
+        let _scale = crate::amm_helpers::amm_number_scale_guard(ctx.rules);
+        credits.sort_unstable();
+        let output = credits.drain(..).fold(IOUAmount::ZERO, |sum, credit| {
+            Number::from_iou(&sum)
+                .add(&Number::from_iou(&credit))
+                .to_iou()
+        });
+        credit_line(
+            ctx,
+            dest,
+            &demand_out.issuer,
+            &demand_out.currency,
+            &output,
+            true,
+        )
+    };
     let mut spent_parts: Vec<Number> = Vec::new();
     let mut balance_delivered_parts: Vec<Number> = Vec::new();
     let mut took_self_offer = false;
@@ -4401,6 +4429,7 @@ fn cross_book_hop_with_reaps(
     let book_prefix = inverse_book.as_bytes()[0..24].to_vec();
     let mut probe = book_dir_with_quality(&inverse_book, 0);
     'walk: while let Some(dir_key) = ctx.view.succ(&probe) {
+        settle_band(ctx, &mut band_credits)?;
         if dir_key.as_bytes()[0..24] != book_prefix[..] {
             break;
         }
@@ -5036,7 +5065,8 @@ fn cross_book_hop_with_reaps(
             } else {
                 order_out.clone()
             };
-            let net_out = if &owner == dest && take_self_offers {
+            let self_delivery = &owner == dest && take_self_offers;
+            let net_out = if self_delivery {
                 took_self_offer = true;
                 if let Some(took_self_offer) = took_self_offer_out.as_mut() {
                     **took_self_offer = true;
@@ -5054,7 +5084,7 @@ fn cross_book_hop_with_reaps(
                     &gross_owner_out,
                     number_switchover,
                     owner_rounding,
-                    balance_rounding,
+                    (!settle_output_by_band).then_some(balance_rounding),
                     skip_output_credit,
                     fee_rounding,
                     false,
@@ -5149,6 +5179,9 @@ fn cross_book_hop_with_reaps(
             remaining_in = leg_sub_round(&remaining_in, &step_in);
             delivered = leg_add(&delivered, &net_out);
             delivered_parts.push(leg_to_number(&net_out));
+            if settle_output_by_band && !self_delivery {
+                band_credits.push(net_out.iou);
+            }
             if !self_offer {
                 balance_delivered_parts.push(leg_to_number(&net_out));
             }
@@ -5169,6 +5202,7 @@ fn cross_book_hop_with_reaps(
             }
         }
     }
+    settle_band(ctx, &mut band_credits)?;
 
     // Flow accumulates pass results in a sorted multiset, then folds from the
     // smallest amount upward. Preserve that order here even though this legacy
@@ -6827,7 +6861,7 @@ fn amm_hop(
             &gross,
             number_switchover,
             amm_pool_debit_rounding(skip_output_credit),
-            amm_recipient_rounding(offer_crossing, number_switchover),
+            Some(amm_recipient_rounding(offer_crossing, number_switchover)),
             skip_output_credit,
             TransferFeeRounding::Nearest,
             waive_output_transfer_fee,
@@ -7002,7 +7036,7 @@ fn apply_amm_move(
             &amount,
             ctx.rules.enabled(&feature_id("fixUniversalNumber")),
             owner_rounding,
-            BalanceRounding::HalfUpward,
+            Some(BalanceRounding::HalfUpward),
             skip_output_credit,
             TransferFeeRounding::Nearest,
             false,
@@ -9593,7 +9627,7 @@ pub(crate) fn flow_multi(
     send_max: &Number,
     limit_rate: Option<&Number>,
     amm_ctx: &mut AmmContext,
-) -> (Number, Number, bool) {
+) -> (Number, Number, bool, usize) {
     let trace = std::env::var("RXRPL_FLOW_TRACE").is_ok();
     let source_balance = flow_source_balance(ctx, taker, strands);
     let destination_balance = flow_destination_balance(ctx, dest, strands);
@@ -9870,7 +9904,7 @@ pub(crate) fn flow_multi(
         deliver_req,
         preserve_output_ulp || input_exhausted || (taker == dest && saved_outs.len() > 1),
     );
-    (actual_out, actual_in, preserve_output_ulp)
+    (actual_out, actual_in, preserve_output_ulp, saved_outs.len())
 }
 
 /// `a + b` for like-typed legs (same asset).
@@ -10399,7 +10433,7 @@ fn pay_out_gross(
     amount: &Leg,
     round: bool,
     owner_rounding: BalanceRounding,
-    recipient_rounding: BalanceRounding,
+    recipient_rounding: Option<BalanceRounding>,
     skip_recipient_credit: bool,
     fee_rounding: TransferFeeRounding,
     waive_transfer_fee: bool,
@@ -10491,7 +10525,10 @@ fn pay_out_gross(
                 .map_err(|_| TransactionResult::TefInternal)?;
         }
     }
-    if !skip_recipient_credit && amount.issuer != *recipient {
+    if !skip_recipient_credit
+        && amount.issuer != *recipient
+        && let Some(recipient_rounding) = recipient_rounding
+    {
         credit_line_with_rounding(
             ctx,
             recipient,
@@ -15797,7 +15834,7 @@ mod amm_transfer_fee_tests {
             &gross,
             false,
             BalanceRounding::Legacy,
-            BalanceRounding::Legacy,
+            Some(BalanceRounding::Legacy),
             false,
             TransferFeeRounding::Nearest,
             false,
@@ -17563,7 +17600,7 @@ mod taker_bridge_integration {
             &amount,
             false,
             BalanceRounding::Legacy,
-            BalanceRounding::Legacy,
+            Some(BalanceRounding::Legacy),
             false,
             TransferFeeRounding::Down,
             false,
