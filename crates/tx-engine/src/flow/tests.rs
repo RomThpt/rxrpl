@@ -2,13 +2,14 @@ use rxrpl_amendment::Rules;
 use rxrpl_amendment::feature::feature_id;
 use rxrpl_ledger::Ledger;
 use rxrpl_protocol::flags::account_root::LSF_REQUIRE_AUTH;
+use rxrpl_protocol::flags::payment::TF_PARTIAL_PAYMENT;
 use serde_json::json;
 
 use crate::fees::FeeSettings;
 use crate::view::{LedgerView, Sandbox};
 
 use super::book_step::Book;
-use super::direct_step::{DEEP_FREEZE, DirectStep};
+use super::direct_step::{DEEP_FREEZE, DirectStep, LOW_AUTH, LOW_FREEZE};
 use super::pay_steps::to_strands;
 use super::payment_sandbox::PaymentSandbox;
 use super::xrp_endpoint_step::XrpEndpoint;
@@ -194,6 +195,147 @@ fn zero_balance_requires_issuer_authorization_before_issuing() {
     assert_eq!(construct(&ledger), Err(Ter::TerNoAuth));
     line(&mut ledger, ALICE, BOB, "0", 0x0004_0000);
     assert!(construct(&ledger).is_ok());
+}
+
+#[test]
+fn default_book_checks_authorization_and_distinguishes_dry_from_partial() {
+    use crate::handlers::offer_create::book_dir_with_quality;
+    use crate::handlers::payment::PaymentTransactor;
+    use crate::transactor::Transactor;
+
+    let rules = Rules::from_enabled([feature_id("Flow"), feature_id("fixUniversalNumber")]);
+    let fees = FeeSettings {
+        base_fee: 10,
+        reserve_base: 1_000_000,
+        reserve_increment: 200_000,
+    };
+    let output =
+        |value| json!({"currency":"USD", "issuer":encode_account_id(&CAROL), "value":value});
+    let line_key = keylet::trust_line(&BOB, &CAROL, &usd());
+    let book = keylet::book_dir(&Issue::XRP.currency, &Issue::XRP.issuer, &usd(), &CAROL);
+    let directory = book_dir_with_quality(
+        &book,
+        quality(Amount::Xrp(1000), amount(&output("10")).unwrap(), true),
+    );
+
+    // Only Carol's authorization can open Bob's empty line. Dan can sell
+    // IOUs he already holds without authorization if the line is unfrozen.
+    let issuer_offer = Some((CAROL, 0));
+    let authorized_receiver = Some(("0", LOW_AUTH << 1));
+    for (receiver_line, liquidity, budget, partial, expected) in [
+        (None, issuer_offer, "1000", false, Ter::TecPathDry),
+        (Some(("0", 0)), issuer_offer, "1000", false, Ter::TecPathDry),
+        (
+            Some(("0", LOW_AUTH)),
+            issuer_offer,
+            "1000",
+            false,
+            Ter::TecPathDry,
+        ),
+        (
+            authorized_receiver,
+            issuer_offer,
+            "1000",
+            false,
+            Ter::TesSuccess,
+        ),
+        (Some(("5", 0)), issuer_offer, "1000", false, Ter::TesSuccess),
+        (
+            authorized_receiver,
+            Some((DAN, 0)),
+            "1000",
+            false,
+            Ter::TesSuccess,
+        ),
+        (
+            authorized_receiver,
+            Some((DAN, LOW_FREEZE)),
+            "1000",
+            false,
+            Ter::TecPathDry,
+        ),
+        (authorized_receiver, None, "1000", false, Ter::TecPathDry),
+        (authorized_receiver, None, "1000", true, Ter::TecPathDry),
+        (
+            authorized_receiver,
+            issuer_offer,
+            "100",
+            false,
+            Ter::TecPathPartial,
+        ),
+        (
+            authorized_receiver,
+            issuer_offer,
+            "100",
+            true,
+            Ter::TecPathPartial,
+        ),
+    ] {
+        let mut ledger = ledger();
+        set_account(&mut ledger, CAROL, LSF_REQUIRE_AUTH);
+        if let Some((balance, flags)) = receiver_line {
+            line(&mut ledger, BOB, CAROL, balance, flags);
+        }
+        let offer = keylet::offer(&liquidity.map_or(CAROL, |(maker, _)| maker), 1);
+        if let Some((maker, flags)) = liquidity {
+            if maker != CAROL {
+                line(&mut ledger, CAROL, maker, "-10", flags);
+            }
+            put(
+                &mut ledger,
+                directory,
+                json!({
+                    "LedgerEntryType":"DirectoryNode", "Indexes":[offer.to_string()],
+                    "RootIndex":directory.to_string(), "Flags":0,
+                }),
+            );
+            put(
+                &mut ledger,
+                offer,
+                json!({
+                    "LedgerEntryType":"Offer", "Account":encode_account_id(&maker), "Sequence":1,
+                    "Flags":0, "BookDirectory":directory.to_string(), "BookNode":"0", "OwnerNode":"0",
+                    "TakerPays":"1000", "TakerGets":output("10"),
+                }),
+            );
+        }
+        let mut tx = json!({
+            "TransactionType":"Payment", "Account":encode_account_id(&ALICE),
+            "Destination":encode_account_id(&BOB), "Amount":output("2"),
+            "SendMax":budget,
+        });
+        if partial {
+            tx["Flags"] = TF_PARTIAL_PAYMENT.into();
+            tx["DeliverMin"] = output("1.5");
+        }
+        let view = LedgerView::with_fees(&ledger, fees.clone());
+        let mut sandbox = Sandbox::new(&view);
+        let mut ctx = ApplyContext {
+            tx: &tx,
+            view: &mut sandbox,
+            rules: &rules,
+            fees: &fees,
+        };
+        assert!(supports(&tx, &rules));
+        let result = PaymentTransactor.apply(&mut ctx);
+        assert_eq!(
+            result,
+            if expected.is_success() {
+                Ok(expected)
+            } else {
+                Err(expected)
+            },
+            "line {receiver_line:?}, offer {liquidity:?}, budget {budget}, partial {partial}",
+        );
+        if expected.is_success() {
+            assert_ne!(sandbox.read(&line_key), view.read(&line_key));
+            let remaining = entry(&sandbox, &offer).unwrap();
+            assert_eq!(remaining["TakerGets"]["value"], "8");
+        } else {
+            assert_eq!(sandbox.read(&line_key), view.read(&line_key));
+            assert_eq!(sandbox.read(&offer), view.read(&offer));
+        }
+    }
 }
 
 #[test]

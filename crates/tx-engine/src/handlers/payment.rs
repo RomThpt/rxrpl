@@ -319,6 +319,7 @@ impl Transactor for PaymentTransactor {
         if crate::flow::supports(ctx.tx, ctx.rules) {
             return crate::flow::apply(ctx);
         }
+        crate::flow::check_default_path(ctx)?;
 
         // Cross-currency Payment (a SendMax in a different asset than Amount):
         // cross the order book via the shared Taker engine — for a conversion
@@ -1019,7 +1020,7 @@ pub(crate) fn direct_iou_ratio(
     Ok(result)
 }
 
-fn direct_iou_tx_amount(amount: &Value) -> Result<IOUAmount, TransactionResult> {
+pub(crate) fn direct_iou_tx_amount(amount: &Value) -> Result<IOUAmount, TransactionResult> {
     let value = amount["value"]
         .as_str()
         .ok_or(TransactionResult::TemBadAmount)?;
@@ -1068,6 +1069,7 @@ fn apply_iou(
 
     const LSF_GLOBAL_FREEZE: u32 = 0x0040_0000;
     if source != issuer
+        && destination != issuer
         && PaymentTransactor::read_account(ctx.view, &issuer)
             .is_some_and(|account| helpers::get_flags(&account) & LSF_GLOBAL_FREEZE != 0)
     {

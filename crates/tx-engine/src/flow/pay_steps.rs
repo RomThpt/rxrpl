@@ -129,6 +129,15 @@ impl StrandBuilder {
     }
 }
 
+pub(super) fn payment_error(error: Ter) -> Ter {
+    // Payment::doApply claims a fee for retry results from RippleCalc.
+    if error.is_retryable() {
+        Ter::TecPathDry
+    } else {
+        error
+    }
+}
+
 pub(super) fn to_strands(
     view: &dyn ReadView,
     rules: &Rules,

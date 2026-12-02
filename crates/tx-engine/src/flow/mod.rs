@@ -1,4 +1,4 @@
-//! Strand execution for explicit-path XRP and trust-line payments.
+//! Strand execution for XRP and trust-line path payments.
 
 mod book_step;
 mod direct_step;
@@ -122,7 +122,7 @@ fn amount(value: &Value) -> FlowResult<Amount> {
             .map(Amount::Xrp)
             .map_err(|_| Ter::TemBadAmount)
     } else {
-        iou(&value["value"]).map(Amount::Iou)
+        crate::handlers::payment::direct_iou_tx_amount(value).map(Amount::Iou)
     }
 }
 
@@ -229,6 +229,44 @@ pub(crate) fn preflight(tx: &Value) -> FlowResult<()> {
     strand_flow::preflight(tx)
 }
 
+// Older amount rules and direct IOU settlement still use the payment handler.
+// In the Flow era they use the same strand construction as book settlement.
+pub(crate) fn check_default_path(ctx: &ApplyContext<'_>) -> FlowResult<()> {
+    let tx = ctx.tx;
+    if tx.get("Paths").is_some()
+        || !ctx
+            .rules
+            .enabled(&rxrpl_amendment::feature::feature_id("Flow"))
+    {
+        return Ok(());
+    }
+
+    let output = Issue::parse(&tx["Amount"])?;
+    let input = tx.get("SendMax").map(Issue::parse).transpose()?;
+    if output.native() && input.is_none_or(Issue::native) {
+        return Ok(());
+    }
+
+    let source = account_id(&tx["Account"])?;
+    let destination = account_id(&tx["Destination"])?;
+    let default = helpers::get_flags(tx) & rxrpl_protocol::flags::payment::TF_NO_RIPPLE_DIRECT == 0;
+    let mut sb = payment_sandbox::PaymentSandbox::new(ctx);
+    if output.native() && !sb.view.exists(&keylet::account(&destination)) {
+        crate::handlers::payment::create_payment_account(&mut sb.view, ctx.rules, destination, 0)?;
+    }
+    pay_steps::to_strands(
+        &sb.view,
+        ctx.rules,
+        [source, destination],
+        output,
+        input,
+        &[],
+        default,
+    )
+    .map(|_| ())
+    .map_err(pay_steps::payment_error)
+}
+
 pub(crate) fn supports(tx: &Value, rules: &rxrpl_amendment::Rules) -> bool {
     use rxrpl_amendment::feature::feature_id;
 
@@ -239,9 +277,13 @@ pub(crate) fn supports(tx: &Value, rules: &rxrpl_amendment::Rules) -> bool {
         && (!rules.enabled(&feature_id("AMM"))
             || (rules.enabled(&feature_id("fixAMMv1_1"))
                 && rules.enabled(&feature_id("fixAMMOverflowOffer"))))
-        && tx["Paths"]
+        && (tx["Paths"]
             .as_array()
             .is_some_and(|paths| !paths.is_empty())
+            || matches!(
+                (Issue::parse(&tx["SendMax"]), Issue::parse(&tx["Amount"])),
+                (Ok(input), Ok(output)) if input.currency != output.currency
+            ))
         && tx.get("DomainID").is_none()
         && tx["Amount"].get("mpt_issuance_id").is_none()
         && tx["SendMax"].get("mpt_issuance_id").is_none()
