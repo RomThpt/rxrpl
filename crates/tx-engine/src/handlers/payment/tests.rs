@@ -21,29 +21,27 @@ fn ledger_105502155_payment_keeps_active_strand_amm_sizing() {
             .put_state(key.parse().unwrap(), serde_json::to_vec(entry).unwrap())
             .unwrap();
     }
+    ledger.header.sequence = 105502155;
     let fees = FeeSettings::default();
-    let view = LedgerView::with_fees(&ledger, fees.clone());
-    let mut sandbox = Sandbox::new(&view);
     let rules = Rules::from_enabled([
         feature_id("AMM"),
         feature_id("FlowCross"),
         feature_id("FlowSortStrands"),
         feature_id("fixUniversalNumber"),
-        feature_id("fixAMMv1_2"),
-        feature_id("fixAMMv1_3"),
+        feature_id("fixAMMv1_1"),
+        feature_id("fixAMMOverflowOffer"),
         feature_id("fixReducedOffersV1"),
         feature_id("fixReducedOffersV2"),
+        feature_id("fixAMMv1_2"),
+        feature_id("fixAMMv1_3"),
     ]);
     let tx = &fixture["tx"];
-    let mut ctx = ApplyContext {
-        tx,
-        view: &mut sandbox,
-        rules: &rules,
-        fees: &fees,
-    };
+    let mut registry = crate::registry::TransactorRegistry::new();
+    crate::handlers::register_phase_a(&mut registry);
+    let engine = crate::engine::TxEngine::new_without_sig_check(registry);
     assert_eq!(
-        PaymentTransactor.apply(&mut ctx),
-        Ok(TransactionResult::TesSuccess)
+        engine.apply(tx, &mut ledger, &rules, &fees).unwrap(),
+        TransactionResult::TesSuccess
     );
     for node in fixture["tx"]["meta"]["AffectedNodes"].as_array().unwrap() {
         let entry = &node["ModifiedNode"];
@@ -51,35 +49,22 @@ fn ledger_105502155_payment_keeps_active_strand_amm_sizing() {
             continue;
         }
         let key: Hash256 = entry["LedgerIndex"].as_str().unwrap().parse().unwrap();
-        let actual: Value = serde_json::from_slice(&sandbox.read(&key).unwrap()).unwrap();
+        let actual =
+            rxrpl_ledger::sle_codec::decode_state(ledger.get_state(&key).unwrap()).unwrap();
         assert_eq!(
             actual["Balance"], entry["FinalFields"]["Balance"],
             "trust line {key}"
         );
     }
-    let changes = sandbox.into_changes();
-    let expected_updates: std::collections::HashSet<Hash256> = tx["meta"]["AffectedNodes"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|node| {
-            node["ModifiedNode"]["LedgerIndex"]
-                .as_str()
-                .unwrap()
-                .parse()
-                .unwrap()
-        })
-        .collect();
-    assert_eq!(
-        changes
-            .updates
-            .keys()
-            .copied()
-            .collect::<std::collections::HashSet<_>>(),
-        expected_updates
-    );
-    assert!(changes.inserts.is_empty());
-    assert!(changes.deletes.is_empty());
+    let txid = rxrpl_protocol::tx::compute_tx_hash(tx).unwrap();
+    let (_, actual) =
+        rxrpl_codec::binary::decode_tx_leaf(ledger.tx_map.get(&txid).unwrap()).unwrap();
+    let mut expected = tx["meta"].clone();
+    expected["TransactionResult"] = TransactionResult::TesSuccess.code().into();
+    let expected =
+        rxrpl_codec::binary::decode(&rxrpl_codec::binary::encode(&expected).unwrap()).unwrap();
+    assert_eq!(actual["AffectedNodes"], expected["AffectedNodes"]);
+    assert_eq!(actual["DeliveredAmount"], tx["meta"]["DeliveredAmount"]);
 }
 
 #[test]
@@ -254,6 +239,11 @@ fn run_ledger_105504154_direct_steps(block_first_direct: bool) {
     let rules = Rules::from_enabled([
         rxrpl_amendment::feature::feature_id("FlowCross"),
         rxrpl_amendment::feature::feature_id("fixUniversalNumber"),
+        feature_id("AMM"),
+        feature_id("fixAMMv1_1"),
+        feature_id("fixAMMOverflowOffer"),
+        feature_id("fixReducedOffersV1"),
+        feature_id("fixReducedOffersV2"),
     ]);
     let tx = serde_json::json!({
         "TransactionType": "Payment", "Account": SOURCE, "Destination": SOURCE,
@@ -620,6 +610,10 @@ fn ledger_105503019_single_mixed_iou_path_matches_oracle() {
         rxrpl_amendment::feature::feature_id("AMM"),
         rxrpl_amendment::feature::feature_id("FlowCross"),
         rxrpl_amendment::feature::feature_id("fixUniversalNumber"),
+        feature_id("fixAMMv1_1"),
+        feature_id("fixAMMOverflowOffer"),
+        feature_id("fixReducedOffersV1"),
+        feature_id("fixReducedOffersV2"),
     ]);
     let tx = serde_json::json!({
         "TransactionType": "Payment", "Account": SOURCE, "Destination": SOURCE,
@@ -1725,8 +1719,8 @@ fn ledger_105501848_payment_preserves_one_drop_offer_remainder() {
             let line = serde_json::json!({
                 "LedgerEntryType": "RippleState",
                 "Balance": iou(currency, issuer, &stored.to_decimal_string()),
-                "LowLimit": iou(currency, low, "1000000000"),
-                "HighLimit": iou(currency, high, "1000000000"),
+                "LowLimit": iou(currency, low, if low == issuer { "0" } else { "1000000000" }),
+                "HighLimit": iou(currency, high, if high == issuer { "0" } else { "1000000000" }),
                 "Flags": 0,
             });
             ledger
@@ -1887,7 +1881,15 @@ fn ledger_105501848_payment_preserves_one_drop_offer_remainder() {
     let fees = FeeSettings::default();
     let view = LedgerView::with_fees(&ledger, fees.clone());
     let mut sandbox = Sandbox::new(&view);
-    let rules = Rules::from_enabled([feature_id("FlowCross"), feature_id("fixUniversalNumber")]);
+    let rules = Rules::from_enabled([
+        feature_id("FlowCross"),
+        feature_id("AMM"),
+        feature_id("fixUniversalNumber"),
+        feature_id("fixAMMv1_1"),
+        feature_id("fixAMMOverflowOffer"),
+        feature_id("fixReducedOffersV1"),
+        feature_id("fixReducedOffersV2"),
+    ]);
     let tx = serde_json::json!({
         "TransactionType": "Payment", "Account": SOURCE, "Destination": SOURCE,
         "Amount": "37858613", "SendMax": iou(RLUSD, RLUSD_ISSUER, "42.04111312686792"),
@@ -5079,6 +5081,7 @@ fn ledger_105507208_payment_interleaves_amm_and_book_with_input_transfer_fee() {
             "SortedDirectories",
             "fixUniversalNumber",
             "fixAMMv1_1",
+            "fixAMMOverflowOffer",
             "fixAMMv1_2",
             "fixAMMv1_3",
             "fixCleanup3_1_3",
@@ -5521,6 +5524,8 @@ fn flow_strand_count_includes_distinct_implicit_direct_path() {
 fn ledger_105503023_two_book_flow_with_no_xrp_output_is_path_dry() {
     const USDC_ISSUER: &str = "rGm7WCVp9gb4jZHWTEtGUr4dd74z2XuWhE";
     const RLUSD_ISSUER: &str = "rMxCKbEDwqr76QuheSUMdEGf4B9xJ8m5De";
+    const USDC: &str = "5553444300000000000000000000000000000000";
+    const RLUSD: &str = "524C555344000000000000000000000000000000";
 
     let mut ledger = Ledger::genesis();
     for (account, balance) in [
@@ -5533,18 +5538,18 @@ fn ledger_105503023_two_book_flow_with_no_xrp_output_is_path_dry() {
     ] {
         put_account(&mut ledger, account, balance, None);
     }
-    put_trust_line(&mut ledger, ALICE, USDC_ISSUER, "USDC", 20.0);
-    put_trust_line(&mut ledger, MM, RLUSD_ISSUER, "RLUSD", 20.0);
-    put_trust_line(&mut ledger, MM3, USDC_ISSUER, "USDC", 20.0);
-    put_trust_line(&mut ledger, MM3, RLUSD_ISSUER, "RLUSD", 20.0);
+    put_trust_line(&mut ledger, ALICE, USDC_ISSUER, USDC, 20.0);
+    put_trust_line(&mut ledger, MM, RLUSD_ISSUER, RLUSD, 20.0);
+    put_trust_line(&mut ledger, MM3, USDC_ISSUER, USDC, 20.0);
+    put_trust_line(&mut ledger, MM3, RLUSD_ISSUER, RLUSD, 20.0);
 
     let usdc_issuer = decode_account_id(USDC_ISSUER).unwrap();
     let rlusd_issuer = decode_account_id(RLUSD_ISSUER).unwrap();
     let xrp_issuer = rxrpl_primitives::AccountId::from([0u8; 20]);
     let amm_key = keylet::amm(
-        &helpers::currency_to_bytes("USDC"),
+        &helpers::currency_to_bytes(USDC),
         &usdc_issuer,
-        &helpers::currency_to_bytes("RLUSD"),
+        &helpers::currency_to_bytes(RLUSD),
         &rlusd_issuer,
     );
     ledger
@@ -5552,8 +5557,8 @@ fn ledger_105503023_two_book_flow_with_no_xrp_output_is_path_dry() {
             amm_key,
             serde_json::to_vec(&serde_json::json!({
                 "LedgerEntryType": "AMM", "Account": MM3, "TradingFee": 0,
-                "Asset": iou("USDC", USDC_ISSUER, "0"),
-                "Asset2": iou("RLUSD", RLUSD_ISSUER, "0"), "Flags": 0,
+                "Asset": iou(USDC, USDC_ISSUER, "0"),
+                "Asset2": iou(RLUSD, RLUSD_ISSUER, "0"), "Flags": 0,
             }))
             .unwrap(),
         )
@@ -5562,21 +5567,21 @@ fn ledger_105503023_two_book_flow_with_no_xrp_output_is_path_dry() {
         (
             MM,
             1,
-            helpers::currency_to_bytes("USDC"),
+            helpers::currency_to_bytes(USDC),
             usdc_issuer,
-            helpers::currency_to_bytes("RLUSD"),
+            helpers::currency_to_bytes(RLUSD),
             rlusd_issuer,
-            iou("USDC", USDC_ISSUER, "10"),
-            iou("RLUSD", RLUSD_ISSUER, "10"),
+            iou(USDC, USDC_ISSUER, "10"),
+            iou(RLUSD, RLUSD_ISSUER, "10"),
         ),
         (
             MM2,
             1,
-            helpers::currency_to_bytes("RLUSD"),
+            helpers::currency_to_bytes(RLUSD),
             rlusd_issuer,
             [0u8; 20],
             xrp_issuer,
-            iou("RLUSD", RLUSD_ISSUER, "10"),
+            iou(RLUSD, RLUSD_ISSUER, "10"),
             serde_json::json!("10000000"),
         ),
     ] {
@@ -5620,12 +5625,17 @@ fn ledger_105503023_two_book_flow_with_no_xrp_output_is_path_dry() {
     let rules = Rules::from_enabled([
         rxrpl_amendment::feature::feature_id("FlowCross"),
         rxrpl_amendment::feature::feature_id("fixUniversalNumber"),
+        feature_id("AMM"),
+        feature_id("fixAMMv1_1"),
+        feature_id("fixAMMOverflowOffer"),
+        feature_id("fixReducedOffersV1"),
+        feature_id("fixReducedOffersV2"),
     ]);
     let tx = serde_json::json!({
         "TransactionType": "Payment", "Account": ALICE, "Destination": ALICE,
         "Amount": "100000000000000", "DeliverMin": "1",
-        "SendMax": iou("USDC", USDC_ISSUER, "20"),
-        "Paths": [[{"currency": "RLUSD", "issuer": RLUSD_ISSUER}]],
+        "SendMax": iou(USDC, USDC_ISSUER, "20"),
+        "Paths": [[{"currency": RLUSD, "issuer": RLUSD_ISSUER}]],
         "Flags": rxrpl_protocol::flags::payment::TF_PARTIAL_PAYMENT
             | rxrpl_protocol::flags::payment::TF_NO_RIPPLE_DIRECT,
         "Fee": "12",

@@ -1,0 +1,285 @@
+use rxrpl_amendment::Rules;
+use rxrpl_amendment::feature::feature_id;
+use rxrpl_ledger::Ledger;
+use rxrpl_protocol::flags::account_root::LSF_REQUIRE_AUTH;
+use serde_json::json;
+
+use crate::fees::FeeSettings;
+use crate::view::{LedgerView, Sandbox};
+
+use super::book_step::Book;
+use super::direct_step::{DEEP_FREEZE, DirectStep};
+use super::pay_steps::to_strands;
+use super::payment_sandbox::PaymentSandbox;
+use super::xrp_endpoint_step::XrpEndpoint;
+use super::*;
+
+const ALICE: AccountId = AccountId([0x10; 20]);
+const BOB: AccountId = AccountId([0x20; 20]);
+const CAROL: AccountId = AccountId([0x30; 20]);
+const DAN: AccountId = AccountId([0x40; 20]);
+
+fn usd() -> Currency {
+    helpers::currency_to_bytes("USD")
+}
+
+fn ledger() -> Ledger {
+    let mut ledger = Ledger::genesis();
+    for (account, flags) in [(ALICE, 0), (BOB, 0), (CAROL, 0), (DAN, 0)] {
+        set_account(&mut ledger, account, flags);
+    }
+    ledger
+}
+
+fn set_account(ledger: &mut Ledger, account: AccountId, flags: u32) {
+    put(
+        ledger,
+        keylet::account(&account),
+        json!({
+            "LedgerEntryType": "AccountRoot",
+            "Account": encode_account_id(&account),
+            "Flags": flags, "Sequence": 1, "OwnerCount": 1,
+            "Balance": "10000000",
+        }),
+    );
+}
+
+fn put(ledger: &mut Ledger, key: Hash256, entry: Value) {
+    ledger
+        .put_state(key, serde_json::to_vec(&entry).unwrap())
+        .unwrap();
+}
+
+fn line(ledger: &mut Ledger, low: AccountId, high: AccountId, balance: &str, flags: u32) {
+    assert!(low.0 < high.0);
+    put(
+        ledger,
+        keylet::trust_line(&low, &high, &usd()),
+        json!({
+            "LedgerEntryType": "RippleState", "Flags": flags,
+            "Balance": {"currency":"USD","issuer":"rrrrrrrrrrrrrrrrrrrrBZbvji","value":balance},
+            "LowLimit": {"currency":"USD","issuer":encode_account_id(&low),"value":"100"},
+            "HighLimit": {"currency":"USD","issuer":encode_account_id(&high),"value":"100"},
+            "LowNode": "0", "HighNode": "0",
+        }),
+    );
+}
+
+fn account_element(account: AccountId) -> Value {
+    json!({"account":encode_account_id(&account)})
+}
+
+#[test]
+fn normalizes_implied_issuers_and_deduplicates_default_strand() {
+    let mut ledger = ledger();
+    line(&mut ledger, ALICE, BOB, "25", 0);
+    let paths = [
+        json!([account_element(BOB), {"currency":"XRP"}]),
+        json!([{"currency":"XRP"}]),
+    ];
+    let strands = to_strands(
+        &LedgerView::new(&ledger),
+        &Rules::new(),
+        [ALICE, CAROL],
+        Issue::XRP,
+        Some(Issue::new(usd(), BOB)),
+        &paths,
+        true,
+    )
+    .unwrap();
+    assert_eq!(
+        strands,
+        vec![vec![
+            Step::Direct(DirectStep {
+                src: ALICE,
+                dst: BOB,
+                currency: usd(),
+                last: false,
+            }),
+            Step::Book(Book {
+                input: Issue::new(usd(), BOB),
+                output: Issue::XRP
+            }),
+            Step::Xrp(XrpEndpoint {
+                account: CAROL,
+                last: true
+            }),
+        ]]
+    );
+}
+
+#[test]
+fn rejects_malformed_path_even_with_valid_default_strand() {
+    let mut ledger = ledger();
+    line(&mut ledger, ALICE, BOB, "25", 0);
+    let malformed = json!([{"account":encode_account_id(&BOB), "currency":"USD"}]);
+    assert_eq!(
+        to_strands(
+            &LedgerView::new(&ledger),
+            &Rules::new(),
+            [ALICE, CAROL],
+            Issue::XRP,
+            Some(Issue::new(usd(), BOB)),
+            &[malformed],
+            true
+        ),
+        Err(Ter::TemBadPath)
+    );
+}
+
+#[test]
+fn repeated_book_output_is_a_path_loop() {
+    let ledger = ledger();
+    let issue = |issuer| json!({"currency":"USD", "issuer": encode_account_id(&issuer)});
+    let path = json!([issue(BOB), issue(CAROL), issue(BOB)]);
+    assert_eq!(
+        to_strands(
+            &LedgerView::new(&ledger),
+            &Rules::new(),
+            [ALICE, DAN],
+            Issue::XRP,
+            Some(Issue::XRP),
+            &[path],
+            false
+        ),
+        Err(Ter::TemBadPathLoop)
+    );
+}
+
+#[test]
+fn account_hop_checks_both_sides_of_no_ripple() {
+    const LOW_NO_RIPPLE: u32 = 0x0010_0000;
+    const HIGH_NO_RIPPLE: u32 = 0x0020_0000;
+    let mut ledger = ledger();
+    let path = json!([account_element(BOB)]);
+    let construct = |ledger: &Ledger| {
+        to_strands(
+            &LedgerView::new(ledger),
+            &Rules::new(),
+            [ALICE, CAROL],
+            Issue::new(usd(), CAROL),
+            Some(Issue::new(usd(), ALICE)),
+            std::slice::from_ref(&path),
+            false,
+        )
+    };
+
+    line(&mut ledger, ALICE, BOB, "25", HIGH_NO_RIPPLE);
+    assert_eq!(construct(&ledger), Err(Ter::TerNoLine));
+    line(&mut ledger, BOB, CAROL, "25", LOW_NO_RIPPLE);
+    assert_eq!(construct(&ledger), Err(Ter::TerNoRipple));
+    line(&mut ledger, BOB, CAROL, "25", HIGH_NO_RIPPLE);
+    assert!(construct(&ledger).is_ok());
+    line(&mut ledger, BOB, CAROL, "25", DEEP_FREEZE);
+    assert_eq!(construct(&ledger), Err(Ter::TerNoLine));
+}
+
+#[test]
+fn zero_balance_requires_issuer_authorization_before_issuing() {
+    let mut ledger = ledger();
+    set_account(&mut ledger, ALICE, LSF_REQUIRE_AUTH);
+    let path = json!([account_element(BOB)]);
+    let construct = |ledger: &Ledger| {
+        to_strands(
+            &LedgerView::new(ledger),
+            &Rules::new(),
+            [ALICE, BOB],
+            Issue::new(usd(), BOB),
+            Some(Issue::new(usd(), ALICE)),
+            std::slice::from_ref(&path),
+            false,
+        )
+    };
+    line(&mut ledger, ALICE, BOB, "0", 0);
+    assert_eq!(construct(&ledger), Err(Ter::TerNoAuth));
+    line(&mut ledger, ALICE, BOB, "0", 0x0004_0000);
+    assert!(construct(&ledger).is_ok());
+}
+
+#[test]
+fn deferred_credits_preserve_original_funds_in_later_passes() {
+    let mut ledger = ledger();
+    line(&mut ledger, ALICE, BOB, "25", 0);
+    let view = LedgerView::new(&ledger);
+    let mut sandbox = Sandbox::new(&view);
+    let rules = Rules::from_enabled([feature_id("fixUniversalNumber")]);
+    let fees = FeeSettings::default();
+    let tx = json!({});
+    let ctx = ApplyContext {
+        tx: &tx,
+        view: &mut sandbox,
+        rules: &rules,
+        fees: &fees,
+    };
+    let mut accumulated = PaymentSandbox::new(&ctx);
+
+    let amount = |value| IOUAmount::new(value, 0).unwrap();
+    let mut trial = accumulated.child();
+    trial.send_iou(BOB, ALICE, usd(), amount(10)).unwrap();
+    trial.send_iou(ALICE, BOB, usd(), amount(20)).unwrap();
+    assert_eq!(
+        trial.raw_iou_balance(ALICE, BOB, usd()).unwrap(),
+        amount(15)
+    );
+    assert_eq!(trial.iou_balance(ALICE, BOB, usd()).unwrap(), amount(5));
+    let changes = trial.into_changes();
+    accumulated.merge(changes).unwrap();
+    assert_eq!(
+        accumulated.child().iou_balance(ALICE, BOB, usd()).unwrap(),
+        amount(5)
+    );
+}
+
+#[test]
+fn xrp_input_deducts_reserve_before_later_steps_credit_it() {
+    let ledger = ledger();
+    let view = LedgerView::new(&ledger);
+    let mut sandbox = Sandbox::new(&view);
+    let rules = Rules::new();
+    let fees = FeeSettings {
+        base_fee: 10,
+        reserve_base: 1_000_000,
+        reserve_increment: 200_000,
+    };
+    let tx = json!({});
+    let ctx = ApplyContext {
+        tx: &tx,
+        view: &mut sandbox,
+        rules: &rules,
+        fees: &fees,
+    };
+    let mut sandbox = PaymentSandbox::new(&ctx);
+    sandbox.send_xrp(Issue::XRP.issuer, ALICE, 25).unwrap();
+    let endpoint = XrpEndpoint {
+        account: ALICE,
+        last: false,
+    };
+    let result = endpoint
+        .execute(&mut sandbox, Amount::Xrp(10_000_000))
+        .unwrap();
+    assert_eq!(result, Amount::Xrp(8_800_000));
+    assert_eq!(
+        helpers::get_balance(&account(&sandbox.view, &ALICE).unwrap()),
+        1_200_025
+    );
+}
+
+#[test]
+fn deliver_min_requires_matching_issue_and_partial_flag() {
+    let base = json!({
+        "Account": encode_account_id(&ALICE),
+        "Destination": encode_account_id(&CAROL),
+        "Amount": Issue::new(usd(), BOB).amount_json(Amount::Iou(IOUAmount::new(4, 0).unwrap())),
+        "SendMax": "1000000",
+        "Paths": [[{"currency":"USD","issuer":encode_account_id(&BOB)}]],
+        "Flags": 0x0002_0000,
+    });
+    let mut tx = base;
+    tx["DeliverMin"] = tx["Amount"].clone();
+    assert_eq!(preflight(&tx), Ok(()));
+    tx["DeliverMin"]["issuer"] = encode_account_id(&DAN).into();
+    assert_eq!(preflight(&tx), Err(Ter::TemBadAmount));
+    tx["DeliverMin"] = tx["Amount"].clone();
+    tx["Flags"] = 0.into();
+    assert_eq!(preflight(&tx), Err(Ter::TemBadAmount));
+}
