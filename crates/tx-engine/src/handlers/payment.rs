@@ -2814,6 +2814,9 @@ fn try_amm_conversion(
     send_max: &serde_json::Value,
 ) -> Result<Option<serde_json::Value>, TransactionResult> {
     use rxrpl_amount::number::Number;
+    use rxrpl_protocol::flags::payment::{
+        TF_LIMIT_QUALITY, TF_NO_RIPPLE_DIRECT, TF_PARTIAL_PAYMENT,
+    };
 
     let (out_xrp, out_cur, out_iss) = match amm_asset_of(amount) {
         Some(a) => a,
@@ -2847,18 +2850,14 @@ fn try_amm_conversion(
         return Ok(None);
     }
 
-    // AMM-vs-CLOB interleave gate (rippled `BookStep`): when the order book holds
-    // an offer whose quality strictly beats the AMM's fee-adjusted spot price,
-    // rippled crosses that CLOB offer first, not the pool. Defer to the CLOB
-    // (`cross_book_payment`) in that case instead of consuming the AMM here. The
-    // This direct-AMM shortcut uses a conservative fee-adjusted prefilter; when
-    // it declines, `cross_book_payment` performs the full per-band interleave.
-    if let Some(cq) =
-        best_book_dir_quality(ctx, user_id, &in_cur, &in_iss, &out_cur, &out_iss, out_xrp)?
-    {
-        if !amm_spot_beats_book(&pool_in, &pool_out, tfee, in_xrp, out_xrp, cq) {
-            return Ok(None);
-        }
+    // Keep book-first payments on the shared crossing when the funded tip
+    // beats the AMM's fee-adjusted spot price.
+    let book_quality =
+        best_book_dir_quality(ctx, user_id, &in_cur, &in_iss, &out_cur, &out_iss, out_xrp)?;
+    if book_quality.is_some_and(|quality| {
+        !amm_spot_beats_book(&pool_in, &pool_out, tfee, in_xrp, out_xrp, quality)
+    }) {
+        return Ok(None);
     }
 
     // Target output (Amount).
@@ -2936,6 +2935,37 @@ fn try_amm_conversion(
     if pool_delivered.is_zero() || pool_spent.is_zero() || source_spent.is_zero() {
         return Ok(None);
     }
+
+    // BookStep caps the synthetic AMM offer at the funded book tip. Switch to
+    // the shared book crossing when both limits leave room to trade past it.
+    let flags = helpers::get_flags(ctx.tx);
+    if !in_xrp
+        && !out_xrp
+        && user_id == dst_id
+        && flags & (TF_PARTIAL_PAYMENT | TF_NO_RIPPLE_DIRECT | TF_LIMIT_QUALITY)
+            == TF_PARTIAL_PAYMENT
+        && ctx.rules.enabled(&feature_id("fixAMMv1_1"))
+        && ctx.rules.enabled(&feature_id("fixReducedOffersV2"))
+        && let Some(quality) = book_quality
+        && let Some((cap_in, cap_out)) = crate::amm_helpers::change_spot_price_quality(
+            &pool_in, &pool_out, quality, tfee, in_xrp, out_xrp,
+        )
+        && !num_le(&pool_budget, &cap_in)
+        && !num_le(&pool_target_out, &cap_out)
+    {
+        let mut capped_amount = amount.clone();
+        capped_amount["value"] = serde_json::Value::String(target_out.to_iou().to_decimal_string());
+        let (delivered, _) = crate::handlers::offer_create::cross_book_payment(
+            ctx,
+            user_id,
+            user_acct,
+            dst_id,
+            &capped_amount,
+            send_max,
+        )?;
+        return Ok(Some(delivered));
+    }
+
     let delivered = {
         let _number_scale = crate::amm_helpers::amm_number_scale_guard(ctx.rules);
         terminal_amm_output(
