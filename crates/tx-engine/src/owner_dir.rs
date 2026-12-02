@@ -493,14 +493,65 @@ pub(crate) fn remove_from_owner_dir_page_checked(
     page: u64,
     entry_key: &Hash256,
 ) -> Result<(), TransactionResult> {
-    dir_remove_page_impl(
-        view,
-        &keylet::owner_dir(account_id),
-        page,
-        entry_key,
-        false,
-        true,
-    )
+    dir_remove_page_checked(view, &keylet::owner_dir(account_id), page, entry_key, false)
+}
+
+pub(crate) fn dir_remove_page_checked(
+    view: &mut dyn ApplyView,
+    root_key: &Hash256,
+    page: u64,
+    entry_key: &Hash256,
+    keep_root: bool,
+) -> Result<(), TransactionResult> {
+    dir_remove_page_impl(view, root_key, page, entry_key, keep_root, true)
+}
+
+/// Delete an empty directory root and its legacy empty overflow page, if any.
+pub(crate) fn delete_empty_dir(
+    view: &mut dyn ApplyView,
+    key: &Hash256,
+) -> Result<bool, TransactionResult> {
+    let Some(bytes) = view.read(key) else {
+        return Ok(true);
+    };
+    let mut root: Value =
+        serde_json::from_slice(&bytes).map_err(|_| TransactionResult::TefBadLedger)?;
+    if root["LedgerEntryType"] != "DirectoryNode"
+        || root["RootIndex"].as_str().and_then(|s| s.parse().ok()) != Some(*key)
+        || !dir_page(&root).is_empty()
+    {
+        return Ok(false);
+    }
+
+    let next = read_u64_field(&root, "IndexNext");
+    let prev = read_u64_field(&root, "IndexPrevious");
+    if (next == 0) != (prev == 0) {
+        return Err(TransactionResult::TefBadLedger);
+    }
+    if next != prev {
+        return Ok(true);
+    }
+    if next != 0 {
+        let tail_key = keylet::dir_node(key, next);
+        let tail = view
+            .read(&tail_key)
+            .ok_or(TransactionResult::TefBadLedger)?;
+        let tail: Value =
+            serde_json::from_slice(&tail).map_err(|_| TransactionResult::TefBadLedger)?;
+        if !dir_page(&tail).is_empty() {
+            return Ok(false);
+        }
+        root["IndexNext"] = u64_hex(0).into();
+        root["IndexPrevious"] = u64_hex(0).into();
+        let data = serde_json::to_vec(&root).map_err(|_| TransactionResult::TefInternal)?;
+        view.update(*key, data)
+            .map_err(|_| TransactionResult::TefInternal)?;
+        view.erase(&tail_key)
+            .map_err(|_| TransactionResult::TefInternal)?;
+    }
+    view.erase(key)
+        .map_err(|_| TransactionResult::TefInternal)?;
+    Ok(true)
 }
 
 /// As `remove_from_owner_dir_page`, but keeps the (empty) root DirectoryNode
@@ -609,7 +660,7 @@ pub fn consume_seq_or_ticket(
 /// Decrement `TicketCount` on an account root when a ticket is consumed,
 /// dropping the field entirely when the last ticket is burned (mirrors
 /// rippled's `makeFieldAbsent` on the final ticket).
-fn decrement_ticket_count(account_obj: &mut Value) {
+pub(crate) fn decrement_ticket_count(account_obj: &mut Value) {
     let Some(count) = account_obj.get("TicketCount").and_then(|v| v.as_u64()) else {
         return;
     };

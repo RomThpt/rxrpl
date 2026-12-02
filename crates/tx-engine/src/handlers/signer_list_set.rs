@@ -55,7 +55,7 @@ fn read_signers(tx: &Value) -> Result<Vec<SignerEntry<'_>>, TransactionResult> {
     Ok(signers)
 }
 
-fn remove_signer_list(
+pub(super) fn remove_signer_list(
     view: &mut dyn ApplyView,
     account_id: &AccountId,
     list_key: &Hash256,

@@ -618,8 +618,10 @@ impl TxEngine {
                 Ok(result) | Err(result) if result.is_claimed() => {
                     let expired_nft_offers = tx_type == TransactionType::NFTokenAcceptOffer
                         && result == TransactionResult::TecExpired;
-                    let expired_escrow_credentials = tx_type == TransactionType::EscrowFinish
-                        && result == TransactionResult::TecExpired;
+                    let expired_credentials = matches!(
+                        tx_type,
+                        TransactionType::EscrowFinish | TransactionType::AccountDelete
+                    ) && result == TransactionResult::TecExpired;
                     // Handler `Ok(tec)` (e.g. OfferCreate tecUNFUNDED_OFFER) must
                     // not merge doApply mutations or consume Sequence under
                     // tapRETRY. 30000015: claiming unfunded seq 12484071 on pass
@@ -627,12 +629,12 @@ impl TxEngine {
                     if tap_retry
                         && result.is_retryable_tec()
                         && !expired_nft_offers
-                        && !expired_escrow_credentials
+                        && !expired_credentials
                     {
                         return Ok(result);
                     }
-                    if expired_escrow_credentials {
-                        // EscrowFinish checks credentials before changing the escrow.
+                    if expired_credentials {
+                        // These handlers check expiration before changing other objects.
                         sandbox.merge_child_changes(child_changes);
                     } else if (tx_type == TransactionType::OfferCreate
                         && matches!(
