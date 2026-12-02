@@ -2328,6 +2328,7 @@ fn cross_offers(
                     &mut source_remaining,
                     &mut crossed,
                     dir_quality,
+                    dir_quality,
                     fok,
                     is_sell,
                     /*cap_ending_spot_price=*/ true,
@@ -2973,6 +2974,8 @@ fn cross_offers(
             && (!reaped_self_offer || crossed)
         {
             let source_before_amm = source_remaining.clone();
+            // Price the pool in net input at the tick-rounded offer limit.
+            // The realised strand quality still uses the fee-inclusive limit.
             let (_, amm_fill) = try_amm_step(
                 ctx,
                 taker,
@@ -2982,6 +2985,7 @@ fn cross_offers(
                 &mut source_remaining,
                 &mut crossed,
                 threshold,
+                clob_threshold,
                 fok,
                 is_sell,
                 /*cap_ending_spot_price=*/ false,
@@ -3317,6 +3321,7 @@ fn try_amm_step(
     source_remaining: &mut Leg,
     crossed: &mut bool,
     cq: u64,
+    pool_quality: u64,
     fok: bool,
     is_sell: bool,
     cap_ending_spot_price: bool,
@@ -3353,25 +3358,6 @@ fn try_amm_step(
         unbounded_leg(remaining_out)
     } else {
         remaining_out.clone()
-    };
-    // OfferCreate's sendMax quality is gross of the input issuer's transfer
-    // fee, while the AMM curve is priced in the net amount reaching the pool.
-    // The terminal quality cap must therefore use the original net offer
-    // quality; the realised-quality check below still uses the gross limit.
-    let pool_quality = if cap_ending_spot_price {
-        cq
-    } else {
-        let input = ctx.tx.get("TakerGets").and_then(Leg::parse);
-        let output = ctx.tx.get("TakerPays").and_then(Leg::parse);
-        match (input, output) {
-            (Some(input), Some(output)) => crossing_quality_threshold(
-                &input,
-                &output,
-                ctx.rules.enabled(&feature_id("fixUniversalNumber")),
-                ctx.tx.get("Flags").and_then(Value::as_u64).unwrap_or(0) & TF_PASSIVE != 0,
-            ),
-            _ => cq,
-        }
     };
     // FillOrKill atomicity applies to the aggregate Flow result, not to each
     // liquidity source. The AMM may contribute a partial step that combines
@@ -15385,6 +15371,7 @@ mod amm_transfer_fee_tests {
                     &mut remaining_in,
                     &mut source_remaining,
                     &mut crossed,
+                    cq,
                     cq,
                     false,
                     false,
