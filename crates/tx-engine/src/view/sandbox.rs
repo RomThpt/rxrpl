@@ -34,9 +34,6 @@ pub struct Sandbox<'a> {
     destroyed_drops: u64,
     /// Whether the `SortedDirectories` amendment is active for this apply.
     sorted_directories: bool,
-    /// Whether the `fixPreviousTxnID` amendment is active for this apply. Gates
-    /// whether newly created directory-node pages are threaded.
-    thread_directories: bool,
     /// The amount this transaction actually delivered, set by a Payment when it
     /// differs from the requested `Amount`; surfaced as `sfDeliveredAmount`.
     delivered_amount: Option<serde_json::Value>,
@@ -53,7 +50,6 @@ impl<'a> Sandbox<'a> {
             originals: HashMap::new(),
             destroyed_drops: 0,
             sorted_directories: false,
-            thread_directories: true,
             delivered_amount: None,
         }
     }
@@ -70,17 +66,10 @@ impl<'a> Sandbox<'a> {
         self.sorted_directories = enabled;
     }
 
-    /// Record whether the `fixPreviousTxnID` amendment is active. Set once per
-    /// apply from the engine's `Rules`; inherited by child sandboxes.
-    pub fn set_thread_directories(&mut self, enabled: bool) {
-        self.thread_directories = enabled;
-    }
-
     /// Create a nested sandbox for speculative execution.
     pub fn child(&self) -> Sandbox<'_> {
         let mut c = Sandbox::new(self);
         c.sorted_directories = self.sorted_directories;
-        c.thread_directories = self.thread_directories;
         c
     }
 
@@ -276,9 +265,6 @@ impl ApplyView for Sandbox<'_> {
     fn sorted_directories(&self) -> bool {
         self.sorted_directories
     }
-    fn thread_directories(&self) -> bool {
-        self.thread_directories
-    }
 
     fn checkpoint(&self) -> ApplyCheckpoint {
         ApplyCheckpoint(Some(Box::new(SandboxSnapshot {
@@ -316,26 +302,20 @@ pub struct SandboxChanges {
 }
 
 impl SandboxChanges {
-    /// Stamp `PreviousTxnID` / `PreviousTxnLgrSeq` on every created or modified
-    /// entry that carries those fields.
-    ///
-    /// rippled records, on each touched SLE that has the `sfPreviousTxnID`
-    /// field, the id of the transaction that last modified it and the ledger it
-    /// was applied in. Handlers previously set this ad hoc (only Payment, and
-    /// only on freshly created accounts — with a zero id), so every other
-    /// modified entry diverged from rippled on these two fields. Doing it here,
-    /// centrally, covers all transaction types. We only touch entries that
-    /// already expose `PreviousTxnID` so field-less types (DirectoryNode,
-    /// LedgerHashes, Amendments, ...) are left untouched.
+    /// Stamp the transaction ID and ledger sequence on created or modified
+    /// entries. With `fixPreviousTxnID`, directory pages are eligible even
+    /// when their optional threading fields are absent.
     pub fn stamp_previous_txn(
         &mut self,
         tx_id_hex: &str,
         ledger_seq: u32,
+        thread_directories: bool,
     ) -> HashMap<Hash256, (serde_json::Value, serde_json::Value)> {
         // A payment may restore a trust line, and offer replacement may restore
         // directory pages, within one transaction. Stamping those entries would
-        // create spurious modified nodes (105503524, 105503615). Keep unchanged
-        // AccountRoots: newly created objects still thread their owners.
+        // create spurious modified nodes (105503524, 105503615). Compare the
+        // actual fields before threading, as ApplyStateTable does. Keep
+        // unchanged AccountRoots: newly created objects still thread owners.
         let originals = &self.originals;
         self.updates.retain(|key, data| {
             let Some(original) = originals.get(key) else {
@@ -362,10 +342,18 @@ impl SandboxChanges {
         });
         // rippled records a modified node's node-level PreviousTxnID as the
         // value the SLE carried BEFORE this tx threaded it
-        // (`ApplyStateTable::threadItem` -> `SLE::thread`). A directory emptied
-        // then recreated in this tx carries only a fresh zero placeholder, so
-        // its metadata must not surface the parent's PreviousTxnID. Capture each
-        // updated node's pre-stamp value for the metadata builder to use.
+        // (`ApplyStateTable::threadItem` -> `SLE::thread`).
+        let is_threaded = |obj: &serde_json::Map<String, serde_json::Value>| {
+            if obj
+                .get("LedgerEntryType")
+                .and_then(serde_json::Value::as_str)
+                == Some("DirectoryNode")
+            {
+                thread_directories
+            } else {
+                obj.contains_key("PreviousTxnID")
+            }
+        };
         let mut pre_stamp = HashMap::new();
         for (key, data) in self.updates.iter_mut() {
             let Ok(mut v) = serde_json::from_slice::<serde_json::Value>(data) else {
@@ -374,20 +362,16 @@ impl SandboxChanges {
             let Some(obj) = v.as_object_mut() else {
                 continue;
             };
-            if !obj.contains_key("PreviousTxnID") {
+            if !is_threaded(obj) {
                 continue;
             }
-            pre_stamp.insert(
-                *key,
-                (
-                    obj.get("PreviousTxnID")
-                        .cloned()
-                        .unwrap_or(serde_json::Value::Null),
-                    obj.get("PreviousTxnLgrSeq")
-                        .cloned()
-                        .unwrap_or(serde_json::Value::Null),
-                ),
-            );
+            if let Some(previous_id) = obj.get("PreviousTxnID") {
+                let previous_seq = obj
+                    .get("PreviousTxnLgrSeq")
+                    .cloned()
+                    .unwrap_or(serde_json::Value::Null);
+                pre_stamp.insert(*key, (previous_id.clone(), previous_seq));
+            }
             obj.insert(
                 "PreviousTxnID".to_string(),
                 serde_json::Value::String(tx_id_hex.to_string()),
@@ -407,7 +391,7 @@ impl SandboxChanges {
             let Some(obj) = v.as_object_mut() else {
                 continue;
             };
-            if !obj.contains_key("PreviousTxnID") {
+            if !is_threaded(obj) {
                 continue;
             }
             obj.insert(
@@ -566,7 +550,7 @@ mod tests {
             br#"{"PreviousTxnLgrSeq":7,"PreviousTxnID":"OLD","Balance":{"value":"0"},"LedgerEntryType":"RippleState"}"#.to_vec(),
         );
 
-        let previous = changes.stamp_previous_txn("NEW", 105503524);
+        let previous = changes.stamp_previous_txn("NEW", 105503524, true);
         assert!(previous.is_empty());
         assert!(changes.updates.is_empty());
         assert!(
@@ -591,7 +575,7 @@ mod tests {
         changes.originals.insert(key, original.clone());
         changes.updates.insert(key, original);
 
-        let previous = changes.stamp_previous_txn("NEW", 105503615);
+        let previous = changes.stamp_previous_txn("NEW", 105503615, true);
         assert!(previous.is_empty());
         assert!(changes.updates.is_empty());
         assert!(
@@ -616,7 +600,7 @@ mod tests {
         changes.originals.insert(key, account.clone());
         changes.updates.insert(key, account);
 
-        let previous = changes.stamp_previous_txn("NEW", 105503525);
+        let previous = changes.stamp_previous_txn("NEW", 105503525, true);
         assert!(changes.updates.contains_key(&key));
         assert_eq!(previous[&key].0, "OLD");
         assert_eq!(

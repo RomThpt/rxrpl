@@ -42,16 +42,6 @@ pub trait ApplyView: ReadView {
         false
     }
 
-    /// Whether the `fixPreviousTxnID` amendment is active. Gates directory-node
-    /// threading: when enabled, freshly created `DirectoryNode` pages carry
-    /// `sfPreviousTxnID` / `sfPreviousTxnLgrSeq` (filled by central stamping);
-    /// before the amendment rippled left directory nodes unthreaded, so
-    /// replaying pre-amendment ledgers must omit those fields. Defaults to
-    /// `true` (modern behaviour) for views that do not set it.
-    fn thread_directories(&self) -> bool {
-        true
-    }
-
     /// Snapshot the current mutation state so a speculative sub-flow can be
     /// rolled back (rippled's nested `ApplyView`/`Sandbox` checkpointing, used by
     /// `flow`'s multi-pass strand trials). The returned token is opaque; pass it

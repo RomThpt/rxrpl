@@ -42,20 +42,6 @@ fn dir_page(obj: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// Prepare an existing directory page for central transaction threading.
-///
-/// Pages created before `fixPreviousTxnID` do not carry `PreviousTxnID`, but
-/// rippled starts threading them as soon as they are modified after the
-/// amendment activates. The zero placeholder lets `stamp_previous_txn` record
-/// the current transaction while preserving the legacy pre-stamp value used by
-/// metadata generation.
-fn prepare_directory_update(view: &dyn ApplyView, node: &mut Value) {
-    if view.thread_directories() && node.get("PreviousTxnID").is_none() {
-        node["PreviousTxnID"] =
-            Value::from("0000000000000000000000000000000000000000000000000000000000000000");
-    }
-}
-
 /// Insert `entry_key` into a paginated directory rooted at `root_key`, mirroring
 /// rippled's `ApplyView::dirAdd`. Owner directories sort each touched page
 /// (`sorted = true`); book directories preserve insertion order. `describe` is
@@ -81,23 +67,11 @@ fn dir_insert_with_limit(
 ) -> Result<u64, TransactionResult> {
     let entry_hex = entry_key.to_string().to_uppercase();
 
-    // With the `fixPreviousTxnID` amendment a freshly created directory page is
-    // threaded (records `sfPreviousTxnID` / `sfPreviousTxnLgrSeq`, filled by
-    // central stamping). Pre-amendment ledgers leave directory nodes unthreaded,
-    // so the field must be omitted entirely when replaying them.
-    let thread_dirs = view.thread_directories();
-
     let make_page = |indexes: Vec<String>, extra: &[(&str, Value)]| -> Value {
         let mut m = serde_json::Map::new();
         m.insert("LedgerEntryType".into(), "DirectoryNode".into());
         m.insert("Flags".into(), Value::from(0u32));
         m.insert("RootIndex".into(), root_key.to_string().into());
-        if thread_dirs {
-            m.insert(
-                "PreviousTxnID".into(),
-                "0000000000000000000000000000000000000000000000000000000000000000".into(),
-            );
-        }
         for (k, v) in describe {
             m.insert((*k).to_string(), v.clone());
         }
@@ -111,11 +85,7 @@ fn dir_insert_with_limit(
         Value::Object(m)
     };
     let put = |view: &mut dyn ApplyView, key: Hash256, v: &Value, insert: bool| {
-        let mut value = v.clone();
-        if !insert {
-            prepare_directory_update(view, &mut value);
-        }
-        let bytes = serde_json::to_vec(&value).map_err(|_| TransactionResult::TefInternal)?;
+        let bytes = serde_json::to_vec(v).map_err(|_| TransactionResult::TefInternal)?;
         if insert {
             view.insert(key, bytes)
         } else {
@@ -279,7 +249,6 @@ fn dir_remove_page_impl(
                 .unwrap_or(false);
             if keep_root || prev != 0 || root_has_entries {
                 node["Indexes"] = Value::Array(vec![]);
-                prepare_directory_update(view, &mut node);
                 let nb = serde_json::to_vec(&node).map_err(|_| TransactionResult::TefInternal)?;
                 view.update(page_key, nb)
                     .map_err(|_| TransactionResult::TefInternal)?;
@@ -302,7 +271,7 @@ fn dir_remove_page_impl(
             return Err(TransactionResult::TefBadLedger);
         }
         if checked && next != 0 && is_empty_tail(view, root_key, next)? {
-            patch_directory_link(view, root_key, next, "IndexPrevious", prev, false);
+            patch_directory_link(view, root_key, next, "IndexPrevious", prev);
             view.erase(&keylet::dir_node(root_key, next))
                 .map_err(|_| TransactionResult::TefInternal)?;
             next = 0;
@@ -315,8 +284,8 @@ fn dir_remove_page_impl(
                 .read(root_key)
                 .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
                 .is_some_and(|root| dir_page(&root).is_empty());
-        patch_directory_link(view, root_key, prev, "IndexNext", next, !erase_root);
-        patch_directory_link(view, root_key, next, "IndexPrevious", prev, !erase_root);
+        patch_directory_link(view, root_key, prev, "IndexNext", next);
+        patch_directory_link(view, root_key, next, "IndexPrevious", prev);
         view.erase(&page_key)
             .map_err(|_| TransactionResult::TefInternal)?;
         if erase_root {
@@ -354,9 +323,6 @@ fn dir_remove_page_impl(
                 .map_err(|_| TransactionResult::TefInternal);
         }
         node["Indexes"] = Value::Array(indexes.into_iter().map(Value::from).collect());
-        if !erase_root {
-            prepare_directory_update(view, &mut node);
-        }
         let nb = serde_json::to_vec(&node).map_err(|_| TransactionResult::TefInternal)?;
         view.update(page_key, nb)
             .map_err(|_| TransactionResult::TefInternal)?;
@@ -389,14 +355,13 @@ fn is_empty_tail(
     Ok(read_u64_field(&node, "IndexNext") == 0 && dir_page(&node).is_empty())
 }
 
-/// Update one link around a removed page. Pages about to be erased do not thread.
+/// Update one link around a removed page.
 fn patch_directory_link(
     view: &mut dyn ApplyView,
     root_key: &Hash256,
     page: u64,
     field: &str,
     val: u64,
-    thread: bool,
 ) {
     let key = keylet::dir_node(root_key, page);
     if let Some(b) = view.read(&key) {
@@ -406,9 +371,6 @@ fn patch_directory_link(
             // but rippled retains them in the ApplyStateTable so metadata
             // FinalFields and later PreviousFields include both links.
             n[field] = u64_hex(val).into();
-            if thread {
-                prepare_directory_update(view, &mut n);
-            }
             if let Ok(nb) = serde_json::to_vec(&n) {
                 let _ = view.update(key, nb);
             }
@@ -443,10 +405,9 @@ pub(crate) fn add_to_owner_dir_with_limit(
 /// Add an entry to a per-NFToken buy/sell offer directory. Unlike owner and
 /// book directories, a freshly created NFToken offer page is tagged with the
 /// directory kind in sfFlags — `lsfNFTokenSellOffers` (2) for sell books and
-/// `lsfNFTokenBuyOffers` (1) for buy books (mirrors rippled NFTokenUtils) — and
-/// is threaded (records PreviousTxnID); the placeholder here is filled by the
-/// engine's central stamping. New pages also carry the NFTokenID. Pages follow
-/// the owner-directory sort discipline.
+/// `lsfNFTokenBuyOffers` (1) for buy books (mirrors rippled NFTokenUtils).
+/// New pages also carry the NFTokenID. Pages follow the owner-directory sort
+/// discipline.
 pub fn add_to_nft_offer_dir(
     view: &mut dyn ApplyView,
     root_key: &Hash256,
@@ -458,10 +419,6 @@ pub fn add_to_nft_offer_dir(
     let describe = [
         ("Flags", Value::from(dir_flags)),
         ("NFTokenID", Value::from(nftoken_id_hex)),
-        (
-            "PreviousTxnID",
-            Value::from("0000000000000000000000000000000000000000000000000000000000000000"),
-        ),
     ];
     let sorted = view.sorted_directories();
     dir_insert(view, root_key, entry_key, sorted, &describe)
@@ -973,7 +930,37 @@ mod tests {
     }
 
     #[test]
-    fn modified_legacy_page_is_threaded_after_amendment() {
+    fn restored_legacy_page_with_multiple_indexes_keeps_its_state() {
+        let (mut ledger, fees) = fresh_sandbox();
+        let account = id();
+        let root_key = keylet::owner_dir(&account);
+        let removed = entry(1);
+        let retained = entry(2);
+        let legacy_page = serde_json::json!({
+            "LedgerEntryType": "DirectoryNode",
+            "Flags": 0,
+            "RootIndex": root_key.to_string(),
+            "Owner": ACCT,
+            "Indexes": [removed.to_string(), retained.to_string()],
+        });
+        ledger
+            .put_state(root_key, serde_json::to_vec(&legacy_page).unwrap())
+            .unwrap();
+
+        let view = LedgerView::with_fees(&ledger, fees);
+        let mut sandbox = Sandbox::new(&view);
+        sandbox.set_sorted_directories(true);
+        remove_from_owner_dir_page(&mut sandbox, &account, 0, &removed).unwrap();
+        assert_eq!(add_to_owner_dir(&mut sandbox, &account, &removed), Ok(0));
+
+        let mut changes = sandbox.into_changes();
+        let previous = changes.stamp_previous_txn("NEW", 105_500_356, true);
+        assert!(previous.is_empty());
+        assert!(changes.updates.is_empty());
+    }
+
+    #[test]
+    fn modified_legacy_page_is_threaded_only_after_amendment() {
         let (mut ledger, fees) = fresh_sandbox();
         let account = id();
         let root_key = keylet::owner_dir(&account);
@@ -994,26 +981,31 @@ mod tests {
             .unwrap();
 
         let view = LedgerView::with_fees(&ledger, fees);
-        let mut sandbox = Sandbox::new(&view);
-        sandbox.set_thread_directories(true);
-        remove_from_owner_dir_page(&mut sandbox, &account, 0x282, &removed).unwrap();
+        let remove_entry = || {
+            let mut sandbox = Sandbox::new(&view);
+            remove_from_owner_dir_page(&mut sandbox, &account, 0x282, &removed).unwrap();
+            sandbox.into_changes()
+        };
 
         let tx_id = "EA0243AE0DA6C1A1E807B7B50032CDCE18CEB4580F99859AFDAF40B9961C2877";
-        let mut changes = sandbox.into_changes();
-        let pre_stamp = changes.stamp_previous_txn(tx_id, 105_500_356);
+        let mut legacy_changes = remove_entry();
+        let legacy_previous = legacy_changes.stamp_previous_txn(tx_id, 105_500_356, false);
+        let unthreaded: Value =
+            serde_json::from_slice(legacy_changes.updates.get(&page_key).unwrap()).unwrap();
+        assert_eq!(dir_page(&unthreaded), vec![retained.to_string()]);
+        assert!(unthreaded.get("PreviousTxnID").is_none());
+        assert!(unthreaded.get("PreviousTxnLgrSeq").is_none());
+        assert!(!legacy_previous.contains_key(&page_key));
+
+        let mut changes = remove_entry();
+        let pre_stamp = changes.stamp_previous_txn(tx_id, 105_500_356, true);
         let updated: Value =
             serde_json::from_slice(changes.updates.get(&page_key).unwrap()).unwrap();
 
         assert_eq!(dir_page(&updated), vec![retained.to_string()]);
         assert_eq!(updated["PreviousTxnID"], tx_id);
         assert_eq!(updated["PreviousTxnLgrSeq"], 105_500_356);
-        assert_eq!(
-            pre_stamp.get(&page_key),
-            Some(&(
-                Value::from("0000000000000000000000000000000000000000000000000000000000000000"),
-                Value::Null
-            ))
-        );
+        assert!(!pre_stamp.contains_key(&page_key));
     }
 
     #[test]

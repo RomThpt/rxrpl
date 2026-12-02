@@ -37,8 +37,7 @@ pub struct AffectedNode {
     pub final_fields: Option<Vec<u8>>,
     /// Node-level `(PreviousTxnID, PreviousTxnLgrSeq)` a modified node carried
     /// before this tx threaded it (rippled `threadItem`). `None` when the node
-    /// is not threaded; the zero placeholder of a recreated directory is left
-    /// in place so it is filtered out downstream.
+    /// is unthreaded or did not carry a previous transaction ID.
     pub prev_txn: Option<(serde_json::Value, serde_json::Value)>,
 }
 
@@ -316,10 +315,8 @@ impl TxMeta {
                     }
                     // Threaded types record, at the node level, the value the
                     // SLE carried BEFORE this tx threaded it (rippled threadItem
-                    // / SLE::thread) — captured pre-stamp, not the parent's. A
-                    // directory emptied and recreated this tx holds only a zero
-                    // placeholder, which is default and thus omitted, matching
-                    // rippled leaving the recreated node unthreaded in metadata.
+                    // / SLE::thread). A recreated directory has no previous
+                    // transaction ID at the time of threading.
                     if let Some((pid, pseq)) = &n.prev_txn {
                         if !is_default_json(pid) {
                             inner.insert("PreviousTxnID".into(), pid.clone());
@@ -342,8 +339,11 @@ impl TxMeta {
                     // Its fresh thread makes it unequal before threadItem,
                     // even when the signer settings and directory page match.
                     let replaced_signer_list = n.ledger_entry_type == "SignerList";
-                    let explicit_modify =
-                        self.force_final_fields == Some(n.key) || replaced_signer_list;
+                    // A recreated directory may differ from the original only
+                    // in the absence of its old thread before stamping.
+                    let explicit_modify = self.force_final_fields == Some(n.key)
+                        || replaced_signer_list
+                        || n.ledger_entry_type == "DirectoryNode";
                     if !is_threading_only(&prev, &fin) || trust_delete_owner || explicit_modify {
                         let finals = section_fields(&fin, SMD_ALWAYS | SMD_CHANGE_NEW, false);
                         if !finals.is_empty() {
