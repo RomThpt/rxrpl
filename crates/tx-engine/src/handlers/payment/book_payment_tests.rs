@@ -253,7 +253,6 @@ fn run_book_payment(
             "SortedDirectories",
             "fixPreviousTxnID",
             "fixUniversalNumber",
-            "fixPreviousTxnID",
             "fix1515",
             "fixRmSmallIncreasedQOffers",
             "fixAMMOverflowOffer",
@@ -598,6 +597,10 @@ fn assert_strand_payment(sequence: u32) {
     let fixtures: Value =
         serde_json::from_str(include_str!("strand_payment_fixtures.json")).unwrap();
     let fixture = &fixtures[sequence.to_string()];
+    assert_strand_fixture(fixture, sequence);
+}
+
+fn assert_strand_fixture(fixture: &Value, sequence: u32) {
     let (result, actual) = run_book_payment(fixture, sequence, |_| {});
     let oracle = &fixture["meta"];
     assert_eq!(
@@ -673,4 +676,49 @@ fn ledger_105505034_delivers_only_the_source_line_capacity_when_partial() {
     // The source redeems 91634.2658600472 XRPS. The pool charges a 515-unit
     // trading fee and rounds output down to integral drops.
     assert_eq!(metadata.unwrap()["DeliveredAmount"], "19692594");
+}
+
+macro_rules! strand_survey_regression {
+    ($name:ident, $ledger:literal) => {
+        #[test]
+        fn $name() {
+            let fixtures: Value =
+                serde_json::from_str(include_str!("strand_survey_fixtures.json")).unwrap();
+            assert_strand_fixture(&fixtures[stringify!($ledger)], $ledger);
+        }
+    };
+}
+
+strand_survey_regression!(ledger_105503525_strand_survey, 105503525);
+strand_survey_regression!(ledger_105504754_strand_survey, 105504754);
+strand_survey_regression!(ledger_105505384_strand_survey, 105505384);
+strand_survey_regression!(ledger_105507208_strand_survey, 105507208);
+strand_survey_regression!(ledger_105507212_strand_survey, 105507212);
+strand_survey_regression!(ledger_105507216_strand_survey, 105507216);
+strand_survey_regression!(ledger_105507217_strand_survey, 105507217);
+strand_survey_regression!(ledger_105507281_strand_survey, 105507281);
+strand_survey_regression!(ledger_105507291_strand_survey, 105507291);
+strand_survey_regression!(ledger_105507701_strand_survey, 105507701);
+strand_survey_regression!(ledger_105508776_strand_survey, 105508776);
+strand_survey_regression!(ledger_105509336_strand_survey, 105509336);
+strand_survey_regression!(ledger_105509338_strand_survey, 105509338);
+strand_survey_regression!(ledger_105509342_strand_survey, 105509342);
+strand_survey_regression!(ledger_105509376_strand_survey, 105509376);
+strand_survey_regression!(ledger_105509381_strand_survey, 105509381);
+
+#[test]
+fn ledger_105509338_strand_delivers_with_lower_minimum() {
+    // The failed payment only threads the source. Its XRP/USD pool balances
+    // come from the earlier successful payment at index 12 of the same ledger.
+    // Nearby ledgers expose the unchanged trust lines used by this strand.
+    let fixtures: Value =
+        serde_json::from_str(include_str!("strand_survey_fixtures.json")).unwrap();
+    let (result, metadata) = run_book_payment(&fixtures["105509338"], 105509338, |tx| {
+        tx["DeliverMin"]["value"] = "3.42".into();
+    });
+    assert_eq!(result, TransactionResult::TesSuccess);
+    assert_eq!(
+        metadata.unwrap()["DeliveredAmount"]["value"],
+        "3.426852298670994"
+    );
 }

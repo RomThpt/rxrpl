@@ -43,7 +43,6 @@ impl<'a> PaymentSandbox<'a> {
     pub fn new(ctx: &'a ApplyContext<'_>) -> Self {
         let mut view = Sandbox::new(ctx.view);
         view.set_sorted_directories(ctx.view.sorted_directories());
-        view.set_thread_directories(ctx.view.thread_directories());
         Self {
             view,
             rules: ctx.rules,
