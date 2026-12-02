@@ -1,4 +1,5 @@
 use rxrpl_amendment::feature::feature_id;
+use rxrpl_amount::{Amount, IOUAmount};
 use rxrpl_codec::address::classic::decode_account_id;
 use rxrpl_protocol::{TransactionResult, keylet};
 
@@ -305,21 +306,8 @@ impl AMMWithdrawTransactor {
     ) -> Result<TransactionResult, TransactionResult> {
         use rxrpl_amount::number::Number;
 
-        let amm_account_str = amm["Account"]
-            .as_str()
-            .ok_or(TransactionResult::TefInternal)?
-            .to_string();
-        let amm_account =
-            decode_account_id(&amm_account_str).map_err(|_| TransactionResult::TefInternal)?;
-        let tfee = amm["TradingFee"].as_u64().unwrap_or(0) as u16;
-        let lpt = amm
-            .get("LPTokenBalance")
-            .ok_or(TransactionResult::TefInternal)?;
-        let lp_currency_hex = lpt["currency"]
-            .as_str()
-            .ok_or(TransactionResult::TefInternal)?
-            .to_string();
-        let total_lp = amm_helpers::parse_iou_value(lpt["value"].as_str().unwrap_or("0"));
+        let ctx_amm = AmmContext::read(amm)?;
+        let amm_account = ctx_amm.account;
 
         let amm_acct_key = keylet::account(&amm_account);
         let amm_acct_bytes = ctx
@@ -330,14 +318,16 @@ impl AMMWithdrawTransactor {
             serde_json::from_slice(&amm_acct_bytes).map_err(|_| TransactionResult::TefInternal)?;
         let pool = helpers::get_balance(&amm_acct);
 
-        // LP tokens to burn, and the actual XRP paid out (min of requested and
-        // the re-derived ammAssetOut).
-        let tokens = amm_helpers::lp_tokens_in_single(pool, withdraw, &total_lp, tfee);
-        let asset_out = amm_helpers::amm_asset_out_single_xrp(pool, &total_lp, &tokens, tfee);
-        let amount_out = withdraw.min(asset_out);
+        let (tokens, payout) = ctx_amm.single_withdraw_amounts(
+            ctx,
+            withdrawer,
+            Amount::Xrp(pool as i64),
+            Amount::Xrp(withdraw as i64),
+        )?;
+        let amount_out = payout.drops().ok_or(TransactionResult::TefInternal)? as u64;
 
         // AMM.LPTokenBalance -= tokens.
-        let new_total = Number::from_iou(&total_lp)
+        let new_total = Number::from_iou(&ctx_amm.total_lp)
             .sub(&Number::from_iou(&tokens))
             .to_iou();
         amm["LPTokenBalance"]["value"] = serde_json::Value::String(new_total.to_decimal_string());
@@ -355,7 +345,13 @@ impl AMMWithdrawTransactor {
             .map_err(|_| TransactionResult::TefInternal)?;
 
         // Debit the withdrawer's LPToken trust line.
-        debit_lp_line(ctx, withdrawer, &amm_account, &lp_currency_hex, &tokens)?;
+        debit_lp_line(
+            ctx,
+            withdrawer,
+            &amm_account,
+            &ctx_amm.lp_currency_hex,
+            &tokens,
+        )?;
 
         // Withdrawer XRP += amount_out, bump sequence.
         let acct_key = keylet::account(withdrawer);
@@ -536,48 +532,37 @@ impl AMMWithdrawTransactor {
         amount: &serde_json::Value,
         withdraw_all: bool,
     ) -> Result<TransactionResult, TransactionResult> {
+        use rxrpl_amount::number::Number;
+
         let ctx_amm = AmmContext::read(amm)?;
         let leg = WithdrawLeg::parse(amount)?;
         let pool = leg.pool_number(ctx, &ctx_amm.account);
+        let requested = leg.requested_number(amount);
 
-        let tokens = if withdraw_all {
-            holder_lp_balance(ctx, holder, &ctx_amm)?
-        } else {
-            let requested = leg.requested_number(amount);
-            let fr = requested.div(&pool);
-            let raw = amm_helpers::lp_tokens_in_ratio(&fr, &ctx_amm.total_lp, ctx_amm.tfee);
-            amm_helpers::adjust_lp_tokens_withdraw(&ctx_amm.total_lp, &raw)
-        };
-
-        let asset_out =
-            amm_helpers::amm_asset_out_single_iou(&pool, &ctx_amm.total_lp, &tokens, ctx_amm.tfee);
-        // singleWithdraw applies min(amount, assetOut); withdraw_all takes the
-        // full re-derived payout.
-        let payout = if withdraw_all {
+        let (tokens, payout) = if withdraw_all {
+            let tokens = holder_lp_balance(ctx, holder, &ctx_amm)?;
+            let asset_out = leg.asset_out(&pool, &ctx_amm, &tokens);
             // tfOneAssetWithdrawAll: rippled `singleWithdrawTokens` treats sfAmount
             // as a minimum and fails with tecAMM_FAILED (no effect) when redeeming
             // the full LP position yields less than it.
-            let requested = leg.requested_number(amount);
             if gt(&requested, &asset_out) {
                 return Ok(TransactionResult::TecAmmFailed);
             }
-            asset_out
-        } else {
-            let requested = leg.requested_number(amount);
-            if gt(&requested, &asset_out) {
-                asset_out
-            } else {
-                requested
+            // Redeeming the entire IOU side would strand the other pool asset.
+            if !gt(&pool, &asset_out) {
+                return Ok(TransactionResult::TecAmmBalance);
             }
+            (tokens, asset_out)
+        } else {
+            let (tokens, payout) = ctx_amm.single_withdraw_amounts(
+                ctx,
+                holder,
+                Amount::Iou(pool.to_iou()),
+                Amount::Iou(requested.to_iou()),
+            )?;
+            let payout = payout.iou().ok_or(TransactionResult::TefInternal)?;
+            (tokens, Number::from_iou(&payout))
         };
-
-        // rippled `withdraw()`: a single-asset withdraw-all that would take the
-        // entire IOU side of the pool (sole-LP redemption re-derives `frac == 1`,
-        // so `payout == pool`) strands the other asset and is rejected with
-        // tecAMM_BALANCE — mirror of the XRP guard in `single_xrp_withdraw_all`.
-        if withdraw_all && !gt(&pool, &payout) {
-            return Ok(TransactionResult::TecAmmBalance);
-        }
 
         self.burn_and_update_amm(ctx, amm_key, amm, &ctx_amm, &tokens)?;
         leg.pay_out(ctx, holder, &ctx_amm.account, &pool, &payout, &mut 0)?;
@@ -885,6 +870,27 @@ impl AmmContext {
             lp_currency_hex,
             total_lp,
         })
+    }
+
+    fn single_withdraw_amounts(
+        &self,
+        ctx: &ApplyContext<'_>,
+        holder: &rxrpl_primitives::AccountId,
+        pool: Amount,
+        requested: Amount,
+    ) -> Result<(IOUAmount, Amount), TransactionResult> {
+        let holder_lp = match holder_lp_balance(ctx, holder, self) {
+            Err(TransactionResult::TecNoEntry) => IOUAmount::ZERO,
+            result => result?,
+        };
+        amm_helpers::single_withdraw_amounts(
+            ctx.rules,
+            pool,
+            requested,
+            &self.total_lp,
+            &holder_lp,
+            self.tfee,
+        )
     }
 }
 
@@ -1445,6 +1451,69 @@ mod tests {
     const BOB: &str = "rDTXLQ7ZKZVKz33zJbHjgVShjsBnqMBhmN";
     const HMT_ISSUER: &str = "r4KkwUQwbVdPwQYJMWj1SHirzaeBrPfwnu";
     const VMONEY: &str = "564D4F4E45590000000000000000000000000000";
+
+    #[test]
+    fn ledger_105504928_single_asset_withdraw_matches_oracle() {
+        use crate::engine::TxEngine;
+        use crate::registry::TransactorRegistry;
+        use rxrpl_protocol::TransactionType;
+        use serde_json::Value;
+
+        let fixture: Value =
+            serde_json::from_str(include_str!("ledger_105504928_fixture.json")).unwrap();
+        let tx = &fixture["tx"];
+        let expected = &fixture["oracle_meta"];
+        let mut ledger = Ledger::genesis();
+        ledger.header.sequence = 105504928;
+        for node in expected["AffectedNodes"].as_array().unwrap() {
+            let modified = &node["ModifiedNode"];
+            let key = modified["LedgerIndex"].as_str().unwrap().parse().unwrap();
+            let mut sle = modified["FinalFields"].clone();
+            sle.as_object_mut()
+                .unwrap()
+                .extend(modified["PreviousFields"].as_object().unwrap().clone());
+            for field in ["LedgerEntryType", "PreviousTxnID", "PreviousTxnLgrSeq"] {
+                sle[field] = modified[field].clone();
+            }
+            ledger
+                .put_state(key, rxrpl_codec::binary::encode(&sle).unwrap())
+                .unwrap();
+        }
+
+        let checkpoint: Value =
+            serde_json::from_str(include_str!("offer_105504216_fixture.json")).unwrap();
+        let amendments = &checkpoint["entries"][keylet::amendments().to_string()]["Amendments"];
+        let rules = Rules::from_enabled(
+            amendments
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|id| id.as_str().unwrap().parse().unwrap()),
+        );
+        let fees = FeeSettings {
+            base_fee: 10,
+            reserve_base: 1_000_000,
+            reserve_increment: 200_000,
+        };
+        let mut registry = TransactorRegistry::new();
+        registry.register(TransactionType::AMMWithdraw, AMMWithdrawTransactor);
+        let engine = TxEngine::new_without_sig_check(registry);
+        assert_eq!(
+            engine.apply(tx, &mut ledger, &rules, &fees).unwrap(),
+            TransactionResult::TesSuccess
+        );
+
+        let txid = rxrpl_protocol::tx::compute_tx_hash(tx).unwrap();
+        let (_, actual) =
+            rxrpl_codec::binary::decode_tx_leaf(ledger.tx_map.get(&txid).unwrap()).unwrap();
+        assert_eq!(actual["TransactionResult"], expected["TransactionResult"]);
+        let actual_nodes = actual["AffectedNodes"].as_array().unwrap();
+        let expected_nodes = expected["AffectedNodes"].as_array().unwrap();
+        assert_eq!(actual_nodes.len(), expected_nodes.len());
+        for (actual, expected) in actual_nodes.iter().zip(expected_nodes) {
+            assert_eq!(actual, expected);
+        }
+    }
 
     fn setup_with_amm(pool1: u64, pool2: u64, lp: u64) -> Ledger {
         let mut ledger = Ledger::genesis();
