@@ -1088,9 +1088,8 @@ fn amm_iou_balance_addition_avoids_mixed_scale_double_rounding() {
     };
 
     assert_eq!(
-        add_iou_number_round(&pool, &input)
+        IOUAmount::add_round(&pool.to_iou(), &input.to_iou())
             .unwrap()
-            .to_iou()
             .to_decimal_string(),
         "98.78457739125701"
     );
@@ -1121,8 +1120,7 @@ fn terminal_amm_transfer_fee_uses_number_rounding() {
     let rate = IOUAmount::from_decimal_string("1.002").unwrap();
 
     assert_eq!(
-        terminal_amm_output(&gross, Some(rate), true)
-            .to_iou()
+        crate::handlers::offer_create::net_amm_output(&gross.to_iou(), &rate, true)
             .to_decimal_string(),
         "1.285625762695609"
     );
@@ -1134,8 +1132,7 @@ fn terminal_amm_transfer_fee_uses_number_rounding() {
         let gross = Number::from_iou(&IOUAmount::from_decimal_string(gross).unwrap());
         let rate = IOUAmount::from_decimal_string(rate).unwrap();
         assert_eq!(
-            terminal_amm_output(&gross, Some(rate), true)
-                .to_iou()
+            crate::handlers::offer_create::net_amm_output(&gross.to_iou(), &rate, true)
                 .to_decimal_string(),
             expected
         );
@@ -4385,8 +4382,10 @@ fn amm_quality_gate_reaps_expired_tip_offer() {
     };
 
     assert_eq!(
-        best_book_dir_quality(&mut ctx, &alice_id, &xrp, &zero, &gbp, &issuer_id, false),
-        Ok(None)
+        crate::handlers::offer_create::funded_book_tip_quality(
+            &mut ctx, &alice_id, &book, false, None
+        ),
+        None
     );
     assert!(ctx.view.read(&offer_key).is_none());
     assert!(ctx.view.read(&quality_dir).is_none());
@@ -7163,3 +7162,6 @@ fn ledger_105502446_source_book_step_rejects_issuer_no_ripple() {
     assert!(!blocked(0x0010_0000));
     assert!(!blocked(0));
 }
+
+#[path = "book_payment_tests.rs"]
+mod book_payment_tests;
