@@ -62,6 +62,11 @@ continues only when the repaired account hash matches the oracle. Divergent
 rows include `resynced` or `resync_error`, and the survey summary counts
 successful repairs in `resynced`. Survey mode conflicts with `--output-state`.
 
+`--canonical-only` reports the canonical attempt after a divergence and skips
+the retry in the oracle's `TransactionIndex` order. The summary includes
+`"canonical_only": true` when enabled. It can be used with survey mode or
+checkpoint output.
+
 ## Protocol conventions
 
 - Treat the matching `rippled` implementation and ledger-era amendments as the

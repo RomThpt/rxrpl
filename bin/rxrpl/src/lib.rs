@@ -279,6 +279,9 @@ pub enum Commands {
         /// Resume after divergences using oracle state fetched by a shell command.
         #[arg(long, value_name = "COMMAND", conflicts_with = "output_state")]
         resync_cmd: Option<String>,
+        /// Replay in canonical order without retrying in oracle transaction order.
+        #[arg(long)]
+        canonical_only: bool,
         /// Omit transaction metadata from ledgers whose hashes all match.
         #[arg(long)]
         compact: bool,

@@ -41,6 +41,38 @@ fn server_info_accepts_json_flag() {
 }
 
 #[test]
+fn canonical_only_combines_with_resync_or_output_state() {
+    for (flag, value) in [
+        ("--resync-cmd", "sh helper.sh"),
+        ("--output-state", "out.pack"),
+    ] {
+        let cli = parse(&[
+            "replay-segment",
+            "--state",
+            "state.pack",
+            "--ledgers",
+            "ledger.pack",
+            "--start",
+            "2",
+            "--end",
+            "2",
+            "--compact",
+            "--canonical-only",
+            flag,
+            value,
+        ]);
+        assert!(matches!(
+            cli.command,
+            Commands::ReplaySegment {
+                canonical_only: true,
+                compact: true,
+                ..
+            }
+        ));
+    }
+}
+
+#[test]
 fn validators_subcommand_default() {
     let cli = parse(&["validators"]);
     match cli.command {

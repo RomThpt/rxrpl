@@ -108,6 +108,14 @@ pub struct ReplaySummary {
     pub resynced: usize,
 }
 
+#[derive(Clone, Copy, Default)]
+pub struct ReplayOptions<'a> {
+    /// Report canonical execution without retrying in oracle transaction order.
+    pub canonical_only: bool,
+    /// Shell command used to fetch oracle state after a divergence.
+    pub resync_cmd: Option<&'a str>,
+}
+
 fn observed_order_txset(rec: &LedgerRecord) -> Result<TxSet, String> {
     let mut ordered = Vec::with_capacity(rec.txs.len());
     for tx in &rec.txs {
@@ -435,7 +443,15 @@ where
 {
     validate_range(checkpoint, start, end)?;
     let state = seed_state_from_slice(state_pack, checkpoint)?;
-    replay_segment_with_seeded_state(state, ledger_packs, checkpoint, start, end, None, emit)
+    replay_segment_with_seeded_state(
+        state,
+        ledger_packs,
+        checkpoint,
+        start,
+        end,
+        ReplayOptions::default(),
+        emit,
+    )
 }
 
 /// Seed directly from a resident pack, avoiding a second collection of all
@@ -497,9 +513,15 @@ pub fn replay_segment_with_state_file<F>(
 where
     F: FnMut(LedgerReport) -> Result<(), String>,
 {
-    validate_range(checkpoint, start, end)?;
-    let state = seed_state_from_file(path, checkpoint)?;
-    replay_segment_with_seeded_state(state, ledger_packs, checkpoint, start, end, None, emit)
+    replay_file(
+        path,
+        ledger_packs,
+        checkpoint,
+        start,
+        end,
+        ReplayOptions::default(),
+        emit,
+    )
 }
 
 /// Survey a segment, repairing divergences with state fetched by `resync_cmd`.
@@ -515,18 +537,47 @@ pub fn survey_segment_with_state_file<F>(
 where
     F: FnMut(LedgerReport) -> Result<(), String>,
 {
+    let options = ReplayOptions {
+        resync_cmd: Some(resync_cmd),
+        ..ReplayOptions::default()
+    };
+    replay_file(path, ledger_packs, checkpoint, start, end, options, emit)
+        .map(|(summary, _)| summary)
+}
+
+/// Replay from a STATE pack with explicit execution options. The resume ledger
+/// is available only when replay runs without oracle state repairs.
+pub fn replay_segment_from_file<F>(
+    path: &Path,
+    ledger_packs: &[&[u8]],
+    checkpoint: u64,
+    start: u64,
+    end: u64,
+    options: ReplayOptions<'_>,
+    emit: F,
+) -> Result<(ReplaySummary, Option<Ledger>), String>
+where
+    F: FnMut(LedgerReport) -> Result<(), String>,
+{
+    let (summary, ledger) = replay_file(path, ledger_packs, checkpoint, start, end, options, emit)?;
+    Ok((summary, options.resync_cmd.is_none().then_some(ledger)))
+}
+
+fn replay_file<F>(
+    path: &Path,
+    ledger_packs: &[&[u8]],
+    checkpoint: u64,
+    start: u64,
+    end: u64,
+    options: ReplayOptions<'_>,
+    emit: F,
+) -> Result<(ReplaySummary, Ledger), String>
+where
+    F: FnMut(LedgerReport) -> Result<(), String>,
+{
     validate_range(checkpoint, start, end)?;
     let state = seed_state_from_file(path, checkpoint)?;
-    replay_segment_with_seeded_state(
-        state,
-        ledger_packs,
-        checkpoint,
-        start,
-        end,
-        Some(resync_cmd),
-        emit,
-    )
-    .map(|(summary, _)| summary)
+    replay_segment_with_seeded_state(state, ledger_packs, checkpoint, start, end, options, emit)
 }
 
 fn seed_state_from_file(path: &Path, checkpoint: u64) -> Result<SHAMap, String> {
@@ -618,7 +669,7 @@ fn replay_segment_with_seeded_state<F>(
     checkpoint: u64,
     start: u64,
     end: u64,
-    resync_cmd: Option<&str>,
+    options: ReplayOptions<'_>,
     mut emit: F,
 ) -> Result<(ReplaySummary, Ledger), String>
 where
@@ -709,7 +760,8 @@ where
             .map_err(|e| format!("replay of ledger {seq} failed: {e:?}"))?;
         let mut outcome = canonical_outcome;
         let mut observed_order_replay = false;
-        if (!outcome.is_faithful() || outcome.failed != 0)
+        if !options.canonical_only
+            && (!outcome.is_faithful() || outcome.failed != 0)
             && let Ok(ordered) = observed_order_txset(rec)
             && let Ok(observed) =
                 replay_forward_observed_order(&parent, ordered, &hdr, &engine, &fees)
@@ -767,7 +819,7 @@ where
         summary.observed_order_replays += usize::from(report.observed_order_replay);
         let must_stop = !report.account_hash_match || !report.drops_match || report.failed != 0;
 
-        let carried = if let Some(command) = resync_cmd
+        let carried = if let Some(command) = options.resync_cmd
             && (must_stop || !report.tx_hash_match || !report.ledger_hash_match)
         {
             drop(outcome.ledger);
@@ -1372,6 +1424,151 @@ mod tests {
             &fees_for_ledger(parent),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn canonical_only_reports_canonical_order_even_when_observed_order_matches() {
+        use rxrpl_codec::address::classic::encode_account_id;
+        use rxrpl_primitives::AccountId;
+        use rxrpl_protocol::keylet;
+        use serde_json::json;
+
+        let accounts = [AccountId([1; 20]), AccountId([2; 20]), AccountId([3; 20])];
+        let [sender_a, sender_b, destination] = accounts.map(|id| encode_account_id(&id));
+        let keys = accounts.map(|id| keylet::account(&id));
+        let mut parent = Ledger::genesis();
+        for (key, address) in keys.iter().zip([&sender_a, &sender_b, &destination]) {
+            let sle = rxrpl_codec::binary::encode(&json!({
+                "LedgerEntryType": "AccountRoot", "Account": address, "Balance": "1000000000",
+                "Sequence": 1, "OwnerCount": 0, "Flags": 0,
+                "PreviousTxnID": Hash256::ZERO, "PreviousTxnLgrSeq": 1,
+            }))
+            .unwrap();
+            parent.put_state(*key, sle).unwrap();
+        }
+        parent.close(10, 0).unwrap();
+        let mut state = tempfile::NamedTempFile::new().unwrap();
+        write_state_pack(&mut state, 1, &parent.state_map).unwrap();
+
+        let txs: TxSet = [sender_a, sender_b]
+            .into_iter()
+            .map(|sender| {
+                let blob = rxrpl_codec::binary::encode(&json!({
+                    "TransactionType": "Payment", "Account": sender, "Destination": destination,
+                    "Amount": "1000", "Fee": "10", "Sequence": 1,
+                }))
+                .unwrap();
+                (transaction_id(&blob), blob)
+            })
+            .collect();
+        let ids: Vec<_> = txs.iter().map(|(id, _)| *id).collect();
+        let set_hash = transaction_set_root(&ids);
+        let canonical = crate::canonical_tx_set::canonical_order(set_hash, txs);
+        // The last payment controls the destination's PreviousTxnID.
+        let oracle = replay_forward_observed_order(
+            &parent,
+            canonical.iter().rev().cloned().collect(),
+            &LedgerHeader {
+                close_time: 20,
+                close_time_resolution: 10,
+                ..LedgerHeader::new()
+            },
+            &all_handlers_engine(),
+            &fees_for_ledger(&parent),
+        )
+        .unwrap()
+        .ledger;
+        let mut records: Vec<_> = canonical.iter().map(|(_, blob)| tx_record(blob)).collect();
+        let oracle_meta = emitted_meta(&oracle, &records).unwrap();
+        assert_eq!(oracle_meta.len(), 2);
+        for (record, tx) in records.iter_mut().zip(oracle_meta) {
+            record.meta_blob = tx.meta_blob;
+        }
+        let next = replay_empty(&oracle).ledger;
+        let pack = ledger_pack(
+            1,
+            &[
+                (1, parent.header.to_raw_bytes(), Vec::new()),
+                (2, oracle.header.to_raw_bytes(), records),
+                (3, next.header.to_raw_bytes(), Vec::new()),
+            ],
+        );
+        let replay = |options| {
+            let mut reports = Vec::new();
+            let (summary, resume) =
+                replay_segment_from_file(state.path(), &[&pack], 1, 2, 3, options, |report| {
+                    reports.push(report);
+                    Ok(())
+                })
+                .unwrap();
+            (summary, resume, reports)
+        };
+        let indices = |report: &LedgerReport| {
+            report
+                .txs
+                .iter()
+                .map(|tx| {
+                    (
+                        tx.txid,
+                        rxrpl_codec::binary::decode(&tx.meta_blob).unwrap()["TransactionIndex"]
+                            .as_u64()
+                            .unwrap(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let first = canonical[0].0;
+        let second = canonical[1].0;
+
+        let (summary, resume, reports) = replay(ReplayOptions::default());
+        assert_eq!(summary.observed_order_replays, 1);
+        assert!(reports[0].observed_order_replay);
+        assert!(
+            reports[0].account_hash_match
+                && reports[0].tx_hash_match
+                && reports[0].ledger_hash_match
+        );
+        assert_eq!(indices(&reports[0]), [(first, 1), (second, 0)]);
+        assert_eq!(resume.unwrap().header, next.header);
+
+        let options = ReplayOptions {
+            canonical_only: true,
+            resync_cmd: None,
+        };
+        let (summary, resume, reports) = replay(options);
+        assert_eq!(summary.observed_order_replays, 0);
+        assert_eq!(reports.len(), 1);
+        assert!(summary.stopped_early);
+        assert!(!reports[0].observed_order_replay);
+        assert!(
+            !reports[0].account_hash_match
+                && !reports[0].tx_hash_match
+                && !reports[0].ledger_hash_match
+        );
+        assert!(reports[0].drops_match);
+        assert_eq!(reports[0].failed, 0);
+        assert_eq!(indices(&reports[0]), [(first, 0), (second, 1)]);
+        assert_eq!(resume.unwrap().header, parent.header);
+
+        let replies = keys
+            .map(|key| {
+                let sle = hex::encode_upper(oracle.get_state(&key).unwrap());
+                format!("\"{key} {sle}\"")
+            })
+            .join(" ");
+        let command = format!(
+            "sh -c 'test \"$1\" = 2 && cat >/dev/null && printf \"%s\\n\" {replies}' survey"
+        );
+        let (summary, resume, reports) = replay(ReplayOptions {
+            resync_cmd: Some(&command),
+            ..options
+        });
+        assert!(resume.is_none());
+        assert_eq!(summary.resynced, 1);
+        assert!(!summary.stopped_early);
+        assert_eq!(reports[0].resync, Some(Ok(())));
+        assert_eq!(indices(&reports[0]), [(first, 0), (second, 1)]);
+        assert!(reports[1].ledger_hash_match);
     }
 
     /// Cross-language codec check: decode packs produced by `xrpl-state-compare`'s

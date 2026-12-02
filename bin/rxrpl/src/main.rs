@@ -248,6 +248,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             end,
             output_state,
             resync_cmd,
+            canonical_only,
             compact,
         } => {
             let checkpoint = resolve_replay_range(checkpoint, start, end)?;
@@ -259,6 +260,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 end,
                 output_state: output_state.as_deref(),
                 resync_cmd: resync_cmd.as_deref(),
+                canonical_only,
                 compact,
             });
         }
@@ -580,6 +582,7 @@ struct ReplaySegmentOptions<'a> {
     end: u64,
     output_state: Option<&'a std::path::Path>,
     resync_cmd: Option<&'a str>,
+    canonical_only: bool,
     compact: bool,
 }
 
@@ -592,12 +595,11 @@ fn cmd_replay_segment(
         end,
         output_state,
         resync_cmd,
+        canonical_only,
         compact,
     }: ReplaySegmentOptions<'_>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    use rxrpl_node::replay_worker::{
-        replay_segment_with_state_file, survey_segment_with_state_file,
-    };
+    use rxrpl_node::replay_worker::{ReplayOptions, replay_segment_from_file};
 
     let ledger_blobs: Vec<Vec<u8>> = ledgers
         .iter()
@@ -612,16 +614,12 @@ fn cmd_replay_segment(
         );
         Ok(())
     };
-    let (summary, resume_ledger) = if let Some(command) = resync_cmd {
-        (
-            survey_segment_with_state_file(state, &refs, checkpoint, start, end, command, emit)?,
-            None,
-        )
-    } else {
-        let (summary, ledger) =
-            replay_segment_with_state_file(state, &refs, checkpoint, start, end, emit)?;
-        (summary, Some(ledger))
+    let options = ReplayOptions {
+        canonical_only,
+        resync_cmd,
     };
+    let (summary, resume_ledger) =
+        replay_segment_from_file(state, &refs, checkpoint, start, end, options, emit)?;
     if let (Some(path), Some(resume_ledger)) = (output_state, resume_ledger) {
         let tmp_path = PathBuf::from(format!("{}.tmp", path.display()));
         let file = std::fs::File::create(&tmp_path)?;
@@ -661,6 +659,9 @@ fn cmd_replay_segment(
     });
     if resync_cmd.is_some() {
         final_line["summary"]["resynced"] = Value::from(summary.resynced);
+    }
+    if canonical_only {
+        final_line["summary"]["canonical_only"] = Value::Bool(true);
     }
     println!("{}", serde_json::to_string(&final_line)?);
     Ok(())
