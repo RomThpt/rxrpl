@@ -1065,10 +1065,63 @@ fn apply_iou(
     } else {
         None
     };
-    let debit_text = partial_quote
-        .as_ref()
-        .map(|(input, _)| input.to_decimal_string())
-        .unwrap_or_else(|| src_debit_value.to_string());
+    let direct_redemption = dest_id == issuer_id
+        && ctx.tx.get("SendMax").is_none()
+        && ctx.tx.get("Paths").is_none()
+        && helpers::get_flags(ctx.tx) & rxrpl_protocol::flags::payment::TF_PARTIAL_PAYMENT == 0;
+    let debit_text = if direct_redemption {
+        let requested = if value.contains(['e', 'E']) {
+            // JSON submissions can use scientific notation. Decode it to the
+            // same exact decimal form as a binary transaction.
+            let amount = serde_json::json!({ "Amount": ctx.tx["Amount"] });
+            let bytes = rxrpl_codec::binary::encode(&amount)
+                .map_err(|_| TransactionResult::TemBadAmount)?;
+            let canonical =
+                rxrpl_codec::binary::decode(&bytes).map_err(|_| TransactionResult::TemBadAmount)?;
+            IOUAmount::from_decimal_string(
+                canonical["Amount"]["value"]
+                    .as_str()
+                    .ok_or(TransactionResult::TemBadAmount)?,
+            )
+        } else {
+            IOUAmount::from_decimal_string(value)
+        }
+        .map_err(|_| TransactionResult::TemBadAmount)?;
+        let balance =
+            IOUAmount::from_decimal_string(src_trust["Balance"]["value"].as_str().unwrap_or("0"))
+                .map_err(|_| TransactionResult::TefInternal)?;
+        let holder_is_low = src_id.as_bytes() < issuer_id.as_bytes();
+        let holding = if holder_is_low {
+            balance
+        } else {
+            balance.negate()
+        };
+        if requested > holding {
+            // DirectStep redeems the holding first. Flow can issue the rest
+            // only within the peer's limit and the remaining implicit SendMax.
+            let (limit_field, quality_field) = if holder_is_low {
+                ("HighLimit", "HighQualityIn")
+            } else {
+                ("LowLimit", "LowQualityIn")
+            };
+            let limit = IOUAmount::from_decimal_string(
+                src_trust[limit_field]["value"].as_str().unwrap_or("0"),
+            )
+            .map_err(|_| TransactionResult::TefInternal)?;
+            let remainder = IOUAmount::add_round(&requested, &holding.negate())
+                .map_err(|_| TransactionResult::TefInternal)?;
+            let quality_in = src_trust[quality_field].as_u64().unwrap_or(0);
+            if remainder.is_zero() || remainder > limit || (1..1_000_000_000).contains(&quality_in)
+            {
+                return Err(TransactionResult::TecPathPartial);
+            }
+        }
+        requested.to_decimal_string()
+    } else if let Some((input, _)) = &partial_quote {
+        input.to_decimal_string()
+    } else {
+        src_debit_value.to_string()
+    };
     let delivered_text = partial_quote
         .as_ref()
         .map(|(_, output)| output.to_decimal_string())
@@ -1076,8 +1129,8 @@ fn apply_iou(
 
     let new_src_value =
         adjust_iou_balance(&src_trust, &format!("-{debit_text}"), &issuer_id, &src_id)?;
-    // Source must have sufficient balance (cannot go below 0 from holder's perspective).
-    let source_is_short = partial_quote.is_none() && source_holding < src_debit_value - 1e-9;
+    let source_is_short =
+        !direct_redemption && partial_quote.is_none() && source_holding < src_debit_value - 1e-9;
     if source_is_short {
         return Err(TransactionResult::TecPathPartial);
     }

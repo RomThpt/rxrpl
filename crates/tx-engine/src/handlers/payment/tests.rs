@@ -2202,6 +2202,92 @@ fn ledger_105504459_direct_iou_requires_destination_capacity() {
 }
 
 #[test]
+fn ledger_105507034_direct_iou_redemption_respects_peer_limit() {
+    const HOLDER: &str = "rs5Dpy4p6FGNEkTZXs2MGUjWnb28xigGH3";
+    const PEER: &str = "rPP4z4qH1VmmE7tjPD9o9Yo86c5rSxgfCT";
+    const CURRENCY: &str = "72434F4445000000000000000000000000000000";
+    const HOLDING: &str = "31.52952084334618";
+    const AMOUNT: &str = "31.5295208433462";
+    const SEQUENCE: u32 = 104142666;
+
+    let holder_id = decode_account_id(HOLDER).unwrap();
+    let peer_id = decode_account_id(PEER).unwrap();
+    assert!(holder_id.as_bytes() < peer_id.as_bytes());
+    let holder_key = keylet::account(&holder_id);
+    let line_key = keylet::trust_line(&holder_id, &peer_id, &helpers::currency_to_bytes(CURRENCY));
+    assert_eq!(
+        line_key.to_string(),
+        "68D53B7FF56360D01C54E24A4E4E4ACA4A70D99CDCB7ABA4F7B0B878F79E5344"
+    );
+
+    let fees = FeeSettings::default();
+    let rules = Rules::from_enabled([feature_id("fixUniversalNumber")]);
+    let mut registry = crate::registry::TransactorRegistry::new();
+    crate::handlers::register_phase_a(&mut registry);
+    let engine = crate::engine::TxEngine::new_without_sig_check(registry);
+
+    for (amount, peer_limit, quality_in, expected_balance) in [
+        (AMOUNT, "0", None, None),
+        (HOLDING, "0", None, Some("0")),
+        ("3152952084334618e-14", "0", None, Some("0")),
+        (AMOUNT, "0.00000000000002", None, Some("-0.00000000000002")),
+        (AMOUNT, "0.00000000000001", None, None),
+        (AMOUNT, "1", Some(900_000_000), None),
+    ] {
+        let mut ledger = Ledger::genesis();
+        put_account(&mut ledger, PEER, "100000000", None);
+        let holder = serde_json::json!({
+            "LedgerEntryType": "AccountRoot", "Account": HOLDER,
+            "Balance": "50000000", "Sequence": SEQUENCE, "OwnerCount": 1, "Flags": 0,
+        });
+        ledger
+            .put_state(holder_key, serde_json::to_vec(&holder).unwrap())
+            .unwrap();
+        let mut line = serde_json::json!({
+            "LedgerEntryType": "RippleState",
+            "Balance": iou(CURRENCY, "rrrrrrrrrrrrrrrrrrrrBZbvji", HOLDING),
+            "LowLimit": iou(CURRENCY, HOLDER, "1000000000"),
+            "HighLimit": iou(CURRENCY, PEER, peer_limit),
+            "LowNode": "0", "HighNode": "0",
+            "Flags": if peer_limit == "0" { 1114112 } else { 1114112 | 0x0002_0000 },
+        });
+        if let Some(quality) = quality_in {
+            line["HighQualityIn"] = Value::from(quality);
+        }
+        let line_before = rxrpl_codec::binary::encode(&line).unwrap();
+        ledger.put_state(line_key, line_before.clone()).unwrap();
+
+        let tx = serde_json::json!({
+            "TransactionType": "Payment", "Account": HOLDER, "Destination": PEER,
+            "DestinationTag": 0, "Amount": iou(CURRENCY, PEER, amount),
+            "Fee": "10", "Sequence": SEQUENCE,
+        });
+        let expected = if expected_balance.is_some() {
+            TransactionResult::TesSuccess
+        } else {
+            TransactionResult::TecPathPartial
+        };
+        assert_eq!(
+            engine.apply(&tx, &mut ledger, &rules, &fees).unwrap(),
+            expected,
+            "amount {amount}, peer limit {peer_limit}"
+        );
+
+        let holder =
+            rxrpl_ledger::sle_codec::decode_state(ledger.get_state(&holder_key).unwrap()).unwrap();
+        assert_eq!(holder["Balance"], "49999990");
+        assert_eq!(holder["Sequence"], SEQUENCE + 1);
+        let line_after = ledger.get_state(&line_key).unwrap();
+        if let Some(balance) = expected_balance {
+            let line = rxrpl_ledger::sle_codec::decode_state(line_after).unwrap();
+            assert_eq!(line["Balance"]["value"], balance);
+        } else {
+            assert_eq!(line_after, line_before);
+        }
+    }
+}
+
+#[test]
 fn apply_iou_redemption_reaps_default_source_trust_line() {
     let mut ledger = Ledger::genesis();
     put_account(&mut ledger, ISSUER, "100000000", None);
