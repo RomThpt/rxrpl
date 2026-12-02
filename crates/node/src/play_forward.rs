@@ -376,10 +376,8 @@ impl ReplayOutcome {
 /// order — the single byte-exact apply model shared by catchup replay
 /// (`replay_forward`) and the live consensus build. Sorts by
 /// `canonical_order(set_hash, …)`, then runs `LEDGER_TOTAL_PASSES` passes of
-/// which the first `LEDGER_RETRY_PASSES` defer a `tec` (tapRETRY) instead of
-/// committing it, matching rippled BuildLedger.cpp:106-162 and go-xrpl
-/// openledger/apply.go BuildLedgerMode. Returns `(applied, failed)`; the caller
-/// closes the ledger.
+/// which the first `LEDGER_RETRY_PASSES` defer retryable results that made no
+/// ledger changes (tapRETRY). Returns `(applied, failed)` before ledger close.
 pub fn apply_tx_set_multipass(
     ledger: &mut Ledger,
     set_hash: Hash256,
@@ -402,13 +400,19 @@ pub fn apply_tx_set_multipass(
         let mut changes = 0usize;
         let mut deferred = Vec::new();
         for json in std::mem::take(&mut pending) {
+            let tx_count_before = ledger.tx_count();
             let result = if certain_retry {
                 tx_engine.apply_retriable(&json, ledger, rules, fees)
             } else {
                 tx_engine.apply(&json, ledger, rules, fees)
             };
             match result {
-                Ok(r) if r.is_retryable() || (certain_retry && r.is_retryable_tec()) => {
+                Ok(r)
+                    if r.is_retryable()
+                        || (certain_retry
+                            && r.is_retryable_tec()
+                            && ledger.tx_count() == tx_count_before) =>
+                {
                     deferred.push(json)
                 }
                 Ok(r) => {
@@ -5097,13 +5101,18 @@ does not apply to this tx type (e.g. a pure delete/modify)."
             let mut changes = 0usize;
             let mut deferred = Vec::new();
             for (txid, json) in std::mem::take(&mut pending) {
+                let tx_count_before = ledger.tx_count();
                 let result = if certain_retry {
                     engine.apply_retriable(&json, &mut ledger, &rules, &fees)
                 } else {
                     engine.apply(&json, &mut ledger, &rules, &fees)
                 };
                 if let Ok(r) = result {
-                    if r.is_retryable() || (certain_retry && r.is_retryable_tec()) {
+                    if r.is_retryable()
+                        || (certain_retry
+                            && r.is_retryable_tec()
+                            && ledger.tx_count() == tx_count_before)
+                    {
                         deferred.push((txid, json));
                         continue;
                     }

@@ -6,6 +6,7 @@ use serde_json::Value;
 
 use crate::error::TxEngineError;
 use crate::fees::FeeSettings;
+use crate::handlers::nftoken_accept_offer::NFTokenAcceptOfferTransactor;
 use crate::helpers;
 use crate::invariants;
 use crate::registry::TransactorRegistry;
@@ -15,16 +16,20 @@ use crate::view::ledger_view::LedgerView;
 use crate::view::read_view::ReadView;
 use crate::view::sandbox::{Sandbox, SandboxChanges};
 
-/// OfferStream keeps expired and permanently tiny tip removals even when the
-/// crossing attempt later claims a fee. Only inspect offers that existed
-/// before the handler and were deleted in its child sandbox.
+/// Reapply eligible offer deletions from the discarded child sandbox.
 fn retain_permanent_offer_deletions(
     tx: &Value,
     sandbox: &mut Sandbox<'_>,
     changes: &SandboxChanges,
     rules: &Rules,
     fees: &FeeSettings,
+    expired_nft_offers: bool,
 ) -> Result<(), TxEngineError> {
+    let entry_type = if expired_nft_offers {
+        "NFTokenOffer"
+    } else {
+        "Offer"
+    };
     let mut keys: Vec<_> = changes.deletes.keys().copied().collect();
     keys.sort_unstable();
     for key in keys {
@@ -34,7 +39,18 @@ fn retain_permanent_offer_deletions(
         let Ok(offer) = serde_json::from_slice::<Value>(&bytes) else {
             continue;
         };
-        if offer.get("LedgerEntryType").and_then(Value::as_str) != Some("Offer") {
+        if helpers::get_str_field(&offer, "LedgerEntryType") != Some(entry_type) {
+            continue;
+        }
+        let mut ctx = ApplyContext {
+            tx,
+            view: sandbox,
+            rules,
+            fees,
+        };
+        if expired_nft_offers {
+            NFTokenAcceptOfferTransactor::erase_offer_and_adjust(&mut ctx, &key, &offer)
+                .map_err(TxEngineError::TransactionFailed)?;
             continue;
         }
         let Some(owner) = offer
@@ -54,13 +70,7 @@ fn retain_permanent_offer_deletions(
         let expired = offer
             .get("Expiration")
             .and_then(Value::as_u64)
-            .is_some_and(|exp| exp <= sandbox.parent_close_time() as u64);
-        let mut ctx = ApplyContext {
-            tx,
-            view: sandbox,
-            rules,
-            fees,
-        };
+            .is_some_and(|exp| exp <= ctx.view.parent_close_time() as u64);
         if !expired
             && !crate::handlers::offer_create::is_permanently_unfunded_or_tiny_offer(
                 &mut ctx, &offer, &owner, &book_dir,
@@ -184,11 +194,9 @@ impl TxEngine {
         self.apply_inner(tx, ledger, rules, fees, false)
     }
 
-    /// Apply under rippled's `tapRETRY` semantics: a `tec` (claimed failure) is
-    /// NOT committed — it is discarded and returned so the caller's build-ledger
-    /// retry loop can defer it to a later pass (rippled `applyTransaction` with
-    /// `certainRetry`, where `isTecClaimHardFail` is false so a tec becomes
-    /// `terRETRY`). `tes` still commits and `tef/tem/tel` still fail terminally.
+    /// Apply under rippled's `tapRETRY` semantics. A retryable `tec` is normally
+    /// deferred. A `tecEXPIRED` from NFTokenAcceptOffer's apply commits its fee
+    /// and expiration cleanup during the retry pass.
     pub fn apply_retriable(
         &self,
         tx: &Value,
@@ -582,20 +590,23 @@ impl TxEngine {
                     (result, true)
                 }
                 Ok(result) | Err(result) if result.is_claimed() => {
+                    let expired_nft_offers = tx_type == TransactionType::NFTokenAcceptOffer
+                        && result == TransactionResult::TecExpired;
                     // Handler `Ok(tec)` (e.g. OfferCreate tecUNFUNDED_OFFER) must
                     // not merge doApply mutations or consume Sequence under
                     // tapRETRY. 30000015: claiming unfunded seq 12484071 on pass
                     // 0 let 08A0101C cancel offer 17043C3E before 512120C8 took it.
-                    if tap_retry && result.is_retryable_tec() {
+                    if tap_retry && result.is_retryable_tec() && !expired_nft_offers {
                         return Ok(result);
                     }
-                    if tx_type == TransactionType::OfferCreate {
+                    if tx_type == TransactionType::OfferCreate || expired_nft_offers {
                         retain_permanent_offer_deletions(
                             tx,
                             &mut sandbox,
                             &child_changes,
                             rules,
                             fees,
+                            expired_nft_offers,
                         )?;
                     }
                     // tec: keep the fee and permanent offer removals.

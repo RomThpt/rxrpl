@@ -1,6 +1,7 @@
 use rxrpl_amendment::feature::feature_id;
+use rxrpl_amount::IOUAmount;
 use rxrpl_codec::address::classic::decode_account_id;
-use rxrpl_primitives::Hash256;
+use rxrpl_primitives::{AccountId, Amount, Hash256, IssuedAmount};
 use rxrpl_protocol::{TransactionResult, keylet};
 use serde_json::Value;
 
@@ -8,6 +9,121 @@ use crate::helpers;
 use crate::nftoken;
 use crate::owner_dir::{dir_remove, remove_from_owner_dir_page};
 use crate::transactor::{ApplyContext, PreclaimContext, PreflightContext, Transactor};
+use crate::view::read_view::ReadView;
+
+fn offer_expired(offer: &Value, parent_close_time: u32) -> bool {
+    offer["Expiration"]
+        .as_u64()
+        .is_some_and(|expiration| expiration <= u64::from(parent_close_time))
+}
+
+fn read_state(view: &dyn ReadView, key: &Hash256) -> Option<Value> {
+    view.read(key)
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+}
+
+fn owns_token(view: &dyn ReadView, owner: &AccountId, token: &str) -> bool {
+    token
+        .parse::<Hash256>()
+        .ok()
+        .and_then(|id| nftoken::find_owner_page(view, owner, &id))
+        .and_then(|key| read_state(view, &key))
+        .is_some_and(|page| {
+            page["NFTokens"].as_array().is_some_and(|tokens| {
+                tokens
+                    .iter()
+                    .any(|entry| nftoken::entry_nftoken_id(entry) == Some(token))
+            })
+        })
+}
+
+fn parse_amount(value: &Value) -> Result<Amount, TransactionResult> {
+    serde_json::from_value(value.clone()).map_err(|_| TransactionResult::TecInternalError)
+}
+
+fn iou_value(amount: &IssuedAmount) -> Result<IOUAmount, TransactionResult> {
+    IOUAmount::from_decimal_string(&amount.value).map_err(|_| TransactionResult::TecInternalError)
+}
+
+fn same_asset(left: &Amount, right: &Amount) -> bool {
+    match (left, right) {
+        (Amount::Xrp(_), Amount::Xrp(_)) => true,
+        (Amount::Issued(left), Amount::Issued(right)) => {
+            left.issuer == right.issuer && left.currency == right.currency
+        }
+        _ => false,
+    }
+}
+
+fn check_broker_price(
+    buy: &Amount,
+    sell: &Amount,
+    fee: Option<&Amount>,
+) -> Result<(), TransactionResult> {
+    let sufficient = match (buy, sell, fee) {
+        (Amount::Xrp(buy), Amount::Xrp(sell), None) => buy >= sell,
+        (Amount::Xrp(buy), Amount::Xrp(sell), Some(Amount::Xrp(fee))) => {
+            fee < buy && buy.drops() - fee.drops() >= sell.drops()
+        }
+        (Amount::Issued(buy), Amount::Issued(sell), None) => iou_value(buy)? >= iou_value(sell)?,
+        (Amount::Issued(buy), Amount::Issued(sell), Some(Amount::Issued(fee))) => {
+            let (buy, fee) = (iou_value(buy)?, iou_value(fee)?);
+            fee < buy
+                && IOUAmount::add_round(&buy, &fee.negate())
+                    .map_err(|_| TransactionResult::TecInternalError)?
+                    >= iou_value(sell)?
+        }
+        _ => return Err(TransactionResult::TecNFTokenBuySellMismatch),
+    };
+    if sufficient {
+        Ok(())
+    } else {
+        Err(TransactionResult::TecInsufficientPayment)
+    }
+}
+
+const DEEP_FREEZE_FLAGS: u32 = 0x0200_0000 | 0x0400_0000;
+
+fn check_iou_receiver(
+    ctx: &PreclaimContext<'_>,
+    holder: &AccountId,
+    issue: &IssuedAmount,
+    check_auth: bool,
+    check_deep_freeze: bool,
+) -> Result<(), TransactionResult> {
+    let deep_freeze = check_deep_freeze && ctx.rules.enabled(&feature_id("DeepFreeze"));
+    if !check_auth && !deep_freeze {
+        return Ok(());
+    }
+    let issuer = read_state(ctx.view, &keylet::account(&issue.issuer))
+        .ok_or(TransactionResult::TecNoIssuer)?;
+    if *holder == issue.issuer {
+        return Ok(());
+    }
+    let line = read_state(
+        ctx.view,
+        &keylet::trust_line(holder, &issue.issuer, &issue.currency.to_bytes()),
+    );
+    if check_auth && helpers::get_flags(&issuer) & 0x0004_0000 != 0 {
+        let line = line.as_ref().ok_or(TransactionResult::TecNoLine)?;
+        let auth_flag = if issue.issuer < *holder {
+            0x0004_0000
+        } else {
+            0x0008_0000
+        };
+        if helpers::get_flags(line) & auth_flag == 0 {
+            return Err(TransactionResult::TecNoAuth);
+        }
+    }
+    if deep_freeze
+        && line
+            .as_ref()
+            .is_some_and(|line| helpers::get_flags(line) & DEEP_FREEZE_FLAGS != 0)
+    {
+        return Err(TransactionResult::TecFrozen);
+    }
+    Ok(())
+}
 
 pub struct NFTokenAcceptOfferTransactor;
 
@@ -39,44 +155,31 @@ impl Transactor for NFTokenAcceptOfferTransactor {
         let account_str = helpers::get_account(ctx.tx)?;
         let (_, account) = helpers::read_account_by_address(ctx.view, account_str)?;
 
-        // Verify referenced offers exist
-        if let Some(sell_id) = helpers::get_str_field(ctx.tx, "NFTokenSellOffer") {
-            let key_bytes = hex::decode(sell_id).map_err(|_| TransactionResult::TemMalformed)?;
-            let key =
-                Hash256::from_slice(&key_bytes).map_err(|_| TransactionResult::TemMalformed)?;
-            if !ctx.view.exists(&key) {
-                return Err(TransactionResult::TecObjectNotFound);
-            }
-            if helpers::get_str_field(ctx.tx, "NFTokenBuyOffer").is_none() {
-                let offer_bytes = ctx
-                    .view
-                    .read(&key)
-                    .ok_or(TransactionResult::TecObjectNotFound)?;
-                let offer: Value = serde_json::from_slice(&offer_bytes)
-                    .map_err(|_| TransactionResult::TefInternal)?;
-                if let Some(amount) = offer
-                    .get("Amount")
-                    .and_then(Value::as_str)
-                    .and_then(|s| s.parse::<u64>().ok())
-                {
-                    let liquid = helpers::get_balance(&account).saturating_sub(
-                        ctx.view
-                            .fees()
-                            .account_reserve(helpers::get_owner_count(&account)),
-                    );
-                    if liquid < amount {
-                        return Err(TransactionResult::TecInsufficientFunds);
+        let cleanup = ctx.rules.enabled(&feature_id("fixCleanup3_1_3"));
+        let read_offer = |field| {
+            helpers::get_str_field(ctx.tx, field)
+                .map(|id| {
+                    let (_, offer) = Self::read_offer(ctx.view, id)?;
+                    if !cleanup && offer_expired(&offer, ctx.view.parent_close_time()) {
+                        return Err(TransactionResult::TecExpired);
                     }
-                }
-            }
+                    Ok(offer)
+                })
+                .transpose()
+        };
+        let buy = read_offer("NFTokenBuyOffer")?;
+        let sell = read_offer("NFTokenSellOffer")?;
+        if cleanup
+            && buy
+                .iter()
+                .chain(&sell)
+                .any(|offer| offer_expired(offer, ctx.view.parent_close_time()))
+        {
+            return Self::preclaim_expired(ctx, account_str, buy.as_ref(), sell.as_ref());
         }
-        if let Some(buy_id) = helpers::get_str_field(ctx.tx, "NFTokenBuyOffer") {
-            let key_bytes = hex::decode(buy_id).map_err(|_| TransactionResult::TemMalformed)?;
-            let key =
-                Hash256::from_slice(&key_bytes).map_err(|_| TransactionResult::TemMalformed)?;
-            if !ctx.view.exists(&key) {
-                return Err(TransactionResult::TecObjectNotFound);
-            }
+
+        if let (None, Some(amount)) = (buy, sell.as_ref().and_then(helpers::get_xrp_amount)) {
+            Self::check_xrp_funds(ctx.view, &account, amount)?;
         }
 
         Ok(())
@@ -89,6 +192,21 @@ impl Transactor for NFTokenAcceptOfferTransactor {
 
         let sell_id_str = helpers::get_str_field(ctx.tx, "NFTokenSellOffer").map(|s| s.to_string());
         let buy_id_str = helpers::get_str_field(ctx.tx, "NFTokenBuyOffer").map(|s| s.to_string());
+
+        if ctx.rules.enabled(&feature_id("fixCleanup3_1_3")) {
+            let mut expired = false;
+            for id in [&buy_id_str, &sell_id_str].into_iter().flatten() {
+                let (key, offer) = Self::read_offer(ctx.view, id)?;
+                if offer_expired(&offer, ctx.view.parent_close_time()) {
+                    Self::erase_offer_and_adjust(ctx, &key, &offer)
+                        .map_err(|_| TransactionResult::TecInternalError)?;
+                    expired = true;
+                }
+            }
+            if expired {
+                return Ok(TransactionResult::TecExpired);
+            }
+        }
 
         // Handle sell offer acceptance
         if let Some(ref sell_hex) = sell_id_str {
@@ -130,18 +248,211 @@ impl Transactor for NFTokenAcceptOfferTransactor {
 
 impl NFTokenAcceptOfferTransactor {
     fn read_offer(
-        ctx: &mut ApplyContext<'_>,
+        view: &dyn ReadView,
         offer_hex: &str,
     ) -> Result<(Hash256, Value), TransactionResult> {
         let key_bytes = hex::decode(offer_hex).map_err(|_| TransactionResult::TemMalformed)?;
         let key = Hash256::from_slice(&key_bytes).map_err(|_| TransactionResult::TemMalformed)?;
-        let bytes = ctx
-            .view
+        let bytes = view
             .read(&key)
             .ok_or(TransactionResult::TecObjectNotFound)?;
         let offer: Value =
             serde_json::from_slice(&bytes).map_err(|_| TransactionResult::TefInternal)?;
         Ok((key, offer))
+    }
+
+    fn check_xrp_funds(
+        view: &dyn ReadView,
+        account: &Value,
+        amount: u64,
+    ) -> Result<(), TransactionResult> {
+        let liquid = helpers::get_balance(account).saturating_sub(
+            view.fees()
+                .account_reserve(helpers::get_owner_count(account)),
+        );
+        if liquid < amount {
+            return Err(TransactionResult::TecInsufficientFunds);
+        }
+        Ok(())
+    }
+
+    fn check_offer_funds(
+        view: &dyn ReadView,
+        holder: &AccountId,
+        amount: &Amount,
+    ) -> Result<(), TransactionResult> {
+        match amount {
+            Amount::Xrp(drops) => {
+                let account = read_state(view, &keylet::account(holder)).unwrap_or_default();
+                Self::check_xrp_funds(view, &account, drops.drops() as u64)
+            }
+            Amount::Issued(issue) if issue.issuer == *holder => Ok(()),
+            Amount::Issued(issue) => {
+                let issuer = read_state(view, &keylet::account(&issue.issuer)).unwrap_or_default();
+                let line = read_state(
+                    view,
+                    &keylet::trust_line(holder, &issue.issuer, &issue.currency.to_bytes()),
+                )
+                .unwrap_or_default();
+                let issuer_is_low = issue.issuer < *holder;
+                let freeze_flag = if issuer_is_low {
+                    0x0040_0000
+                } else {
+                    0x0080_0000
+                };
+                let frozen = helpers::get_flags(&issuer) & 0x0040_0000 != 0
+                    || helpers::get_flags(&line) & (freeze_flag | DEEP_FREEZE_FLAGS) != 0;
+                let mut balance = IOUAmount::ZERO;
+                if !frozen && let Some(value) = line["Balance"]["value"].as_str() {
+                    balance = IOUAmount::from_decimal_string(value)
+                        .map_err(|_| TransactionResult::TecInternalError)?;
+                    if issuer_is_low {
+                        balance = balance.negate();
+                    }
+                }
+                if balance < iou_value(issue)? {
+                    return Err(TransactionResult::TecInsufficientFunds);
+                }
+                Ok(())
+            }
+        }
+    }
+
+    // Expiration cleanup is an apply effect. A rejected preclaim must leave
+    // both referenced offers in place.
+    fn preclaim_expired(
+        ctx: &PreclaimContext<'_>,
+        account: &str,
+        buy: Option<&Value>,
+        sell: Option<&Value>,
+    ) -> Result<(), TransactionResult> {
+        let buy_amount = buy
+            .map(|offer| parse_amount(&offer["Amount"]))
+            .transpose()?;
+        let sell_amount = sell
+            .map(|offer| parse_amount(&offer["Amount"]))
+            .transpose()?;
+        for amount in buy_amount.iter().chain(&sell_amount) {
+            let negative = match amount {
+                Amount::Xrp(drops) => drops.is_negative(),
+                Amount::Issued(issue) => iou_value(issue)?.is_negative(),
+            };
+            if negative {
+                return Err(TransactionResult::TemBadOffer);
+            }
+        }
+
+        let account_id =
+            decode_account_id(account).map_err(|_| TransactionResult::TemInvalidAccountId)?;
+        let check_auth = ctx
+            .rules
+            .enabled(&feature_id("fixEnforceNFTokenTrustlineV2"));
+        let check_destination = |offer: &Value| {
+            if helpers::get_str_field(offer, "Destination").is_some_and(|dest| dest != account) {
+                return Err(TransactionResult::TecNoPermission);
+            }
+            Ok(())
+        };
+        if let (Some(buy), Some(sell), Some(buy_amount), Some(sell_amount)) =
+            (buy, sell, &buy_amount, &sell_amount)
+        {
+            if buy["NFTokenID"] != sell["NFTokenID"] || !same_asset(buy_amount, sell_amount) {
+                return Err(TransactionResult::TecNFTokenBuySellMismatch);
+            }
+            if buy["Owner"] == sell["Owner"] {
+                return Err(TransactionResult::TecCantAcceptOwnNFTokenOffer);
+            }
+            check_broker_price(buy_amount, sell_amount, None)?;
+            check_destination(buy)?;
+            check_destination(sell)?;
+            if let Some(fee) = ctx.tx.get("NFTokenBrokerFee") {
+                let fee = parse_amount(fee)?;
+                if !same_asset(&fee, buy_amount) {
+                    return Err(TransactionResult::TecNFTokenBuySellMismatch);
+                }
+                check_broker_price(buy_amount, sell_amount, Some(&fee))?;
+                if check_auth && let Amount::Issued(issue) = fee {
+                    check_iou_receiver(ctx, &account_id, &issue, true, true)?;
+                }
+            }
+        }
+
+        let direct = buy.is_none() || sell.is_none();
+        for (offer, amount, is_sell) in [(buy, &buy_amount, false), (sell, &sell_amount, true)] {
+            let (Some(offer), Some(amount)) = (offer, amount) else {
+                continue;
+            };
+            if (helpers::get_flags(offer) & 1 != 0) != is_sell {
+                return Err(TransactionResult::TecNFTokenOfferTypeMismatch);
+            }
+            let owner = helpers::get_str_field(offer, "Owner")
+                .and_then(|owner| decode_account_id(owner).ok())
+                .ok_or(TransactionResult::TecInternalError)?;
+            if owner == account_id {
+                return Err(TransactionResult::TecCantAcceptOwnNFTokenOffer);
+            }
+            let token = helpers::get_str_field(offer, "NFTokenID")
+                .ok_or(TransactionResult::TecInternalError)?;
+            let (buyer, seller) = if is_sell {
+                (account_id, owner)
+            } else {
+                (owner, account_id)
+            };
+            if (is_sell || direct) && !owns_token(ctx.view, &seller, token) {
+                return Err(TransactionResult::TecNoPermission);
+            }
+            if direct {
+                check_destination(offer)?;
+            }
+            if !is_sell || direct {
+                Self::check_offer_funds(ctx.view, &buyer, amount)?;
+            }
+            if let Amount::Issued(issue) = amount {
+                if is_sell {
+                    if check_auth {
+                        check_iou_receiver(ctx, &seller, issue, true, false)?;
+                        if direct {
+                            check_iou_receiver(ctx, &buyer, issue, true, false)?;
+                        }
+                    }
+                    check_iou_receiver(ctx, &seller, issue, false, true)?;
+                } else if check_auth {
+                    check_iou_receiver(ctx, &buyer, issue, true, false)?;
+                    if direct {
+                        check_iou_receiver(ctx, &seller, issue, true, true)?;
+                    }
+                }
+            }
+        }
+
+        if let (Some(offer), Some(Amount::Issued(issue))) =
+            (buy.or(sell), buy_amount.or(sell_amount))
+        {
+            let token: Hash256 = helpers::get_str_field(offer, "NFTokenID")
+                .and_then(|token| token.parse().ok())
+                .ok_or(TransactionResult::TecInternalError)?;
+            let bytes = token.as_bytes();
+            if bytes[2] != 0 || bytes[3] != 0 {
+                let minter = AccountId::from_slice(&bytes[4..24])
+                    .map_err(|_| TransactionResult::TecInternalError)?;
+                let flags = u16::from_be_bytes([bytes[0], bytes[1]]);
+                if ctx.rules.enabled(&feature_id("fixEnforceNFTokenTrustline"))
+                    && flags & 0x0004 == 0
+                    && minter != issue.issuer
+                    && !ctx.view.exists(&keylet::trust_line(
+                        &minter,
+                        &issue.issuer,
+                        &issue.currency.to_bytes(),
+                    ))
+                {
+                    return Err(TransactionResult::TecNoLine);
+                }
+                if check_auth {
+                    check_iou_receiver(ctx, &minter, &issue, true, true)?;
+                }
+            }
+        }
+        Ok(())
     }
 
     fn transfer_token(
@@ -261,7 +572,7 @@ impl NFTokenAcceptOfferTransactor {
     /// Consume an NFToken offer: unlink it from its owner directory (via the
     /// recorded OwnerNode) and the per-NFToken buy/sell book, erase it, and drop
     /// the offer owner's reserve by one. Mirrors NFTokenCancelOffer's cleanup.
-    fn erase_offer_and_adjust(
+    pub(crate) fn erase_offer_and_adjust(
         ctx: &mut ApplyContext<'_>,
         offer_key: &Hash256,
         offer: &Value,
@@ -319,7 +630,7 @@ impl NFTokenAcceptOfferTransactor {
         buyer_addr: &str,
         sell_hex: &str,
     ) -> Result<(), TransactionResult> {
-        let (sell_key, sell_offer) = Self::read_offer(ctx, sell_hex)?;
+        let (sell_key, sell_offer) = Self::read_offer(ctx.view, sell_hex)?;
         let seller_addr = sell_offer["Owner"]
             .as_str()
             .ok_or(TransactionResult::TefInternal)?
@@ -367,7 +678,7 @@ impl NFTokenAcceptOfferTransactor {
         seller_addr: &str,
         buy_hex: &str,
     ) -> Result<(), TransactionResult> {
-        let (buy_key, buy_offer) = Self::read_offer(ctx, buy_hex)?;
+        let (buy_key, buy_offer) = Self::read_offer(ctx.view, buy_hex)?;
         let buyer_addr = buy_offer["Owner"]
             .as_str()
             .ok_or(TransactionResult::TefInternal)?
@@ -427,8 +738,8 @@ impl NFTokenAcceptOfferTransactor {
         sell_hex: &str,
         buy_hex: &str,
     ) -> Result<(), TransactionResult> {
-        let (sell_key, sell_offer) = Self::read_offer(ctx, sell_hex)?;
-        let (buy_key, buy_offer) = Self::read_offer(ctx, buy_hex)?;
+        let (sell_key, sell_offer) = Self::read_offer(ctx.view, sell_hex)?;
+        let (buy_key, buy_offer) = Self::read_offer(ctx.view, buy_hex)?;
 
         let seller_addr = sell_offer["Owner"]
             .as_str()
@@ -544,15 +855,19 @@ fn issuer_from_nftoken_id(nftoken_id: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::TxEngine;
     use crate::fees::FeeSettings;
     use crate::handlers::nftoken_create_offer::NFTokenCreateOfferTransactor;
     use crate::handlers::nftoken_mint::NFTokenMintTransactor;
+    use crate::registry::TransactorRegistry;
     use crate::transactor::{ApplyContext, PreclaimContext, PreflightContext};
     use crate::view::ledger_view::LedgerView;
     use crate::view::read_view::ReadView;
     use crate::view::sandbox::Sandbox;
     use rxrpl_amendment::Rules;
     use rxrpl_ledger::Ledger;
+    use rxrpl_ledger::sle_codec::{decode_state, encode_sle};
+    use rxrpl_protocol::TransactionType;
 
     const SELLER: &str = "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh";
     const BUYER: &str = "rDTXLQ7ZKZVKz33zJbHjgVShjsBnqMBhmN";
@@ -696,6 +1011,26 @@ mod tests {
         helpers::get_balance(&account)
     }
 
+    fn accept_offer_engine() -> TxEngine {
+        let mut registry = TransactorRegistry::new();
+        registry.register(
+            TransactionType::NFTokenAcceptOffer,
+            NFTokenAcceptOfferTransactor,
+        );
+        TxEngine::new_without_sig_check(registry)
+    }
+
+    fn set_expiration(ledger: &mut Ledger, key: Hash256, expiration: u32) {
+        let mut offer = decode_state(ledger.get_state(&key).unwrap()).unwrap();
+        offer["Expiration"] = Value::from(expiration);
+        ledger
+            .put_state(
+                key,
+                encode_sle(&serde_json::to_vec(&offer).unwrap()).unwrap(),
+            )
+            .unwrap();
+    }
+
     #[test]
     fn accept_sell_offer() {
         let (ledger, _nftoken_id, offer_id) = setup_with_sell_offer();
@@ -741,6 +1076,172 @@ mod tests {
             buyer["Balance"].as_str().unwrap().parse::<u64>().unwrap(),
             100_000_000 - 5_000_000
         );
+    }
+
+    #[test]
+    fn ledger_105504693_claims_fee_for_expired_sell_offer() {
+        for (cleanup_enabled, expiration) in [
+            (false, 837_010_587),
+            (true, 837_010_587),
+            (false, 837_010_600),
+            (true, 837_010_600),
+        ] {
+            let (mut ledger, token, offer_id) = setup_with_sell_offer_for(SELLER, 0, 1_000_000);
+            ledger.header.parent_close_time = 837_010_600;
+            let offer_key: Hash256 = offer_id.parse().unwrap();
+            set_expiration(&mut ledger, offer_key, expiration);
+
+            let seller = decode_account_id(SELLER).unwrap();
+            let buyer = decode_account_id(BUYER).unwrap();
+            let seller_key = keylet::account(&seller);
+            let buyer_key = keylet::account(&buyer);
+            let seller_page = keylet::nftoken_page_max(&seller);
+            let buyer_page = keylet::nftoken_page_max(&buyer);
+            let before_seller = decode_state(ledger.get_state(&seller_key).unwrap()).unwrap();
+            let before_page = ledger.get_state(&seller_page).unwrap().to_vec();
+            let before_count = before_seller["OwnerCount"].as_u64().unwrap();
+            let engine = accept_offer_engine();
+            let rules = if cleanup_enabled {
+                Rules::from_enabled([feature_id("fixCleanup3_1_3")])
+            } else {
+                Rules::new()
+            };
+            let tx = serde_json::json!({
+                "TransactionType": "NFTokenAcceptOffer",
+                "Account": BUYER,
+                "NFTokenSellOffer": offer_id,
+                "Fee": "12",
+                "Sequence": 1,
+            });
+
+            let fees = FeeSettings::default();
+            if !cleanup_enabled {
+                assert_eq!(
+                    engine
+                        .apply_retriable(&tx, &mut ledger, &rules, &fees)
+                        .unwrap(),
+                    TransactionResult::TecExpired,
+                );
+                assert_eq!(ledger.tx_count(), 0);
+            }
+            assert_eq!(
+                engine.apply(&tx, &mut ledger, &rules, &fees).unwrap(),
+                TransactionResult::TecExpired,
+                "fixCleanup3_1_3 enabled = {cleanup_enabled}"
+            );
+            let buyer_account = decode_state(ledger.get_state(&buyer_key).unwrap()).unwrap();
+            let seller_account = decode_state(ledger.get_state(&seller_key).unwrap()).unwrap();
+            assert_eq!(buyer_account["Balance"], "99999988");
+            assert_eq!(buyer_account["Sequence"], 2);
+            assert_eq!(seller_account["Balance"], before_seller["Balance"]);
+            assert_eq!(
+                seller_account["OwnerCount"],
+                before_count - u64::from(cleanup_enabled)
+            );
+            assert_eq!(ledger.get_state(&seller_page).unwrap(), before_page);
+            assert!(ledger.get_state(&buyer_page).is_none());
+            assert_eq!(ledger.get_state(&offer_key).is_none(), cleanup_enabled);
+            let sell_book = keylet::nft_sells(&token.parse().unwrap());
+            assert_eq!(ledger.get_state(&sell_book).is_none(), cleanup_enabled);
+            assert_eq!(
+                ledger.get_state(&keylet::owner_dir(&seller)).is_none(),
+                cleanup_enabled
+            );
+        }
+    }
+
+    #[test]
+    fn brokered_expiration_cleans_up_only_expired_offers() {
+        let fees = FeeSettings::default();
+        let rules = Rules::from_enabled([feature_id("fixCleanup3_1_3")]);
+        let engine = accept_offer_engine();
+        let buyer = decode_account_id(BUYER).unwrap();
+        let seller = decode_account_id(SELLER).unwrap();
+        let broker = decode_account_id(ISSUER).unwrap();
+        let buy_key = keylet::nftoken_offer(&buyer, 1);
+        for (buy_expired, sell_expired, valid_price) in [
+            (true, false, true),
+            (false, true, true),
+            (true, true, true),
+            (true, true, false),
+        ] {
+            let (mut ledger, token, sell_id) = setup_with_sell_offer_for(ISSUER, 0, 1_000_000);
+            let sell_key = sell_id.parse().unwrap();
+            let buy_tx = serde_json::json!({
+                "TransactionType": "NFTokenCreateOffer",
+                "Account": BUYER,
+                "Owner": SELLER,
+                "NFTokenID": token,
+                "Amount": if valid_price { "2000000" } else { "500000" },
+                "Fee": "12",
+                "Sequence": 1,
+            });
+            let view = LedgerView::with_fees(&ledger, fees.clone());
+            let mut sandbox = Sandbox::new(&view);
+            NFTokenCreateOfferTransactor
+                .apply(&mut ApplyContext {
+                    tx: &buy_tx,
+                    view: &mut sandbox,
+                    rules: &rules,
+                    fees: &fees,
+                })
+                .unwrap();
+            sandbox.into_changes().apply_to_ledger(&mut ledger).unwrap();
+            ledger.header.parent_close_time = 100;
+            ledger.header.close_time = 110;
+            set_expiration(&mut ledger, buy_key, if buy_expired { 100 } else { 101 });
+            set_expiration(&mut ledger, sell_key, if sell_expired { 100 } else { 101 });
+
+            let seller_page = keylet::nftoken_page_max(&seller);
+            let before_page = ledger.get_state(&seller_page).unwrap().to_vec();
+            let tx = serde_json::json!({
+                "TransactionType": "NFTokenAcceptOffer",
+                "Account": ISSUER,
+                "NFTokenBuyOffer": buy_key.to_string(),
+                "NFTokenSellOffer": sell_id,
+                "NFTokenBrokerFee": "100000",
+                "Fee": "12",
+                "Sequence": 1,
+            });
+            let result = if valid_price {
+                engine
+                    .apply_retriable(&tx, &mut ledger, &rules, &fees)
+                    .unwrap()
+            } else {
+                engine.apply(&tx, &mut ledger, &rules, &fees).unwrap()
+            };
+            assert_eq!(
+                result,
+                if valid_price {
+                    TransactionResult::TecExpired
+                } else {
+                    TransactionResult::TecInsufficientPayment
+                }
+            );
+            assert_eq!(ledger.tx_count(), 1);
+            assert_eq!(
+                ledger.get_state(&buy_key).is_none(),
+                buy_expired && valid_price
+            );
+            assert_eq!(
+                ledger.get_state(&sell_key).is_none(),
+                sell_expired && valid_price
+            );
+            assert_eq!(ledger.get_state(&seller_page).unwrap(), before_page);
+            assert!(
+                ledger
+                    .get_state(&keylet::nftoken_page_max(&buyer))
+                    .is_none()
+            );
+
+            let view = LedgerView::new(&ledger);
+            assert_eq!(balance(&view, BUYER), 100_000_000);
+            assert_eq!(balance(&view, SELLER), 100_000_000);
+            assert_eq!(balance(&view, ISSUER), 99_999_988);
+            let broker =
+                decode_state(ledger.get_state(&keylet::account(&broker)).unwrap()).unwrap();
+            assert_eq!(broker["Sequence"], 2);
+        }
     }
 
     #[test]
