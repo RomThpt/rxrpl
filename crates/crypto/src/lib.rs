@@ -18,6 +18,12 @@ pub use key_pair::KeyPair;
 pub use key_type::KeyType;
 pub use seed::Seed;
 
+/// Compute a SHA-256 digest.
+pub fn sha256(data: &[u8]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(data).into()
+}
+
 /// Verify a signature against a message and public key.
 ///
 /// Automatically dispatches to Ed25519 or secp256k1 based on the

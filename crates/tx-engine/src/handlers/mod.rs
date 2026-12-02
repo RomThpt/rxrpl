@@ -21,6 +21,7 @@ pub mod deposit_preauth;
 pub mod did_delete;
 pub mod did_set;
 pub mod enable_amendment;
+mod escrow;
 pub mod escrow_cancel;
 pub mod escrow_create;
 pub mod escrow_finish;

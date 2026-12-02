@@ -1,144 +1,135 @@
-use rxrpl_codec::address::classic::decode_account_id;
+use rxrpl_amendment::feature::feature_id;
+use rxrpl_protocol::flags::account_root::LSF_DEPOSIT_AUTH;
 use rxrpl_protocol::{TransactionResult, keylet};
 
+use super::escrow::{
+    self, IouAmount, account_field, adjust_owner_count, apply_escrow, escrow_key, read_entry,
+    token_escrow, unlink_escrow, unlink_issuer, update_entry,
+};
+use super::payment::{authorized_payment_credentials, payment_credential_ids};
 use crate::helpers;
-use crate::owner_dir::remove_from_owner_dir_keep_root;
 use crate::transactor::{ApplyContext, PreclaimContext, PreflightContext, Transactor};
 
 pub struct EscrowFinishTransactor;
 
 impl Transactor for EscrowFinishTransactor {
     fn preflight(&self, ctx: &PreflightContext<'_>) -> Result<(), TransactionResult> {
-        // Owner must be present
-        helpers::get_str_field(ctx.tx, "Owner").ok_or(TransactionResult::TemMalformed)?;
-
-        // OfferSequence must be present
-        helpers::get_u32_field(ctx.tx, "OfferSequence").ok_or(TransactionResult::TemMalformed)?;
-
-        // If Condition is set, Fulfillment must also be set (and vice versa)
-        let has_condition = helpers::get_str_field(ctx.tx, "Condition").is_some();
-        let has_fulfillment = helpers::get_str_field(ctx.tx, "Fulfillment").is_some();
-        if has_condition != has_fulfillment {
+        escrow_key(ctx.tx)?;
+        if ctx.tx.get("CredentialIDs").is_some() && !ctx.rules.enabled(&feature_id("Credentials")) {
+            return Err(TransactionResult::TemDisabled);
+        }
+        if ctx.tx.get("Condition").is_some() != ctx.tx.get("Fulfillment").is_some() {
             return Err(TransactionResult::TemMalformed);
         }
-
+        payment_credential_ids(ctx.tx, ctx.rules)?;
         Ok(())
     }
 
+    fn calculate_base_fee(&self, ctx: &PreflightContext<'_>) -> u64 {
+        let base = ctx.default_base_fee();
+        helpers::get_str_field(ctx.tx, "Fulfillment")
+            .map_or(base, |hex| base * (33 + (hex.len() / 32) as u64))
+    }
+
     fn preclaim(&self, ctx: &PreclaimContext<'_>) -> Result<(), TransactionResult> {
-        let owner_str =
-            helpers::get_str_field(ctx.tx, "Owner").ok_or(TransactionResult::TemMalformed)?;
-        let offer_seq = helpers::get_u32_field(ctx.tx, "OfferSequence")
-            .ok_or(TransactionResult::TemMalformed)?;
-
-        let owner_id =
-            decode_account_id(owner_str).map_err(|_| TransactionResult::TemInvalidAccountId)?;
-        let escrow_key = keylet::escrow(&owner_id, offer_seq);
-
-        let escrow_bytes = ctx
-            .view
-            .read(&escrow_key)
-            .ok_or(TransactionResult::TecNoTarget)?;
-        let escrow: serde_json::Value =
-            serde_json::from_slice(&escrow_bytes).map_err(|_| TransactionResult::TefInternal)?;
-
-        // If FinishAfter is set, parent_close_time must be >= FinishAfter
-        if let Some(finish_after) = escrow.get("FinishAfter").and_then(|v| v.as_u64()) {
-            if (ctx.view.parent_close_time() as u64) < finish_after {
-                return Err(TransactionResult::TecNoPermission);
+        if let Some(ids) = payment_credential_ids(ctx.tx, ctx.rules)? {
+            let finisher = account_field(ctx.tx, "Account")?;
+            // Validate ownership and acceptance here; expiration is an apply check.
+            authorized_payment_credentials(ctx.view, &ids, &finisher, &finisher)?;
+        }
+        if token_escrow(ctx.rules) {
+            let key = escrow_key(ctx.tx)?;
+            let entry = read_entry(ctx.view, &key)?.ok_or(TransactionResult::TecNoTarget)?;
+            if !entry["Amount"].is_string() {
+                let amount = IouAmount::parse(&entry)?;
+                let dest = account_field(&entry, "Destination")?;
+                amount.require_auth(ctx.view, ctx.rules, &dest)?;
+                amount.check_deep_freeze(ctx.view, &dest)?;
             }
         }
-
         Ok(())
     }
 
     fn apply(&self, ctx: &mut ApplyContext<'_>) -> Result<TransactionResult, TransactionResult> {
-        let owner_str =
-            helpers::get_str_field(ctx.tx, "Owner").ok_or(TransactionResult::TemMalformed)?;
-        let offer_seq = helpers::get_u32_field(ctx.tx, "OfferSequence")
-            .ok_or(TransactionResult::TemMalformed)?;
+        let (key, entry) = apply_escrow(ctx)?;
+        let now = ctx.view.parent_close_time();
+        if helpers::get_u32_field(&entry, "FinishAfter").is_some_and(|time| now <= time)
+            || helpers::get_u32_field(&entry, "CancelAfter").is_some_and(|time| now > time)
+        {
+            return Err(TransactionResult::TecNoPermission);
+        }
+        escrow::check_fulfillment(ctx.tx, &entry)?;
 
-        let owner_id =
-            decode_account_id(owner_str).map_err(|_| TransactionResult::TemInvalidAccountId)?;
-        let escrow_key = keylet::escrow(&owner_id, offer_seq);
+        let dest = account_field(&entry, "Destination")?;
+        let dest_key = keylet::account(&dest);
+        let mut dest_account =
+            read_entry(ctx.view, &dest_key)?.ok_or(TransactionResult::TecNoDst)?;
+        let finisher = account_field(ctx.tx, "Account")?;
+        let credential_ids = payment_credential_ids(ctx.tx, ctx.rules)?;
+        if let Some(ids) = &credential_ids {
+            let mut found_expired = false;
+            for id in ids {
+                if let Some(credential) = read_entry(ctx.view, id)? {
+                    if super::credentials::check_expired(&credential, now) {
+                        super::credentials::delete_credential(ctx.view, id, &credential)?;
+                        found_expired = true;
+                    }
+                }
+            }
+            if found_expired {
+                return Ok(TransactionResult::TecExpired);
+            }
+        }
+        if helpers::get_flags(&dest_account) & LSF_DEPOSIT_AUTH != 0
+            && finisher != dest
+            && !ctx.view.exists(&keylet::deposit_preauth(&dest, &finisher))
+        {
+            let authorized = match &credential_ids {
+                Some(ids) => authorized_payment_credentials(ctx.view, ids, &finisher, &dest)?,
+                None => false,
+            };
+            if !authorized {
+                return Err(TransactionResult::TecNoPermission);
+            }
+        }
 
-        let escrow_bytes = ctx
-            .view
-            .read(&escrow_key)
-            .ok_or(TransactionResult::TecNoTarget)?;
-        let escrow: serde_json::Value =
-            serde_json::from_slice(&escrow_bytes).map_err(|_| TransactionResult::TefInternal)?;
+        let owner = account_field(&entry, "Account")?;
+        unlink_escrow(ctx.view, &key, &entry, &owner, &dest)?;
+        let recycle_reserve = ctx.rules.enabled(&feature_id("fixCleanup3_4_0"))
+            || ctx.rules.enabled(&feature_id("Sponsor"));
+        if recycle_reserve {
+            adjust_owner_count(ctx.view, &owner, -1)?;
+        }
 
-        let amount: u64 = escrow["Amount"]
-            .as_str()
-            .and_then(|s| s.parse().ok())
-            .ok_or(TransactionResult::TefInternal)?;
-        let destination_str = escrow["Destination"]
-            .as_str()
-            .ok_or(TransactionResult::TefInternal)?;
-
-        // Credit destination
-        let dst_id = decode_account_id(destination_str)
-            .map_err(|_| TransactionResult::TemInvalidAccountId)?;
-        let dst_key = keylet::account(&dst_id);
-
-        if let Some(dst_bytes) = ctx.view.read(&dst_key) {
-            let mut dst_account: serde_json::Value =
-                serde_json::from_slice(&dst_bytes).map_err(|_| TransactionResult::TefInternal)?;
-            let dst_balance = helpers::get_balance(&dst_account);
-            helpers::set_balance(&mut dst_account, dst_balance + amount);
-            let dst_data =
-                serde_json::to_vec(&dst_account).map_err(|_| TransactionResult::TefInternal)?;
-            ctx.view
-                .update(dst_key, dst_data)
-                .map_err(|_| TransactionResult::TefInternal)?;
+        if let Some(drops) = helpers::get_xrp_amount(&entry) {
+            if recycle_reserve && dest == owner {
+                helpers::adjust_owner_count(&mut dest_account, -1);
+            }
+            let balance = helpers::get_balance(&dest_account);
+            helpers::set_balance(&mut dest_account, balance + drops);
+            update_entry(ctx.view, dest_key, &dest_account)?;
         } else {
-            // Create destination account
-            let new_account = serde_json::json!({
-                "LedgerEntryType": "AccountRoot",
-                "Account": destination_str,
-                "Balance": amount.to_string(),
-                "Sequence": 1,
-                "OwnerCount": 0,
-                "Flags": 0,
-            });
-            let dst_data =
-                serde_json::to_vec(&new_account).map_err(|_| TransactionResult::TefInternal)?;
-            ctx.view
-                .insert(dst_key, dst_data)
-                .map_err(|_| TransactionResult::TefInternal)?;
+            if !token_escrow(ctx.rules) {
+                return Err(TransactionResult::TemDisabled);
+            }
+            let amount = IouAmount::parse(&entry)?;
+            let locked_rate =
+                helpers::get_u32_field(&entry, "TransferRate").unwrap_or(escrow::PARITY_RATE);
+            amount.unlock(ctx, locked_rate, &owner, &dest, false)?;
+            unlink_issuer(ctx.view, &key, &entry, &amount.issuer)?;
+            // Finish explicitly updates the destination even if its XRP and
+            // owner count did not change.
+            let dest_account =
+                read_entry(ctx.view, &dest_key)?.ok_or(TransactionResult::TecNoDst)?;
+            update_entry(ctx.view, dest_key, &dest_account)?;
         }
 
-        // Unlink escrow from the owner directory (keeping an emptied root), and
-        // — when the destination differs from the owner — from the destination
-        // directory too, then delete it.
-        remove_from_owner_dir_keep_root(ctx.view, &owner_id, &escrow_key)?;
-        if dst_id != owner_id {
-            remove_from_owner_dir_keep_root(ctx.view, &dst_id, &escrow_key)?;
+        if !recycle_reserve {
+            adjust_owner_count(ctx.view, &owner, -1)?;
         }
         ctx.view
-            .erase(&escrow_key)
+            .erase(&key)
             .map_err(|_| TransactionResult::TefInternal)?;
-
-        // Decrement owner count on the escrow owner (the escrow is removed).
-        let owner_key = keylet::account(&owner_id);
-        let owner_bytes = ctx
-            .view
-            .read(&owner_key)
-            .ok_or(TransactionResult::TerNoAccount)?;
-        let mut owner_account: serde_json::Value =
-            serde_json::from_slice(&owner_bytes).map_err(|_| TransactionResult::TefInternal)?;
-        helpers::adjust_owner_count(&mut owner_account, -1);
-
-        // The finisher's Sequence/Ticket (and fee) are consumed centrally by the
-        // engine (parent sandbox) before doApply — whether or not the finisher is
-        // the escrow owner.
-        let owner_data =
-            serde_json::to_vec(&owner_account).map_err(|_| TransactionResult::TefInternal)?;
-        ctx.view
-            .update(owner_key, owner_data)
-            .map_err(|_| TransactionResult::TefInternal)?;
-
         Ok(TransactionResult::TesSuccess)
     }
 }
@@ -152,6 +143,7 @@ mod tests {
     use crate::view::read_view::ReadView;
     use crate::view::sandbox::Sandbox;
     use rxrpl_amendment::Rules;
+    use rxrpl_codec::address::classic::decode_account_id;
     use rxrpl_ledger::Ledger;
 
     const SRC: &str = "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh";
@@ -184,7 +176,112 @@ mod tests {
         ledger
             .put_state(escrow_key, serde_json::to_vec(&escrow).unwrap())
             .unwrap();
+        let directory_key = keylet::owner_dir(&src_id);
+        let directory = serde_json::json!({
+            "LedgerEntryType": "DirectoryNode",
+            "RootIndex": directory_key.to_string(),
+            "Indexes": [escrow_key.to_string()],
+            "Flags": 0,
+        });
         ledger
+            .put_state(directory_key, serde_json::to_vec(&directory).unwrap())
+            .unwrap();
+        ledger
+    }
+
+    #[test]
+    fn ledger_105509034_ticketed_iou_finish_matches_oracle() {
+        use rxrpl_amendment::feature::feature_id;
+        use rxrpl_primitives::Hash256;
+
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("escrow_105509034_fixture.json")).unwrap();
+        let oracle = &fixture["oracle_meta"];
+        let tx = &fixture["tx"];
+        let txid: Hash256 = fixture["txid"].as_str().unwrap().parse().unwrap();
+        let affected = oracle["AffectedNodes"].as_array().unwrap();
+        let mut ledger = Ledger::genesis();
+        ledger.header.sequence = 105509034;
+        // The metadata exposes the escrow's FinishAfter, but not the close time.
+        ledger.header.parent_close_time = 837027361;
+
+        let escrow_owner = tx["Owner"].as_str().unwrap();
+        let finisher = tx["Account"].as_str().unwrap();
+        let escrow_key = keylet::escrow(&decode_account_id(escrow_owner).unwrap(), 104833965);
+        let ticket_key = keylet::ticket(&decode_account_id(finisher).unwrap(), 103237578);
+        let surviving_index = Hash256::new([0xFF; 32]).to_string();
+        for node in affected {
+            let item = node.as_object().unwrap().values().next().unwrap();
+            let key: Hash256 = item["LedgerIndex"].as_str().unwrap().parse().unwrap();
+            let mut entry = item["FinalFields"].clone();
+            entry["LedgerEntryType"] = item["LedgerEntryType"].clone();
+            if let Some(previous) = item["PreviousFields"].as_object() {
+                entry.as_object_mut().unwrap().extend(previous.clone());
+            }
+            if node.get("ModifiedNode").is_some() {
+                entry["PreviousTxnID"] = item["PreviousTxnID"].clone();
+                entry["PreviousTxnLgrSeq"] = item["PreviousTxnLgrSeq"].clone();
+            }
+            if entry["LedgerEntryType"] == "DirectoryNode" {
+                // Indexes are omitted from metadata. Retain one unrelated entry
+                // on each affected page to model removing a single index.
+                let removed = if entry["Owner"] == finisher {
+                    ticket_key
+                } else {
+                    escrow_key
+                };
+                entry["Indexes"] = serde_json::json!([removed.to_string(), surviving_index]);
+            }
+            let bytes =
+                rxrpl_ledger::sle_codec::encode_sle(&serde_json::to_vec(&entry).unwrap()).unwrap();
+            ledger.put_state(key, bytes).unwrap();
+        }
+        // Unrelated transactions only determine the transaction's metadata index.
+        for index in 0..oracle["TransactionIndex"].as_u64().unwrap() {
+            ledger
+                .add_transaction(Hash256::new([index as u8; 32]), vec![0])
+                .unwrap();
+        }
+
+        let drops = ledger.header.drops;
+        let mut registry = crate::TransactorRegistry::new();
+        crate::handlers::register_phase_b(&mut registry);
+        let engine = crate::engine::TxEngine::new(registry);
+        let rules = Rules::from_enabled(
+            ["TokenEscrow", "SortedDirectories", "fixPreviousTxnID"].map(feature_id),
+        );
+        let fees = FeeSettings {
+            base_fee: 10,
+            reserve_base: 1_000_000,
+            reserve_increment: 200_000,
+        };
+        assert_eq!(
+            engine.apply(tx, &mut ledger, &rules, &fees).unwrap(),
+            TransactionResult::TesSuccess
+        );
+        ledger.close(837027371, 0).unwrap();
+        assert_eq!(ledger.header.drops, drops - 12);
+        let (_, metadata) =
+            rxrpl_codec::binary::decode_tx_leaf(ledger.tx_map.get(&txid).unwrap()).unwrap();
+        assert_eq!(&metadata, oracle);
+        for node in affected {
+            let item = node.as_object().unwrap().values().next().unwrap();
+            let key = item["LedgerIndex"].as_str().unwrap().parse().unwrap();
+            if node.get("DeletedNode").is_some() {
+                assert!(ledger.get_state(&key).is_none());
+                continue;
+            }
+            let state =
+                rxrpl_ledger::sle_codec::decode_state(ledger.get_state(&key).unwrap()).unwrap();
+            for (field, value) in item["FinalFields"].as_object().unwrap() {
+                assert_eq!(&state[field], value, "{key} {field}");
+            }
+            assert_eq!(state["PreviousTxnID"], fixture["txid"]);
+            assert_eq!(state["PreviousTxnLgrSeq"], 105509034);
+            if state["LedgerEntryType"] == "DirectoryNode" {
+                assert_eq!(state["Indexes"], serde_json::json!([surviving_index]));
+            }
+        }
     }
 
     #[test]

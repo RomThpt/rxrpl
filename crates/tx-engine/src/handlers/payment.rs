@@ -51,7 +51,7 @@ fn mpt_entry_amount(entry: &Value, field: &str) -> Option<u64> {
     })
 }
 
-fn payment_credential_ids(
+pub(super) fn payment_credential_ids(
     tx: &Value,
     rules: &rxrpl_amendment::Rules,
 ) -> Result<Option<Vec<Hash256>>, TransactionResult> {
@@ -94,7 +94,7 @@ fn credential_preauth_key(owner: &AccountId, pairs: &[(AccountId, Vec<u8>)]) -> 
     ])
 }
 
-fn authorized_payment_credentials(
+pub(super) fn authorized_payment_credentials(
     view: &dyn ReadView,
     ids: &[Hash256],
     source: &AccountId,
