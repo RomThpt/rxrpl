@@ -2288,6 +2288,122 @@ fn ledger_105507034_direct_iou_redemption_respects_peer_limit() {
 }
 
 #[test]
+fn ledger_105507035_same_issue_send_max_respects_destination_limit() {
+    const SOURCE: &str = "rXSYHuUUrFsk8CABEf6PtrYwFWoAfUMrK";
+    const DESTINATION: &str = "rL9pRBioBtFk3JoUGXTzWvpq4TJ491vdT";
+    const MAG_ISSUER: &str = "rXmagwMmnFtVet3uL26Q2iwk287SRvVMJ";
+    const SEQUENCE: u32 = 85_726_240;
+    const DESTINATION_BALANCE: &str = "0.000000401607635616";
+    const FULL_DELIVERY_BALANCE: &str = "0.000004401607635616";
+
+    let source_id = decode_account_id(SOURCE).unwrap();
+    let destination_id = decode_account_id(DESTINATION).unwrap();
+    let issuer_id = decode_account_id(MAG_ISSUER).unwrap();
+    assert!(source_id.as_bytes() < issuer_id.as_bytes());
+    assert!(destination_id.as_bytes() < issuer_id.as_bytes());
+    let account_key = keylet::account(&source_id);
+    let currency = helpers::currency_to_bytes("MAG");
+    let source_key = keylet::trust_line(&source_id, &issuer_id, &currency);
+    let destination_key = keylet::trust_line(&destination_id, &issuer_id, &currency);
+    assert_eq!(
+        source_key.to_string(),
+        "12F33375A866FEA1B41BDEFF5BED762BA07D4545A4991CFD603C3AE9645C3929"
+    );
+    assert_eq!(
+        destination_key.to_string(),
+        "7E12F0AAAF48705878F766C83BFBB8E5261D55DAFD7944F760061A5A66E27D08"
+    );
+    let line_bytes = |holder, balance, limit| {
+        rxrpl_codec::binary::encode(&serde_json::json!({
+            "LedgerEntryType": "RippleState", "Flags": 1_114_112,
+            "Balance": iou("MAG", "rrrrrrrrrrrrrrrrrrrrBZbvji", balance),
+            "LowLimit": iou("MAG", holder, limit),
+            "HighLimit": iou("MAG", MAG_ISSUER, "0"),
+            "LowNode": "0", "HighNode": "0",
+        }))
+        .unwrap()
+    };
+    let source_before = line_bytes(SOURCE, "16.52835484029014", "1000000000");
+    let tx = serde_json::json!({
+        "TransactionType": "Payment", "Account": SOURCE, "Destination": DESTINATION,
+        "DestinationTag": 1, "Amount": iou("MAG", MAG_ISSUER, "0.000004"),
+        "SendMax": iou("MAG", MAG_ISSUER, "0.000008"), "Fee": "20", "Sequence": SEQUENCE,
+    });
+    let fees = FeeSettings::default();
+    let rules = Rules::from_enabled([
+        feature_id("fixUniversalNumber"),
+        feature_id("fixAMMv1_1"),
+        feature_id("fixAMMv1_2"),
+        feature_id("fixAMMv1_3"),
+        feature_id("fixCleanup3_1_3"),
+    ]);
+    let mut registry = crate::registry::TransactorRegistry::new();
+    crate::handlers::register_phase_a(&mut registry);
+    let engine = crate::engine::TxEngine::new_without_sig_check(registry);
+
+    for (transfer_rate, source_after_full_delivery) in [
+        (None, "16.52835084029014"),
+        (Some(1_250_000_000), "16.52834984029014"),
+    ] {
+        for (limit, expected) in [
+            ("0", TransactionResult::TecPathDry),
+            (DESTINATION_BALANCE, TransactionResult::TecPathDry),
+            ("0.000002401607635616", TransactionResult::TecPathPartial),
+            (FULL_DELIVERY_BALANCE, TransactionResult::TesSuccess),
+        ] {
+            let mut ledger = Ledger::genesis();
+            put_account(&mut ledger, MAG_ISSUER, "100000000", transfer_rate);
+            put_account(&mut ledger, DESTINATION, "50000000", None);
+            let source = serde_json::json!({
+                "LedgerEntryType": "AccountRoot", "Account": SOURCE, "Balance": "50000000",
+                "Sequence": SEQUENCE, "OwnerCount": 1, "Flags": 0,
+            });
+            ledger
+                .put_state(account_key, serde_json::to_vec(&source).unwrap())
+                .unwrap();
+            let destination_before = line_bytes(DESTINATION, DESTINATION_BALANCE, limit);
+            ledger.put_state(source_key, source_before.clone()).unwrap();
+            ledger
+                .put_state(destination_key, destination_before.clone())
+                .unwrap();
+
+            assert_eq!(
+                engine.apply(&tx, &mut ledger, &rules, &fees).unwrap(),
+                expected,
+                "destination limit {limit}, transfer rate {transfer_rate:?}"
+            );
+            let source =
+                rxrpl_ledger::sle_codec::decode_state(ledger.get_state(&account_key).unwrap())
+                    .unwrap();
+            assert_eq!(source["Balance"], "49999980");
+            assert_eq!(source["Sequence"], SEQUENCE + 1);
+            let source_line = ledger.get_state(&source_key).unwrap();
+            let destination_line = ledger.get_state(&destination_key).unwrap();
+            if expected == TransactionResult::TesSuccess {
+                let source = rxrpl_ledger::sle_codec::decode_state(source_line).unwrap();
+                let destination = rxrpl_ledger::sle_codec::decode_state(destination_line).unwrap();
+                assert_eq!(source["Balance"]["value"], source_after_full_delivery);
+                assert_eq!(destination["Balance"]["value"], FULL_DELIVERY_BALANCE);
+            } else {
+                assert_eq!(source_line, source_before);
+                assert_eq!(destination_line, destination_before);
+                let tx_hash = rxrpl_protocol::tx::compute_tx_hash(&tx).unwrap();
+                let leaf = ledger.tx_map.get(&tx_hash).unwrap();
+                let (_, metadata) = rxrpl_codec::binary::decode_tx_leaf(leaf).unwrap();
+                assert_eq!(metadata["TransactionResult"], expected.code());
+                assert!(metadata.get("DeliveredAmount").is_none());
+                let nodes = metadata["AffectedNodes"].as_array().unwrap();
+                assert_eq!(nodes.len(), 1);
+                assert_eq!(
+                    nodes[0]["ModifiedNode"]["LedgerIndex"],
+                    account_key.to_string()
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn apply_iou_redemption_reaps_default_source_trust_line() {
     let mut ledger = Ledger::genesis();
     put_account(&mut ledger, ISSUER, "100000000", None);
