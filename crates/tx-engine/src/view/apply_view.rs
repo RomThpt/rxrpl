@@ -24,6 +24,9 @@ pub trait ApplyView: ReadView {
     /// Delete a state entry. Errors if not found.
     fn erase(&mut self, key: &Hash256) -> Result<(), ApplyError>;
 
+    /// Keep a FlowOfferStream removal in the OfferCreate cancellation view.
+    fn record_permanent_offer_removal(&mut self, _key: Hash256) {}
+
     /// Record destroyed XRP drops (transaction fees).
     fn destroy_drops(&mut self, drops: u64);
 

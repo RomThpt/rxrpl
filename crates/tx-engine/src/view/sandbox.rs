@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use rxrpl_primitives::Hash256;
 
@@ -15,6 +15,7 @@ struct SandboxSnapshot {
     updates: HashMap<Hash256, Vec<u8>>,
     deletes: HashMap<Hash256, Vec<u8>>,
     originals: HashMap<Hash256, Vec<u8>>,
+    permanent_offer_removals: BTreeSet<Hash256>,
     destroyed_drops: u64,
 }
 
@@ -31,6 +32,7 @@ pub struct Sandbox<'a> {
     /// Pre-mutation values for entries that existed before this sandbox.
     /// Captured on first update/erase so TxMeta can show previous fields.
     originals: HashMap<Hash256, Vec<u8>>,
+    permanent_offer_removals: BTreeSet<Hash256>,
     destroyed_drops: u64,
     /// Whether the `SortedDirectories` amendment is active for this apply.
     sorted_directories: bool,
@@ -48,6 +50,7 @@ impl<'a> Sandbox<'a> {
             updates: HashMap::new(),
             deletes: HashMap::new(),
             originals: HashMap::new(),
+            permanent_offer_removals: BTreeSet::new(),
             destroyed_drops: 0,
             sorted_directories: false,
             delivered_amount: None,
@@ -58,6 +61,10 @@ impl<'a> Sandbox<'a> {
     /// The engine reads it after `apply` to write `sfDeliveredAmount` metadata.
     pub fn take_delivered_amount(&mut self) -> Option<serde_json::Value> {
         self.delivered_amount.take()
+    }
+
+    pub(crate) fn take_permanent_offer_removals(&mut self) -> BTreeSet<Hash256> {
+        std::mem::take(&mut self.permanent_offer_removals)
     }
 
     /// Record whether the `SortedDirectories` amendment is active. Set once per
@@ -259,6 +266,10 @@ impl ApplyView for Sandbox<'_> {
     fn destroy_drops(&mut self, drops: u64) {
         self.destroyed_drops += drops;
     }
+
+    fn record_permanent_offer_removal(&mut self, key: Hash256) {
+        self.permanent_offer_removals.insert(key);
+    }
     fn set_delivered_amount(&mut self, amount: serde_json::Value) {
         self.delivered_amount = Some(amount);
     }
@@ -272,6 +283,7 @@ impl ApplyView for Sandbox<'_> {
             updates: self.updates.clone(),
             deletes: self.deletes.clone(),
             originals: self.originals.clone(),
+            permanent_offer_removals: self.permanent_offer_removals.clone(),
             destroyed_drops: self.destroyed_drops,
         })))
     }
@@ -286,6 +298,7 @@ impl ApplyView for Sandbox<'_> {
         self.updates = snap.updates;
         self.deletes = snap.deletes;
         self.originals = snap.originals;
+        self.permanent_offer_removals = snap.permanent_offer_removals;
         self.destroyed_drops = snap.destroyed_drops;
     }
 }
