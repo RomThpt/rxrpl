@@ -1318,6 +1318,194 @@ mod tests {
     }
 
     #[test]
+    fn ledger_105504697_sell_fok_uses_tick_rounded_amm_limit() {
+        const TAKER: &str = "rQs7pFn6GDPbuWWYCS3Yw8B8Eti5fB1xtt";
+        const ISSUER: &str = "r3TCGzz1c3X9prEPo9vhSrjTAyGz3toTwo";
+        const POOL: &str = "rJj4zwAPDH3WRuZ3wL2wgSjYLBYQiYcmpi";
+        const MAKER: &str = "rHJe2nbtgFny5LDHjt9QMiHCtkfgdRNNjm";
+        const ANSEM: &str = "414E53454D000000000000000000000000000000";
+        let [taker, issuer, pool, maker] =
+            [TAKER, ISSUER, POOL, MAKER].map(|address| decode_account_id(address).unwrap());
+        let currency = helpers::currency_to_bytes(ANSEM);
+        let taker_key = keylet::account(&taker);
+        let pool_key = keylet::account(&pool);
+        let pool_line = keylet::trust_line(&pool, &issuer, &currency);
+        let taker_line = keylet::trust_line(&taker, &issuer, &currency);
+        let amm = keylet::amm(
+            &[0; 20],
+            &rxrpl_primitives::AccountId::from([0; 20]),
+            &currency,
+            &issuer,
+        );
+        let ticket = keylet::ticket(&taker, 103_192_881);
+        let owner_dir = keylet::owner_dir(&taker);
+        let offer = keylet::offer(&maker, 98_034_504);
+        let book_dir = "E72705B4FEEEE418D128DB978590FA0E62912784BE8981335606642E53F37000"
+            .parse::<rxrpl_primitives::Hash256>()
+            .unwrap();
+        let ansem = |value: &str| {
+            serde_json::json!({
+                "currency": ANSEM, "issuer": ISSUER, "value": value,
+            })
+        };
+        let line = |holder: &str, value: &str, flags: u32| {
+            serde_json::json!({
+                "LedgerEntryType": "RippleState", "Flags": flags,
+                "Balance": {"currency": ANSEM, "issuer": "rrrrrrrrrrrrrrrrrrrrBZbvji", "value": value},
+                "LowLimit": ansem("0"), "HighLimit": {"currency": ANSEM, "issuer": holder, "value": "0"},
+                "LowNode": "0", "HighNode": "0",
+            })
+        };
+        let tx = serde_json::json!({
+            "TransactionType": "OfferCreate", "Account": TAKER, "Fee": "12",
+            "Sequence": 0, "TicketSequence": 103192881, "LastLedgerSequence": 105504715,
+            "Flags": 0xC0000, "TakerGets": "4863636", "TakerPays": ansem("954019.37"),
+        });
+        let engine = test_engine_with(
+            TransactionType::OfferCreate,
+            crate::handlers::offer_create::OfferCreateTransactor,
+        );
+        let rules = Rules::from_enabled(
+            [
+                "FlowCross",
+                "TicketBatch",
+                "SortedDirectories",
+                "fixFillOrKill",
+                "fixUniversalNumber",
+                "fixAMMv1_1",
+                "fixAMMv1_2",
+                "fixAMMv1_3",
+                "fixCleanup3_1_3",
+            ]
+            .map(feature_id),
+        );
+        let fees = FeeSettings {
+            base_fee: 10,
+            reserve_base: 1_000_000,
+            reserve_increment: 200_000,
+        };
+
+        // The worse book tip is irrelevant to the single-strand AMM quote.
+        // With no tick size, the same offer clears the empty-book AMM.
+        for (funded_book, tick_size, expected) in [
+            (true, true, TransactionResult::TecKilled),
+            (false, true, TransactionResult::TecKilled),
+            (false, false, TransactionResult::TesSuccess),
+        ] {
+            let mut issuer_account = serde_json::json!({
+                "LedgerEntryType": "AccountRoot", "Account": ISSUER, "Balance": "999978",
+                "Sequence": 105423832, "OwnerCount": 0, "Flags": 10027008,
+            });
+            if tick_size {
+                issuer_account["TickSize"] = Value::from(5);
+            }
+            let mut ledger = Ledger::genesis();
+            ledger.header.sequence = 105_504_697;
+            let mut put = |key, entry: Value| {
+                let bytes =
+                    rxrpl_ledger::sle_codec::encode_sle(&serde_json::to_vec(&entry).unwrap())
+                        .unwrap();
+                ledger.put_state(key, bytes).unwrap();
+            };
+            put(
+                taker_key,
+                serde_json::json!({
+                    "LedgerEntryType": "AccountRoot", "Account": TAKER, "Balance": "822483967",
+                    "Sequence": 103192915, "OwnerCount": 74, "TicketCount": 37, "Flags": 0,
+                }),
+            );
+            put(keylet::account(&issuer), issuer_account);
+            put(
+                pool_key,
+                serde_json::json!({
+                    "LedgerEntryType": "AccountRoot", "Account": POOL, "Balance": "148740350",
+                    "Sequence": 105423847, "OwnerCount": 1, "Flags": 26214400, "AMMID": amm.to_string(),
+                }),
+            );
+            put(pool_line, line(POOL, "-30341855.61607103", 16908288));
+            put(
+                amm,
+                serde_json::json!({
+                    "LedgerEntryType": "AMM", "Account": POOL, "TradingFee": 720, "Flags": 0,
+                    "Asset": {"currency": "XRP"}, "Asset2": {"currency": ANSEM, "issuer": ISSUER},
+                    "LPTokenBalance": {"currency": "03201B8F6FFE269F1A95FFDCBCDF4453D63E525F",
+                                       "issuer": POOL, "value": "56455002.96399922"},
+                    "OwnerNode": "0",
+                }),
+            );
+            put(
+                ticket,
+                serde_json::json!({
+                    "LedgerEntryType": "Ticket", "Account": TAKER, "TicketSequence": 103192881,
+                    "OwnerNode": "0", "Flags": 0,
+                }),
+            );
+            put(
+                owner_dir,
+                serde_json::json!({
+                    "LedgerEntryType": "DirectoryNode", "Owner": TAKER, "Indexes": [ticket.to_string()],
+                    "RootIndex": owner_dir.to_string(), "Flags": 0,
+                }),
+            );
+            if funded_book {
+                // The checkpoint extract has the offer but omits maker funding.
+                put(
+                    keylet::trust_line(&maker, &issuer, &currency),
+                    line(MAKER, "-1423213.451917732", 0),
+                );
+                put(
+                    offer,
+                    serde_json::json!({
+                        "LedgerEntryType": "Offer", "Account": MAKER, "Sequence": 98034504,
+                        "TakerGets": ansem("1423213.451917732"), "TakerPays": "25603610",
+                        "BookDirectory": book_dir.to_string(), "BookNode": "0",
+                        "OwnerNode": "00000000000073AF", "Flags": 0,
+                    }),
+                );
+                put(
+                    book_dir,
+                    serde_json::json!({
+                        "LedgerEntryType": "DirectoryNode", "RootIndex": book_dir.to_string(),
+                        "ExchangeRate": "5606642E53F37000", "Indexes": [offer.to_string()], "Flags": 0,
+                        "TakerGetsCurrency": ANSEM, "TakerGetsIssuer": "51D3A585CF5DC1052037E6F05A990A4887D5BD8D",
+                        "TakerPaysCurrency": "0000000000000000000000000000000000000000",
+                        "TakerPaysIssuer": "0000000000000000000000000000000000000000",
+                    }),
+                );
+            }
+
+            let unchanged_keys = [pool_key, pool_line, amm, offer, book_dir];
+            let before = unchanged_keys.map(|key| ledger.get_state(&key).map(<[u8]>::to_vec));
+            assert_eq!(
+                engine.apply(&tx, &mut ledger, &rules, &fees).unwrap(),
+                expected,
+                "funded book: {funded_book}, tick size: {tick_size}"
+            );
+
+            let read = |key| {
+                rxrpl_ledger::sle_codec::decode_state(ledger.get_state(&key).unwrap()).unwrap()
+            };
+            let taker_account = read(taker_key);
+            assert!(ledger.get_state(&ticket).is_none());
+            assert_eq!(taker_account["TicketCount"], 36);
+            assert_eq!(taker_account["Sequence"], 103192915);
+            if expected == TransactionResult::TecKilled {
+                assert_eq!(read(owner_dir)["Indexes"], serde_json::json!([]));
+                assert_eq!(taker_account["Balance"], "822483955");
+                assert_eq!(taker_account["OwnerCount"], 73);
+                assert!(ledger.get_state(&taker_line).is_none());
+                for (key, previous) in unchanged_keys.into_iter().zip(before) {
+                    assert_eq!(ledger.get_state(&key), previous.as_deref(), "{key}");
+                }
+            } else {
+                assert_eq!(taker_account["Balance"], "817620319");
+                assert_eq!(read(pool_key)["Balance"], "153603986");
+                assert_eq!(read(taker_line)["Balance"]["value"], "-954028.84334589");
+            }
+        }
+    }
+
+    #[test]
     fn preclaim_tec_charges_fee_and_consumes_sequence() {
         // rippled includes a preclaim tec, charging the fee and bumping the
         // sequence, then applies no other effect. Only ter/tem/tef/tel are left
