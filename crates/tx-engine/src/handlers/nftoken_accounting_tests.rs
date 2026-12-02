@@ -203,6 +203,111 @@ fn ledger_105507901_accepts_from_the_oracle_pre_state() {
 }
 
 #[test]
+fn ledger_105507901_defers_buyer_reserve_failure_and_claims_only_fee_and_sequence() {
+    let fixture: Value = serde_json::from_str(include_str!(
+        "nftoken_accounting_fixtures/105507901_buyer_reserve.json"
+    ))
+    .unwrap();
+    let tx = &fixture["tx"];
+    let mut expected = fixture["oracle_meta"].clone();
+    let buyer_node = &expected["AffectedNodes"][0]["ModifiedNode"];
+    let buyer_key = metadata_key(buyer_node);
+    let mut ledger = Ledger::genesis();
+    ledger.header.sequence = fixture["ledger"].as_u64().unwrap() as u32;
+
+    // The failed transfer's oracle metadata only describes the buyer. Use the
+    // successful replay metadata to reconstruct the objects it tried to change.
+    for affected in fixture["rxrpl_meta"]["AffectedNodes"].as_array().unwrap() {
+        let (kind, node) = affected.as_object().unwrap().iter().next().unwrap();
+        if kind == "CreatedNode" {
+            continue;
+        }
+        let key = metadata_key(node);
+        let node = if key == buyer_key { buyer_node } else { node };
+        let mut fields = node["FinalFields"].clone();
+        fields["LedgerEntryType"] = node["LedgerEntryType"].clone();
+        if let Some(previous) = node["PreviousFields"].as_object() {
+            fields.as_object_mut().unwrap().extend(previous.clone());
+        }
+        if kind == "ModifiedNode" {
+            fields["PreviousTxnID"] = node["PreviousTxnID"].clone();
+            fields["PreviousTxnLgrSeq"] = node["PreviousTxnLgrSeq"].clone();
+        }
+        if fields["LedgerEntryType"] == "DirectoryNode" {
+            // Metadata omits the directory indexes.
+            fields["Indexes"] = if kind == "DeletedNode" {
+                json!([tx["NFTokenSellOffer"]])
+            } else {
+                json!([tx["NFTokenSellOffer"], OTHER_DIRECTORY_ENTRY])
+            };
+        }
+        if fields["LedgerEntryType"] == "NFTokenPage" {
+            // The neighboring pages were untouched and had no room to merge.
+            for (link, backlink) in [
+                ("PreviousPageMin", "NextPageMin"),
+                ("NextPageMin", "PreviousPageMin"),
+            ] {
+                let neighbor = fields[link].as_str().unwrap().parse().unwrap();
+                add_page_neighbor(&mut ledger, neighbor, backlink, key, 32);
+            }
+        }
+        put_sle(&mut ledger, key, &fields);
+    }
+
+    let rules = Rules::from_enabled(
+        [
+            "fixCleanup3_1_3",
+            "fixNFTokenNegOffer",
+            "fixNFTokenPageLinks",
+            "fixNFTokenReserve",
+            "fixNonFungibleTokensV1_2",
+            "fixPreviousTxnID",
+            "SortedDirectories",
+        ]
+        .map(feature_id),
+    );
+    let fees = FeeSettings {
+        base_fee: 10,
+        reserve_base: 1_000_000,
+        reserve_increment: 200_000,
+    };
+    let mut registry = TransactorRegistry::new();
+    registry.register(
+        TransactionType::NFTokenAcceptOffer,
+        handlers::nftoken_accept_offer::NFTokenAcceptOfferTransactor,
+    );
+    let engine = TxEngine::new(registry);
+
+    let mut expected_state = ledger.state_map.clone();
+    let drops_before = ledger.header.drops;
+    let result = engine
+        .apply_retriable(tx, &mut ledger, &rules, &fees)
+        .unwrap();
+    assert_eq!(result, TransactionResult::TecInsufficientReserve);
+    assert_eq!(ledger.state_map.root_hash(), expected_state.root_hash());
+    assert_eq!(ledger.tx_count(), 0);
+
+    let mut buyer = buyer_node["FinalFields"].clone();
+    buyer["LedgerEntryType"] = buyer_node["LedgerEntryType"].clone();
+    buyer["PreviousTxnID"] = fixture["txid"].clone();
+    buyer["PreviousTxnLgrSeq"] = fixture["ledger"].clone();
+    expected_state.put(buyer_key, sle_bytes(&buyer)).unwrap();
+
+    let result = engine.apply(tx, &mut ledger, &rules, &fees).unwrap();
+    assert_eq!(result, TransactionResult::TecInsufficientReserve);
+    assert_eq!(json!(result.code()), expected["TransactionResult"]);
+    assert_eq!(ledger.state_map.root_hash(), expected_state.root_hash());
+    assert_eq!(ledger.tx_count(), 1);
+    let tx_id: Hash256 = fixture["txid"].as_str().unwrap().parse().unwrap();
+    let (_, actual) = decode_tx_leaf(ledger.tx_map.get(&tx_id).unwrap()).unwrap();
+    // The reconstructed ledger applies only this transaction.
+    expected["TransactionIndex"] = json!(0);
+    assert_eq!(actual, expected);
+    ledger.close(10, 0).unwrap();
+    assert_eq!(ledger.header.drops, drops_before - 12);
+}
+
+#[test]
 fn ledger_105509491_credits_seller_in_issued_currency() {
     check_reconstructed_transaction(include_str!("nftoken_accounting_fixtures/105509491.json"));
 }
