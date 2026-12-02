@@ -55,12 +55,7 @@ impl Transactor for NFTokenCreateOfferTransactor {
     }
 
     fn preclaim(&self, ctx: &PreclaimContext<'_>) -> Result<(), TransactionResult> {
-        // The sender account must exist. The NFToken ownership check
-        // (tecNO_ENTRY) and the owner-reserve check (tecINSUFFICIENT_RESERVE)
-        // are CLAIMED tecs — they must charge the fee and sequence — so they run
-        // in `apply`, which routes through the engine's central fee/sequence
-        // consume. A tec returned from preclaim short-circuits before that
-        // consume and would wrongly charge nothing.
+        // Keep the offer checks together in apply, in protocol order.
         let account_str = helpers::get_account(ctx.tx)?;
         helpers::read_account_by_address(ctx.view, account_str)?;
         Ok(())
@@ -116,19 +111,34 @@ impl Transactor for NFTokenCreateOfferTransactor {
             return Err(TransactionResult::TecNoEntry);
         }
 
-        // DisallowIncomingNFTokenOffer (rippled nft::tokenOfferCreatePreclaim):
-        // the offer is refused with tecNO_PERMISSION when a named Destination, or
-        // (for a buy offer) the token's Owner, has set lsfDisallowIncomingNFTokenOffer
-        // on its AccountRoot. rippled checks the destination first, then the owner,
-        // both in preclaim — i.e. before the reserve test in doApply — so this runs
-        // after the tecNO_ENTRY ownership check and before the reserve check below.
-        // Like those, it is a CLAIMED tec (fee/sequence charged, no offer created).
+        // The engine has already deducted the fee. Restore it for the funding
+        // and reserve checks, which use the balance before the fee.
+        let owner_count = helpers::get_owner_count(&acct);
+        let prior_balance = helpers::get_balance(&acct).saturating_add(helpers::get_fee(ctx.tx));
+
+        // rippled checks buy funds before destination and owner permissions.
+        // For XRP, accountFunds is the spendable balance above the current reserve.
+        if !is_sell
+            && ctx.tx.get("Amount").map(Value::is_string).unwrap_or(false)
+            && prior_balance.saturating_sub(ctx.fees.account_reserve(owner_count)) == 0
+        {
+            return Err(TransactionResult::TecUnfundedOffer);
+        }
+
+        // rippled checks that a named destination exists and permits incoming
+        // offers before checking the buy offer's token owner or the new reserve.
         const LSF_DISALLOW_INCOMING_NFTOKEN_OFFER: u32 = 0x0400_0000;
         if let Some(dest) = helpers::get_str_field(ctx.tx, "Destination") {
-            if let Ok((_, dst_acct)) = helpers::read_account_by_address(ctx.view, dest) {
-                if helpers::get_flags(&dst_acct) & LSF_DISALLOW_INCOMING_NFTOKEN_OFFER != 0 {
-                    return Err(TransactionResult::TecNoPermission);
-                }
+            let (_, dst_acct) =
+                helpers::read_account_by_address(ctx.view, dest).map_err(|err| {
+                    if err == TransactionResult::TerNoAccount {
+                        TransactionResult::TecNoDst
+                    } else {
+                        err
+                    }
+                })?;
+            if helpers::get_flags(&dst_acct) & LSF_DISALLOW_INCOMING_NFTOKEN_OFFER != 0 {
+                return Err(TransactionResult::TecNoPermission);
             }
         }
         if !is_sell {
@@ -145,29 +155,7 @@ impl Transactor for NFTokenCreateOfferTransactor {
             }
         }
 
-        // Owner reserve (rippled nft::tokenOfferCreateApply): a new NFTokenOffer
-        // adds 1 owned object, so the creator must fund the reserve for one more
-        // entry. rippled compares its `mPriorBalance` (the XRP balance *before*
-        // the fee) against `accountReserve(OwnerCount + 1)` and returns
-        // tecINSUFFICIENT_RESERVE — fee and sequence charged, no offer — when it
-        // falls short. The engine consumed the fee centrally before doApply, so
-        // reconstruct mPriorBalance by adding it back.
-        let owner_count = helpers::get_owner_count(&acct);
-        let prior_balance = helpers::get_balance(&acct).saturating_add(helpers::get_fee(ctx.tx));
-
-        // rippled nft::tokenOfferCreatePreclaim: a buy offer requires the
-        // account to hold positive funds of the offered Amount at hand
-        // (`accountFunds(...).signum() <= 0` -> tecUNFUNDED_OFFER). For XRP that
-        // is spendable balance = prior balance minus the current owner reserve.
-        // This claimed tec precedes the owner-reserve test below, matching the
-        // preclaim/doApply ordering in rippled.
-        if !is_sell
-            && ctx.tx.get("Amount").map(Value::is_string).unwrap_or(false)
-            && prior_balance.saturating_sub(ctx.fees.account_reserve(owner_count)) == 0
-        {
-            return Err(TransactionResult::TecUnfundedOffer);
-        }
-
+        // A new NFTokenOffer adds one owned object to the creator's reserve.
         if prior_balance < ctx.fees.account_reserve(owner_count + 1) {
             return Err(TransactionResult::TecInsufficientReserve);
         }
@@ -267,16 +255,20 @@ impl Transactor for NFTokenCreateOfferTransactor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::TxEngine;
     use crate::fees::FeeSettings;
+    use crate::registry::TransactorRegistry;
     use crate::transactor::PreflightContext;
     use crate::view::ledger_view::LedgerView;
     use crate::view::read_view::ReadView;
     use crate::view::sandbox::Sandbox;
     use rxrpl_amendment::Rules;
     use rxrpl_ledger::Ledger;
+    use rxrpl_protocol::TransactionType;
 
     const ACCOUNT: &str = "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh";
     const OWNER: &str = "rLNaPoKeeBjZe2qs6x52yVPZpZ8td4dc6w";
+    const DESTINATION: &str = "rpx9JThQ2y37FaGeeJP7PXDUVEXY3PHZSC";
     const NFTOKEN_ID: &str = "00000000000000000000000000000000B5F762798A53D543A014CAF8B297CFF8";
 
     fn put_account(ledger: &mut Ledger, account: &str, balance: &str) {
@@ -308,6 +300,177 @@ mod tests {
         let nft: Hash256 = NFTOKEN_ID.parse().unwrap();
         let entry = serde_json::json!({ "NFToken": { "NFTokenID": NFTOKEN_ID } });
         crate::nftoken::insert_token(sandbox, &id, &nft, entry).unwrap();
+    }
+
+    fn assert_missing_destination_metadata(sequence: u32) {
+        let fixtures: Value = serde_json::from_str(include_str!(
+            "nftoken_create_offer_missing_destination_fixture.json"
+        ))
+        .unwrap();
+        let fixture = &fixtures[sequence.to_string()];
+        let tx = &fixture["tx"];
+        let oracle = &fixture["oracle_meta"];
+        let node = &oracle["AffectedNodes"][0]["ModifiedNode"];
+        let account = decode_account_id(tx["Account"].as_str().unwrap()).unwrap();
+        let account_key = keylet::account(&account);
+        assert_eq!(account_key.to_string(), node["LedgerIndex"]);
+
+        let mut final_fields = node["FinalFields"].clone();
+        for field in ["LedgerEntryType", "PreviousTxnID", "PreviousTxnLgrSeq"] {
+            final_fields[field] = node[field].clone();
+        }
+        let mut before = final_fields.clone();
+        for (field, value) in node["PreviousFields"].as_object().unwrap() {
+            before[field] = value.clone();
+        }
+        let mut ledger = Ledger::genesis();
+        ledger.header.sequence = sequence;
+        ledger
+            .put_state(account_key, serde_json::to_vec(&before).unwrap())
+            .unwrap();
+
+        // The metadata omits the untouched NFT page. Seed the token holding
+        // needed to reach the destination check.
+        let page_key = keylet::nftoken_page_max(&account);
+        let page = serde_json::to_vec(&serde_json::json!({
+            "LedgerEntryType": "NFTokenPage",
+            "NFTokens": [{"NFToken": {"NFTokenID": tx["NFTokenID"]}}],
+        }))
+        .unwrap();
+        ledger.put_state(page_key, page.clone()).unwrap();
+
+        let mut registry = TransactorRegistry::new();
+        registry.register(
+            TransactionType::NFTokenCreateOffer,
+            NFTokenCreateOfferTransactor,
+        );
+        let engine = TxEngine::new(registry);
+        let fees = FeeSettings {
+            base_fee: 10,
+            reserve_base: 1_000_000,
+            reserve_increment: 200_000,
+        };
+        let result = engine.apply(tx, &mut ledger, &Rules::new(), &fees).unwrap();
+        assert_eq!(result, TransactionResult::TecNoDst);
+        assert_eq!(result.code(), oracle["TransactionResult"]);
+
+        let txid = fixture["txid"].as_str().unwrap();
+        let leaf = ledger.tx_map.get(&txid.parse().unwrap()).unwrap();
+        let (_, metadata) = rxrpl_codec::binary::decode_tx_leaf(leaf).unwrap();
+        let mut expected = oracle.clone();
+        // The fixture applies this transaction in isolation.
+        expected["TransactionIndex"] = Value::from(0);
+        assert_eq!(metadata, expected);
+
+        final_fields["PreviousTxnID"] = Value::from(txid);
+        final_fields["PreviousTxnLgrSeq"] = Value::from(sequence);
+        let after =
+            rxrpl_ledger::sle_codec::decode_state(ledger.get_state(&account_key).unwrap()).unwrap();
+        assert_eq!(after, final_fields);
+        assert_eq!(ledger.get_state(&page_key).unwrap(), page);
+    }
+
+    #[test]
+    fn ledger_105505139_rejects_missing_sell_offer_destination() {
+        assert_missing_destination_metadata(105_505_139);
+    }
+
+    #[test]
+    fn ledger_105505289_rejects_missing_sell_offer_destination() {
+        assert_missing_destination_metadata(105_505_289);
+    }
+
+    #[test]
+    fn ledger_105505465_rejects_missing_sell_offer_destination() {
+        assert_missing_destination_metadata(105_505_465);
+    }
+
+    #[test]
+    fn ledger_105505482_rejects_missing_sell_offer_destination() {
+        assert_missing_destination_metadata(105_505_482);
+    }
+
+    #[test]
+    fn sell_offer_destination_must_exist_and_permit_offers() {
+        let fees = FeeSettings::default();
+        let rules = Rules::new();
+        let tx = serde_json::json!({
+            "TransactionType": "NFTokenCreateOffer",
+            "Account": ACCOUNT,
+            "Destination": DESTINATION,
+            "NFTokenID": NFTOKEN_ID,
+            "Amount": "1000000",
+            "Flags": TF_SELL_NFTOKEN,
+            "Fee": "12",
+            "Sequence": 1,
+        });
+        for (destination_flags, expected) in [
+            (None, Err(TransactionResult::TecNoDst)),
+            (Some(0_u32), Ok(TransactionResult::TesSuccess)),
+            (Some(0x0400_0000), Err(TransactionResult::TecNoPermission)),
+        ] {
+            let mut ledger = setup_ledger();
+            if let Some(flags) = destination_flags {
+                let destination = decode_account_id(DESTINATION).unwrap();
+                let entry = serde_json::json!({
+                    "LedgerEntryType": "AccountRoot", "Account": DESTINATION,
+                    "Balance": "100000000", "Sequence": 1, "OwnerCount": 0, "Flags": flags,
+                });
+                ledger
+                    .put_state(
+                        keylet::account(&destination),
+                        serde_json::to_vec(&entry).unwrap(),
+                    )
+                    .unwrap();
+            }
+            let view = LedgerView::with_fees(&ledger, fees.clone());
+            let mut sandbox = Sandbox::new(&view);
+            seed_nft(&mut sandbox, ACCOUNT);
+            let mut ctx = ApplyContext {
+                tx: &tx,
+                view: &mut sandbox,
+                rules: &rules,
+                fees: &fees,
+            };
+            assert_eq!(NFTokenCreateOfferTransactor.apply(&mut ctx), expected);
+        }
+    }
+
+    #[test]
+    fn destination_check_follows_ownership_and_buy_funding_but_precedes_reserve() {
+        let fees = FeeSettings::default();
+        let rules = Rules::new();
+        let tx = serde_json::json!({
+            "TransactionType": "NFTokenCreateOffer",
+            "Account": ACCOUNT,
+            "Owner": OWNER,
+            "Destination": DESTINATION,
+            "NFTokenID": NFTOKEN_ID,
+            "Amount": "1000000",
+            "Fee": "12",
+            "Sequence": 1,
+        });
+        for (balance, has_token, expected) in [
+            ("11000000", false, TransactionResult::TecNoEntry),
+            ("9999988", true, TransactionResult::TecUnfundedOffer),
+            ("11000000", true, TransactionResult::TecNoDst),
+        ] {
+            let mut ledger = Ledger::genesis();
+            put_account(&mut ledger, ACCOUNT, balance);
+            put_account(&mut ledger, OWNER, "100000000");
+            let view = LedgerView::with_fees(&ledger, fees.clone());
+            let mut sandbox = Sandbox::new(&view);
+            if has_token {
+                seed_nft(&mut sandbox, OWNER);
+            }
+            let mut ctx = ApplyContext {
+                tx: &tx,
+                view: &mut sandbox,
+                rules: &rules,
+                fees: &fees,
+            };
+            assert_eq!(NFTokenCreateOfferTransactor.apply(&mut ctx), Err(expected));
+        }
     }
 
     #[test]
