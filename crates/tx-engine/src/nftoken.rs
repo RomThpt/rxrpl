@@ -312,18 +312,14 @@ fn merge_pages(
     lo_key: &Hash256,
     hi_key: &Hash256,
 ) -> Result<bool, TransactionResult> {
-    // Either neighbour may be absent: rippled inspects the full directory, but
-    // here only the SLEs this tx actually touches are available. A merge that
-    // would have happened leaves both pages in the tx metadata (one modified,
-    // one deleted); so if a neighbour can't be read, rippled didn't merge it
-    // and neither do we.
-    let (Some(lo_bytes), Some(hi_bytes)) = (view.read(lo_key), view.read(hi_key)) else {
-        return Ok(false);
-    };
-    let lo: Value =
-        serde_json::from_slice(&lo_bytes).map_err(|_| TransactionResult::TefInternal)?;
-    let mut hi: Value =
-        serde_json::from_slice(&hi_bytes).map_err(|_| TransactionResult::TefInternal)?;
+    let lo = read_page(view, lo_key)?;
+    let mut hi = read_page(view, hi_key)?;
+    if lo_key >= hi_key
+        || page_link(&lo, "NextPageMin").as_ref() != Some(hi_key)
+        || page_link(&hi, "PreviousPageMin").as_ref() != Some(lo_key)
+    {
+        return Err(TransactionResult::TefInternal);
+    }
     let mut tokens = page_tokens(&lo);
     let hi_tokens = page_tokens(&hi);
     if tokens.len() + hi_tokens.len() > MAX_PAGE_ENTRIES {

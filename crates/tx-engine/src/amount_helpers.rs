@@ -4,8 +4,44 @@
 //! helpers here translate to/from the holder-centric view used by handlers.
 
 use rxrpl_amount::IOUAmount;
+use rxrpl_amount::number::Number;
 use rxrpl_primitives::AccountId;
 use rxrpl_protocol::TransactionResult;
+
+pub(crate) fn add_stamount_iou(
+    left: IOUAmount,
+    right: IOUAmount,
+    number_switchover: bool,
+) -> Result<IOUAmount, rxrpl_amount::AmountError> {
+    if number_switchover {
+        return Number::from_iou(&left)
+            .add(&Number::from_iou(&right))
+            .try_to_iou();
+    }
+    if left.is_zero() || right.is_zero() {
+        return IOUAmount::add(&left, &right);
+    }
+
+    // Legacy STAmount addition truncates the smaller mantissa when aligning
+    // exponents and treats a sum of at most ten mantissa units as zero.
+    let exponent = left.exponent().max(right.exponent());
+    let aligned = |amount: IOUAmount| {
+        let magnitude = 10_u64
+            .checked_pow((exponent - amount.exponent()) as u32)
+            .map_or(0, |scale| amount.mantissa() / scale) as i64;
+        if amount.is_negative() {
+            -magnitude
+        } else {
+            magnitude
+        }
+    };
+    let sum = aligned(left) + aligned(right);
+    if sum.unsigned_abs() <= 10 {
+        Ok(IOUAmount::ZERO)
+    } else {
+        IOUAmount::new(sum, exponent)
+    }
+}
 
 /// Compute the holder's IOU balance against the issuer (always non-negative
 /// from the holder's perspective). Returns `0.0` when the holder owes the issuer.

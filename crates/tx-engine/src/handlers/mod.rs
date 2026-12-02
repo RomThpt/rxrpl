@@ -41,6 +41,8 @@ pub mod mptoken_issuance_create;
 pub mod mptoken_issuance_destroy;
 pub mod mptoken_issuance_set;
 pub mod nftoken_accept_offer;
+#[cfg(test)]
+mod nftoken_accounting_tests;
 pub mod nftoken_burn;
 pub mod nftoken_cancel_offer;
 pub mod nftoken_create_offer;
