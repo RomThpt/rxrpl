@@ -1,3 +1,7 @@
+#[cfg(test)]
+#[path = "offer_bridge_amm_tests.rs"]
+mod offer_bridge_amm_tests;
+
 use rxrpl_amendment::feature::feature_id;
 use rxrpl_amount::number::RoundingMode;
 use rxrpl_amount::{
@@ -3583,6 +3587,14 @@ fn try_bridge_step(
             break;
         }
         amm_ctx.clear();
+        // StrandFlow checks the bound again after setting the active AMM mode.
+        // A single-path quote sized against the CLOB can have worse quality
+        // than the initial Fibonacci quote, especially after the input fee.
+        if offer_crossing_strand_quality(ctx, bridge, &amm_ctx, Some(threshold))
+            .is_none_or(|quality| reject_quality(quality, threshold))
+        {
+            break;
+        }
         let ri = leg_to_number(&budget);
         let ro = leg_to_number(&demand);
         let pass_cp = ctx.view.checkpoint();
@@ -8266,41 +8278,53 @@ fn strand_quality_ub(
 /// At this point Flow still has both the direct and bridge strands, so AMM
 /// quotes are Fibonacci chunks and offer crossing waives book transfer fees.
 fn offer_crossing_initial_bound(ctx: &ApplyContext<'_>, strand: &FlowStrand) -> Option<Number> {
-    let amm_ctx = AmmContext::new(true);
-    let mut rate = Number::from_int(1);
+    let quality = offer_crossing_strand_quality(ctx, strand, &AmmContext::new(true), None)?;
+    from_rate(quality).ok().map(|rate| Number::from_iou(&rate))
+}
+
+/// StrandFlow composes the raw BookStep tips with upward quality rounding.
+/// Only single-path AMM tips include the input transfer rate (fixAMMv1_1).
+fn offer_crossing_strand_quality(
+    ctx: &ApplyContext<'_>,
+    strand: &FlowStrand,
+    amm_ctx: &AmmContext,
+    limit_quality: Option<u64>,
+) -> Option<u64> {
+    let fix_amm_v1_1 = ctx.rules.enabled(&feature_id("fixAMMv1_1"));
+    let taker = ctx.tx["Account"]
+        .as_str()
+        .and_then(|a| decode_account_id(a).ok());
+    let mut quality = pack_rate(&parity_rate());
     for hop in &strand.hops {
         let clob = book_tip_quality(ctx, &hop.inverse_book);
-        let amm = match (hop.liquidity.as_ref(), hop.amm_pool.as_ref()) {
-            (Some(liq), Some(pool)) => {
-                let pool_in = pool_balance_number(
-                    ctx,
-                    pool,
-                    hop.in_leg.is_xrp,
-                    &hop.in_leg.currency,
-                    &hop.in_leg.issuer,
-                );
-                let pool_out = pool_balance_number(
-                    ctx,
-                    pool,
-                    hop.out_leg.is_xrp,
-                    &hop.out_leg.currency,
-                    &hop.out_leg.issuer,
-                );
-                liq.get_offer(&pool_in, &pool_out, clob, &amm_ctx)
-                    .map(|offer| offer.quality)
+        let amm_threshold = if fix_amm_v1_1 {
+            offer_crossing_amm_threshold(clob, limit_quality, amm_ctx.multi_path())
+        } else {
+            None
+        };
+        let amm = hop.liquidity.as_ref().and_then(|liquidity| {
+            let (_, pool_in, pool_out) = hop_amm_snapshot(ctx, hop)?;
+            liquidity.get_offer(&pool_in, &pool_out, amm_threshold, amm_ctx)
+        });
+        let tip = if let Some(offer) = amm.filter(|offer| {
+            clob.is_none_or(|clob| rxrpl_amount::is_better_quality(offer.quality, clob))
+        }) {
+            if fix_amm_v1_1
+                && !amm_ctx.multi_path()
+                && !hop.in_leg.is_xrp
+                && Some(hop.in_leg.issuer) != taker
+            {
+                let fee = pack_rate(&transfer_rate(ctx, &hop.in_leg.issuer));
+                composed_quality(fee, offer.quality)
+            } else {
+                offer.quality
             }
-            _ => None,
+        } else {
+            clob?
         };
-        let best = match (clob, amm) {
-            (Some(c), Some(a)) if rxrpl_amount::is_better_quality(a, c) => a,
-            (Some(c), _) => c,
-            (None, Some(a)) => a,
-            (None, None) => return None,
-        };
-        let hop_rate = from_rate(best).ok().map(|r| Number::from_iou(&r))?;
-        rate = rate.mul(&hop_rate);
+        quality = composed_quality(quality, tip);
     }
-    Some(rate)
+    (quality != 0).then_some(quality)
 }
 
 /// The first multi-path AMM offer must actually outrank the resting direct
