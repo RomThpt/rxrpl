@@ -1608,7 +1608,7 @@ fn value_is_zero(v: &Value) -> bool {
 
 /// Render a 20-byte currency code back to its string form (3-char ASCII or
 /// 40-char hex), the inverse of `helpers::currency_to_bytes`.
-fn currency_code_str(currency: &[u8; 20]) -> String {
+pub(crate) fn currency_code_str(currency: &[u8; 20]) -> String {
     let ascii = &currency[12..15];
     let is_standard = currency[..12].iter().all(|&b| b == 0)
         && currency[15..].iter().all(|&b| b == 0)
@@ -6441,7 +6441,7 @@ fn can_fund_new_trust_line(account: &Value, next_reserve: u64) -> bool {
     owner_count < 2 || helpers::get_balance(account) >= next_reserve
 }
 
-fn create_iou_trust_line(
+pub(crate) fn create_iou_trust_line(
     ctx: &mut ApplyContext<'_>,
     holder: &AccountId,
     holder_acct: &mut Value,

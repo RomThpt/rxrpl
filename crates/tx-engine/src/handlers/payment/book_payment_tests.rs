@@ -175,6 +175,75 @@ fn run_book_payment(
             )
             .unwrap();
     }
+    if fixture["strand"] == true {
+        // Metadata omits unchanged roots. Supply the accounts referenced by
+        // trust lines and paths. Infer transfer rates and pool trading fees
+        // from the recorded balance deltas when the issuer or AMM did not
+        // change. An XRP drop may leave several fees indistinguishable.
+        let mut accounts = BTreeSet::new();
+        for affected in oracle["AffectedNodes"].as_array().unwrap() {
+            let item = affected.as_object().unwrap().values().next().unwrap();
+            let fields = &item["FinalFields"];
+            for field in [
+                &fields["LowLimit"]["issuer"],
+                &fields["HighLimit"]["issuer"],
+                &fields["Account"],
+            ] {
+                accounts.extend(field.as_str());
+            }
+        }
+        for element in tx["Paths"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|path| path.as_array().unwrap())
+        {
+            accounts.extend(element["account"].as_str());
+            accounts.extend(element["issuer"].as_str());
+        }
+        for pool in fixture["pools"].as_array().into_iter().flatten() {
+            let assets = pool["assets"].as_array().unwrap();
+            let (currency_a, issuer_a) = crate::amm_helpers::asset_to_bytes(&assets[0]).unwrap();
+            let (currency_b, issuer_b) = crate::amm_helpers::asset_to_bytes(&assets[1]).unwrap();
+            let key = keylet::amm(
+                &currency_a,
+                &AccountId::from(issuer_a),
+                &currency_b,
+                &AccountId::from(issuer_b),
+            );
+            let holder = pool["account"].as_str().unwrap();
+            let entry = serde_json::json!({
+                "LedgerEntryType":"AMM", "Flags":0, "Account":holder, "TradingFee":pool["fee"],
+                "Asset":assets[0], "Asset2":assets[1],
+                "LPTokenBalance": iou("03BA6236B9FAA2CE5EE17121085109FCF979F68A", holder, "1"),
+            });
+            ledger
+                .put_state(key, rxrpl_codec::binary::encode(&entry).unwrap())
+                .unwrap();
+            accounts.insert(holder);
+            for asset in assets {
+                accounts.extend(asset["issuer"].as_str());
+            }
+        }
+        for account in accounts {
+            let key = keylet::account(&decode_account_id(account).unwrap());
+            let mut root = ledger
+                .get_state(&key)
+                .map(|bytes| rxrpl_ledger::sle_codec::decode_state(bytes).unwrap())
+                .unwrap_or_else(|| {
+                    serde_json::json!({
+                        "LedgerEntryType":"AccountRoot", "Flags":0x0080_0000u32,
+                        "Balance":"100000000", "OwnerCount":0, "Sequence":1, "Account":account,
+                    })
+                });
+            if let Some(rate) = fixture["issuer_rates"].get(account) {
+                root["TransferRate"] = rate.clone();
+            }
+            ledger
+                .put_state(key, rxrpl_codec::binary::encode(&root).unwrap())
+                .unwrap();
+        }
+    }
     let rules = Rules::from_enabled(
         [
             "AMM",
@@ -184,6 +253,9 @@ fn run_book_payment(
             "SortedDirectories",
             "fixPreviousTxnID",
             "fixUniversalNumber",
+            "fix1515",
+            "fixRmSmallIncreasedQOffers",
+            "fixAMMOverflowOffer",
             "fixAMMv1_1",
             "fixAMMv1_2",
             "fixAMMv1_3",
@@ -199,6 +271,9 @@ fn run_book_payment(
                 .unwrap(),
         ]),
     );
+    if fixture["strand"] == true {
+        assert!(crate::flow::supports(&tx, &rules));
+    }
     let fees = FeeSettings {
         base_fee: 10,
         reserve_base: 1_000_000,
@@ -516,4 +591,134 @@ fn book_payment_without_default_or_explicit_paths_is_malformed() {
     });
     assert_eq!(result, TransactionResult::TemRippleRedundant);
     assert!(metadata.is_none());
+}
+
+fn assert_strand_payment(sequence: u32) {
+    let fixtures: Value =
+        serde_json::from_str(include_str!("strand_payment_fixtures.json")).unwrap();
+    let fixture = &fixtures[sequence.to_string()];
+    assert_strand_fixture(fixture, sequence);
+}
+
+fn assert_strand_fixture(fixture: &Value, sequence: u32) {
+    let (result, actual) = run_book_payment(fixture, sequence, |_| {});
+    let oracle = &fixture["meta"];
+    assert_eq!(
+        result.code(),
+        oracle["TransactionResult"].as_i64().unwrap() as i32
+    );
+    let actual = actual.unwrap();
+    let by_key = |meta: &Value| {
+        meta["AffectedNodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|node| {
+                let entry = node.as_object().unwrap().values().next().unwrap();
+                (
+                    entry["LedgerIndex"].as_str().unwrap().to_string(),
+                    node.clone(),
+                )
+            })
+            .collect::<BTreeMap<_, _>>()
+    };
+    let actual_nodes = by_key(&actual);
+    let expected_nodes = by_key(oracle);
+    for key in actual_nodes
+        .keys()
+        .chain(expected_nodes.keys())
+        .collect::<BTreeSet<_>>()
+    {
+        assert_eq!(
+            actual_nodes.get(key),
+            expected_nodes.get(key),
+            "affected node {key}"
+        );
+    }
+    assert_eq!(actual["DeliveredAmount"], oracle["DeliveredAmount"]);
+    assert_eq!(actual, *oracle);
+}
+
+macro_rules! strand_regression {
+    ($name:ident, $ledger:literal) => {
+        #[test]
+        fn $name() {
+            assert_strand_payment($ledger);
+        }
+    };
+}
+
+strand_regression!(ledger_105509330_ripples_before_xrp_book, 105509330);
+strand_regression!(ledger_105509331_ripples_before_xrp_book, 105509331);
+strand_regression!(ledger_105509332_ripples_before_xrp_book, 105509332);
+strand_regression!(ledger_105509341_ripples_before_xrp_book, 105509341);
+strand_regression!(ledger_105509343_ripples_before_xrp_book, 105509343);
+strand_regression!(ledger_105509375_ripples_after_xrp_book, 105509375);
+strand_regression!(ledger_105509132_ripples_between_amms, 105509132);
+strand_regression!(ledger_105509141_ripples_before_amm_bridge, 105509141);
+strand_regression!(ledger_105504768_uses_own_offer, 105504768);
+strand_regression!(ledger_105504843_consumes_own_offers, 105504843);
+strand_regression!(ledger_105505034_caps_direct_step_before_amm, 105505034);
+strand_regression!(
+    ledger_105508711_uses_own_offers_and_amms_in_xrp_bridge,
+    105508711
+);
+
+#[test]
+fn ledger_105505034_delivers_only_the_source_line_capacity_when_partial() {
+    let fixtures: Value =
+        serde_json::from_str(include_str!("strand_payment_fixtures.json")).unwrap();
+    let (result, metadata) = run_book_payment(&fixtures["105505034"], 105505034, |tx| {
+        use rxrpl_protocol::flags::payment::{TF_NO_RIPPLE_DIRECT, TF_PARTIAL_PAYMENT};
+        tx["Flags"] = (TF_NO_RIPPLE_DIRECT | TF_PARTIAL_PAYMENT).into();
+    });
+    assert_eq!(result, TransactionResult::TesSuccess);
+    // The source redeems 91634.2658600472 XRPS. The pool charges a 515-unit
+    // trading fee and rounds output down to integral drops.
+    assert_eq!(metadata.unwrap()["DeliveredAmount"], "19692594");
+}
+
+macro_rules! strand_survey_regression {
+    ($name:ident, $ledger:literal) => {
+        #[test]
+        fn $name() {
+            let fixtures: Value =
+                serde_json::from_str(include_str!("strand_survey_fixtures.json")).unwrap();
+            assert_strand_fixture(&fixtures[stringify!($ledger)], $ledger);
+        }
+    };
+}
+
+strand_survey_regression!(ledger_105503525_strand_survey, 105503525);
+strand_survey_regression!(ledger_105504754_strand_survey, 105504754);
+strand_survey_regression!(ledger_105505384_strand_survey, 105505384);
+strand_survey_regression!(ledger_105507208_strand_survey, 105507208);
+strand_survey_regression!(ledger_105507212_strand_survey, 105507212);
+strand_survey_regression!(ledger_105507216_strand_survey, 105507216);
+strand_survey_regression!(ledger_105507217_strand_survey, 105507217);
+strand_survey_regression!(ledger_105507281_strand_survey, 105507281);
+strand_survey_regression!(ledger_105507291_strand_survey, 105507291);
+strand_survey_regression!(ledger_105507701_strand_survey, 105507701);
+strand_survey_regression!(ledger_105508776_strand_survey, 105508776);
+strand_survey_regression!(ledger_105509336_strand_survey, 105509336);
+strand_survey_regression!(ledger_105509338_strand_survey, 105509338);
+strand_survey_regression!(ledger_105509342_strand_survey, 105509342);
+strand_survey_regression!(ledger_105509376_strand_survey, 105509376);
+strand_survey_regression!(ledger_105509381_strand_survey, 105509381);
+
+#[test]
+fn ledger_105509338_strand_delivers_with_lower_minimum() {
+    // The failed payment only threads the source. Its XRP/USD pool balances
+    // come from the earlier successful payment at index 12 of the same ledger.
+    // Nearby ledgers expose the unchanged trust lines used by this strand.
+    let fixtures: Value =
+        serde_json::from_str(include_str!("strand_survey_fixtures.json")).unwrap();
+    let (result, metadata) = run_book_payment(&fixtures["105509338"], 105509338, |tx| {
+        tx["DeliverMin"]["value"] = "3.42".into();
+    });
+    assert_eq!(result, TransactionResult::TesSuccess);
+    assert_eq!(
+        metadata.unwrap()["DeliveredAmount"]["value"],
+        "3.426852298670994"
+    );
 }

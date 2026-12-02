@@ -150,6 +150,12 @@ impl PaymentTransactor {
 
 impl Transactor for PaymentTransactor {
     fn preflight(&self, ctx: &PreflightContext<'_>) -> Result<(), TransactionResult> {
+        if crate::flow::supports(ctx.tx, ctx.rules) {
+            crate::flow::preflight(ctx.tx)?;
+            payment_credential_ids(ctx.tx, ctx.rules)?;
+            return Ok(());
+        }
+
         // Destination must be present
         helpers::get_destination(ctx.tx)?;
         payment_credential_ids(ctx.tx, ctx.rules)?;
@@ -308,6 +314,10 @@ impl Transactor for PaymentTransactor {
 
         if let Some(amount) = parse_mpt_payment_amount(&ctx.tx["Amount"])? {
             return apply_mpt(ctx, account_str, destination_str, amount);
+        }
+
+        if crate::flow::supports(ctx.tx, ctx.rules) {
+            return crate::flow::apply(ctx);
         }
 
         // Cross-currency Payment (a SendMax in a different asset than Amount):
@@ -622,46 +632,38 @@ impl Transactor for PaymentTransactor {
                 .update(dst_key, dst_data)
                 .map_err(|_| TransactionResult::TefInternal)?;
         } else {
-            // Pre-DeletableAccounts, a brand-new AccountRoot starts at
-            // Sequence 1 (30000008 Payment 5703AAB5). After the amendment,
-            // Sequence is the current ledger seq so a resurrected account
-            // cannot replay offers from a previous incarnation.
-            let ledger_seq = ctx.view.seq().max(1);
-            let new_seq = if ctx.rules.enabled(&feature_id("DeletableAccounts")) {
-                ledger_seq
-            } else {
-                1
-            };
-            // PreviousTxnID + PreviousTxnLgrSeq are SOE_REQUIRED on rippled's
-            // AccountRoot SOTemplate. Omitting them produced parse-time
-            // throws ("Field 'PreviousTxnID' is required but missing.") on
-            // any rippled peer that received the SLE — most visibly when a
-            // late-joining rippled tried `account_info` against the rxrpl
-            // network and got rpcINTERNAL. We don't yet plumb the apply
-            // tx-hash into ApplyContext, so PreviousTxnID is set to zero;
-            // PreviousTxnLgrSeq is the ledger this tx is being applied in.
-            // Follow-up: thread real tx-hash through `ApplyContext` for full
-            // ancestry traceability.
-            let new_account = serde_json::json!({
-                "LedgerEntryType": "AccountRoot",
-                "Account": destination_str,
-                "Balance": amount.to_string(),
-                "Sequence": new_seq,
-                "OwnerCount": 0,
-                "Flags": 0,
-                "PreviousTxnID": "0000000000000000000000000000000000000000000000000000000000000000",
-                "PreviousTxnLgrSeq": ledger_seq,
-            });
-
-            let dst_data =
-                serde_json::to_vec(&new_account).map_err(|_| TransactionResult::TefInternal)?;
-            ctx.view
-                .insert(dst_key, dst_data)
-                .map_err(|_| TransactionResult::TefInternal)?;
+            create_payment_account(ctx.view, ctx.rules, dst_id, amount)?;
         }
 
         Ok(TransactionResult::TesSuccess)
     }
+}
+
+pub(crate) fn create_payment_account(
+    view: &mut dyn crate::view::ApplyView,
+    rules: &rxrpl_amendment::Rules,
+    destination: AccountId,
+    drops: u64,
+) -> Result<(), TransactionResult> {
+    let ledger_seq = view.seq().max(1);
+    let sequence = if rules.enabled(&feature_id("DeletableAccounts")) {
+        ledger_seq
+    } else {
+        1
+    };
+    let account = serde_json::json!({
+        "LedgerEntryType": "AccountRoot",
+        "Account": rxrpl_codec::address::classic::encode_account_id(&destination),
+        "Balance": drops.to_string(),
+        "Sequence": sequence,
+        "OwnerCount": 0,
+        "Flags": 0,
+        "PreviousTxnID": Hash256::ZERO.to_string(),
+        "PreviousTxnLgrSeq": ledger_seq,
+    });
+    let bytes = serde_json::to_vec(&account).map_err(|_| TransactionResult::TefInternal)?;
+    view.insert(keylet::account(&destination), bytes)
+        .map_err(|_| TransactionResult::TefInternal)
 }
 
 /// Apply a direct MPT payment. The issuance ID encodes its sequence and issuer;
@@ -983,7 +985,7 @@ fn add_direct_iou(a: &IOUAmount, b: &IOUAmount) -> Result<IOUAmount, Transaction
 // DirectStep's mulRatio retains guard digits before normalizing to an IOU.
 // The final directed adjustment only applies if the integer division still
 // has a remainder at that precision.
-fn direct_iou_ratio(
+pub(crate) fn direct_iou_ratio(
     amount: IOUAmount,
     numerator: u32,
     denominator: u32,
