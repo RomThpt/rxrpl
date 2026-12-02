@@ -129,6 +129,13 @@ fn replay_crossing(
         .iter()
         .find(|case| case["ledger"] == sequence)
         .unwrap();
+    replay_fixture(fixture, modify_tx)
+}
+
+fn replay_fixture(
+    fixture: &Value,
+    modify_tx: impl FnOnce(&mut Value),
+) -> (TransactionResult, Value, Value) {
     let mut tx = fixture["tx"].clone();
     modify_tx(&mut tx);
     let oracle = &fixture["oracle_meta"];
@@ -150,7 +157,7 @@ fn replay_crossing(
     restore_pages(&mut before, expected);
 
     let mut ledger = Ledger::genesis();
-    ledger.header.sequence = sequence;
+    ledger.header.sequence = fixture["ledger"].as_u64().unwrap() as u32;
     ledger.header.parent_close_time =
         fixture["parent_close_time"].as_u64().unwrap_or_default() as u32;
     for (id, entry) in before {
@@ -193,7 +200,11 @@ fn replay_crossing(
 }
 
 fn assert_crossing(sequence: u32) {
-    let (result, actual, oracle) = replay_crossing(sequence, |_| {});
+    assert_crossing_metadata(sequence, replay_crossing(sequence, |_| {}));
+}
+
+fn assert_crossing_metadata(sequence: u32, replay: (TransactionResult, Value, Value)) {
+    let (result, actual, oracle) = replay;
     let expected = oracle["AffectedNodes"].as_array().unwrap();
     let index = |affected: &Value| {
         key(&affected.as_object().unwrap().values().next().unwrap()["LedgerIndex"])
@@ -234,6 +245,25 @@ fn assert_crossing(sequence: u32) {
     assert_eq!(actual, oracle);
 }
 
+fn traversal_fixture(sequence: u32) -> Value {
+    let fixtures: Value =
+        serde_json::from_str(include_str!("offer_453_traversal_fixtures.json")).unwrap();
+    fixtures
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|case| case["ledger"] == sequence)
+        .unwrap()
+        .clone()
+}
+
+fn assert_traversal_crossing(sequence: u32) {
+    assert_crossing_metadata(
+        sequence,
+        replay_fixture(&traversal_fixture(sequence), |_| {}),
+    );
+}
+
 macro_rules! crossing_cases {
     ($($name:ident => $ledger:literal),+ $(,)?) => {$(
         #[test]
@@ -261,6 +291,91 @@ crossing_cases! {
     ledger_105508789_settles_mixed_liquidity => 105508789,
     ledger_105508182_fok_crosses_book_and_amm => 105508182,
     ledger_105504853_rests_offer_from_oracle_prestate => 105504853,
+}
+
+#[test]
+fn ledger_105500733_reverse_quote_reaps_unfunded_self_offer() {
+    assert_traversal_crossing(105500733);
+}
+
+#[test]
+fn ledger_105500812_reverse_quote_reaps_expired_offer() {
+    assert_traversal_crossing(105500812);
+}
+
+#[test]
+fn funded_offer_stops_reverse_quote_before_expiry() {
+    let mut fixture = traversal_fixture(105500812);
+    let expired = fixture["oracle_meta"]["AffectedNodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|node| &node["DeletedNode"]["FinalFields"])
+        .find(|fields| fields["Expiration"].is_u64())
+        .unwrap();
+    let owner = expired["Account"].clone();
+    fixture["parent_close_time"] = json!(expired["Expiration"].as_u64().unwrap() - 1);
+    let (result, actual, oracle) = replay_fixture(&fixture, |_| {});
+    assert_eq!(result, TransactionResult::TesSuccess);
+    let expected = oracle["AffectedNodes"].as_array().unwrap();
+    let filled: Vec<_> = expected
+        .iter()
+        .filter(|node| {
+            let modified = &node["ModifiedNode"];
+            !modified.is_null()
+                && modified["FinalFields"]["Account"] != owner
+                && modified["LedgerEntryType"] != "DirectoryNode"
+        })
+        .cloned()
+        .collect();
+    assert_eq!(actual["AffectedNodes"], json!(filled));
+}
+
+#[test]
+fn ledger_105503322_amm_settles_exact_source_input() {
+    assert_traversal_crossing(105503322);
+}
+
+#[test]
+fn ledger_105503523_remainder_sums_direct_and_bridge_passes() {
+    // Both bridge pools are untouched. Once the direct strand drops out, the
+    // single-path bridge quotes its XRP/RLUSD pool and fails the realised limit.
+    let fixture = serde_json::from_str(include_str!("offer_105503523_fixture.json")).unwrap();
+    assert_crossing_metadata(105503523, replay_fixture(&fixture, |_| {}));
+}
+
+#[test]
+fn single_bridge_without_amm_crosses_its_funded_book_tip() {
+    let mut fixture: Value =
+        serde_json::from_str(include_str!("offer_105503523_fixture.json")).unwrap();
+    fixture["entries"]
+        .as_object_mut()
+        .unwrap()
+        .retain(|_, entry| {
+            entry["LedgerEntryType"] != "AMM"
+                || (entry["Asset"]["currency"] != "XRP" && entry["Asset2"]["currency"] != "XRP")
+        });
+    let (result, actual, _) = replay_fixture(&fixture, |_| {});
+    assert_eq!(result, TransactionResult::TesSuccess);
+    let nodes = actual["AffectedNodes"].as_array().unwrap();
+    let remainder = nodes
+        .iter()
+        .map(|node| &node["CreatedNode"])
+        .find(|node| node["LedgerEntryType"] == "Offer")
+        .unwrap();
+    assert_eq!(
+        remainder["NewFields"]["TakerPays"]["value"],
+        "2136.57238253374"
+    );
+    assert_eq!(
+        remainder["NewFields"]["TakerGets"]["value"],
+        "2140.738698679681"
+    );
+}
+
+#[test]
+fn ledger_105509719_replaced_sell_uses_gross_bridge_input() {
+    assert_traversal_crossing(105509719);
 }
 
 #[test]
