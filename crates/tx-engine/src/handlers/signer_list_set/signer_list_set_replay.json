@@ -1,5 +1,144 @@
 [
   {
+    "ledger": 105505755,
+    "txid": "10B553601D6E163730F070BE73BE730A5D0835A34896ECCE433AED10A8AF16C5",
+    "tx": {
+      "Account": "r9QJctiTcGo5j9AyGN2n4GJ9pKVGG8AWxR",
+      "Fee": "48",
+      "Flags": 0,
+      "LastLedgerSequence": 105505782,
+      "Sequence": 85300471,
+      "SignerEntries": [
+        {
+          "SignerEntry": {
+            "Account": "rH9jjSuRkmgU3pc2L2diQKHH2TjMrDnSvE",
+            "SignerWeight": 1
+          }
+        },
+        {
+          "SignerEntry": {
+            "Account": "rwbmtW3zVJv6ZBaAmNtWHJtoxUvbpFfdk9",
+            "SignerWeight": 1
+          }
+        },
+        {
+          "SignerEntry": {
+            "Account": "rJoQb9cgsNTye5y2CyD7t7Az8TrFbePUFj",
+            "SignerWeight": 1
+          }
+        }
+      ],
+      "SignerQuorum": 2,
+      "Signers": [
+        {
+          "Signer": {
+            "Account": "rwbmtW3zVJv6ZBaAmNtWHJtoxUvbpFfdk9",
+            "SigningPubKey": "035EC203856278BDC9411C5DE58238F76413717E6F6AD94DDAF9313CEAEC7B1B96",
+            "TxnSignature": "3044022007A73926AE332433457D9EB0FD159BC7B81044F81D7911DD8EB79C0204FCA837022002622F030FF1ED39F3927E4FFAFA60B39EF7D50FC2B36DC8274FD594DCA1533C"
+          }
+        },
+        {
+          "Signer": {
+            "Account": "rJoQb9cgsNTye5y2CyD7t7Az8TrFbePUFj",
+            "SigningPubKey": "02122A5965BF162EEC3BAA8A50F0A82242FB85A3C7164F6969438A4A89AD0BB05C",
+            "TxnSignature": "30440220679C30B35EF1FCD4D9E078F0CCBE195FBA64DC18397BEE101D08F1E35C25B72B02207BD0F5A8B2B62F131CFC095C4957A85D959CF4A9E66D13F3F19AC6C9AE3F263D"
+          }
+        }
+      ],
+      "SigningPubKey": "",
+      "TransactionType": "SignerListSet"
+    },
+    "oracle_meta": {
+      "AffectedNodes": [
+        {
+          "ModifiedNode": {
+            "FinalFields": {
+              "Account": "r9QJctiTcGo5j9AyGN2n4GJ9pKVGG8AWxR",
+              "Balance": "100199997885",
+              "Flags": 1048576,
+              "OwnerCount": 1,
+              "Sequence": 85300472
+            },
+            "LedgerEntryType": "AccountRoot",
+            "LedgerIndex": "AF43B9050C162A344A91A9B6AFEA668DD6C3DCF62FF4AF062C7F6D4E9362B761",
+            "PreviousFields": {
+              "Balance": "100199997933",
+              "Sequence": 85300471
+            },
+            "PreviousTxnID": "AFC8B9787FB877D5D57360D17312C5D9BC0875BC49975E75CD1B6E3BE31C1940",
+            "PreviousTxnLgrSeq": 96810727
+          }
+        },
+        {
+          "ModifiedNode": {
+            "FinalFields": {
+              "Flags": 65536,
+              "Owner": "r9QJctiTcGo5j9AyGN2n4GJ9pKVGG8AWxR",
+              "OwnerNode": "0000000000000000",
+              "SignerEntries": [
+                {
+                  "SignerEntry": {
+                    "Account": "rwbmtW3zVJv6ZBaAmNtWHJtoxUvbpFfdk9",
+                    "SignerWeight": 1
+                  }
+                },
+                {
+                  "SignerEntry": {
+                    "Account": "rH9jjSuRkmgU3pc2L2diQKHH2TjMrDnSvE",
+                    "SignerWeight": 1
+                  }
+                },
+                {
+                  "SignerEntry": {
+                    "Account": "rJoQb9cgsNTye5y2CyD7t7Az8TrFbePUFj",
+                    "SignerWeight": 1
+                  }
+                }
+              ],
+              "SignerListID": 0,
+              "SignerQuorum": 2
+            },
+            "LedgerEntryType": "SignerList",
+            "LedgerIndex": "FB34AAB19D1DF1F7A0F41FD4747DD455A50C00994CBD48FB78C489F1C6566F30",
+            "PreviousFields": {
+              "SignerEntries": [
+                {
+                  "SignerEntry": {
+                    "Account": "rarmNJ2m3vDwpr2ewEm6ma6pAN4vkigwvw",
+                    "SignerWeight": 1
+                  }
+                },
+                {
+                  "SignerEntry": {
+                    "Account": "rwbmtW3zVJv6ZBaAmNtWHJtoxUvbpFfdk9",
+                    "SignerWeight": 1
+                  }
+                },
+                {
+                  "SignerEntry": {
+                    "Account": "rJoQb9cgsNTye5y2CyD7t7Az8TrFbePUFj",
+                    "SignerWeight": 1
+                  }
+                }
+              ]
+            }
+          }
+        }
+      ],
+      "TransactionIndex": 55,
+      "TransactionResult": 0
+    },
+    "unchanged_directory": {
+      "LedgerEntryType": "DirectoryNode",
+      "Flags": 0,
+      "Owner": "r9QJctiTcGo5j9AyGN2n4GJ9pKVGG8AWxR",
+      "RootIndex": "0DDA8FD11525248F4ED2A341389E597DDF99327BEE843FCD8E747835C92E2591",
+      "Indexes": [
+        "FB34AAB19D1DF1F7A0F41FD4747DD455A50C00994CBD48FB78C489F1C6566F30"
+      ]
+    }
+  },
+  {
     "ledger": 105508084,
     "txid": "6A52B2F2EBEF1A01CEDDE293D39187E3A6E034B0B1E1DC8C237D9DC39AA35632",
     "tx": {

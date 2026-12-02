@@ -87,7 +87,13 @@ fn check_replay(ledger_seq: u32) {
         .iter()
         .any(|a| a["ModifiedNode"]["LedgerIndex"] == root_key.to_string());
     let replacing = ledger.get_state(&list_key).is_some();
-    if replacing {
+    if let Some(page) = fixture.get("unchanged_directory") {
+        // The metadata omits the page. Reconstruct a singleton legacy root
+        // consistent with OwnerCount = 1, OwnerNode = 0 and the omitted change.
+        assert_eq!(page["RootIndex"], root_key.to_string());
+        root_indexes.push(list_key.to_string());
+        put_entry(&mut ledger, root_key, page);
+    } else if replacing {
         // Metadata exposes TicketCount and the directory links, but omits
         // the unchanged ticket indexes. Use representative ticket keys.
         let ticket_count = account["TicketCount"].as_u64().unwrap() as u32;
@@ -143,6 +149,7 @@ fn check_replay(ledger_seq: u32) {
         reserve_base: 1_000_000,
         reserve_increment: 200_000,
     };
+    let root_before = ledger.get_state(&root_key).map(<[u8]>::to_vec);
     let drops_before = ledger.header.drops;
     let result = signer_engine()
         .apply(tx, &mut ledger, &rules, &fees)
@@ -175,8 +182,9 @@ fn check_replay(ledger_seq: u32) {
             assert_eq!(entry(&ledger, &last_key)["Indexes"], json!(last_indexes));
         } else {
             assert_eq!(
-                entry(&ledger, &root_key)["PreviousTxnID"],
-                account["PreviousTxnID"]
+                ledger.get_state(&root_key),
+                root_before.as_deref(),
+                "owner directory bytes changed"
             );
             assert!(ledger.get_state(&last_key).is_none());
         }
@@ -187,6 +195,11 @@ fn check_replay(ledger_seq: u32) {
     }
     ledger.close(0, 0).unwrap();
     assert_eq!(ledger.header.drops, drops_before - helpers::get_fee(tx));
+}
+
+#[test]
+fn ledger_105505755_replacement_preserves_unthreaded_directory() {
+    check_replay(105505755);
 }
 
 #[test]
@@ -260,6 +273,57 @@ fn test_ledger(balance: &str) -> (Ledger, AccountId) {
         }),
     );
     (ledger, owner)
+}
+
+#[test]
+fn replacement_rethreads_a_recreated_directory_with_an_old_thread() {
+    let (mut ledger, owner) = test_ledger("2000000");
+    let root_key = keylet::owner_dir(&owner);
+    let list_key = keylet::signer_list(&owner);
+    let engine = signer_engine();
+    let rules = Rules::from_enabled(
+        ["MultiSignReserve", "SortedDirectories", "fixPreviousTxnID"].map(feature_id),
+    );
+    let original_tx = set_tx(1);
+    let original_id = rxrpl_protocol::tx::compute_tx_hash(&original_tx).unwrap();
+    assert_eq!(
+        engine
+            .apply(&original_tx, &mut ledger, &rules, &MAINNET_FEES)
+            .unwrap(),
+        TransactionResult::TesSuccess
+    );
+    assert_eq!(
+        entry(&ledger, &root_key)["PreviousTxnID"],
+        original_id.to_string()
+    );
+
+    let replacement = set_tx(2);
+    assert_eq!(
+        engine
+            .apply(&replacement, &mut ledger, &rules, &MAINNET_FEES)
+            .unwrap(),
+        TransactionResult::TesSuccess
+    );
+    let replacement_id = rxrpl_protocol::tx::compute_tx_hash(&replacement).unwrap();
+    let (_, meta) = decode_tx_leaf(ledger.tx_map.get(&replacement_id).unwrap()).unwrap();
+    let modified_directory = meta["AffectedNodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|node| &node["ModifiedNode"])
+        .find(|node| node["LedgerIndex"] == root_key.to_string())
+        .unwrap();
+    assert_eq!(
+        modified_directory,
+        &json!({
+            "LedgerEntryType": "DirectoryNode", "LedgerIndex": root_key.to_string(),
+            "FinalFields": {"Flags": 0, "Owner": OWNER, "RootIndex": root_key.to_string()},
+        })
+    );
+    let directory = entry(&ledger, &root_key);
+    assert_eq!(directory["Indexes"], json!([list_key.to_string()]));
+    assert_eq!(directory["PreviousTxnID"], replacement_id.to_string());
+    assert_eq!(directory["PreviousTxnLgrSeq"], ledger.header.sequence);
 }
 
 #[test]

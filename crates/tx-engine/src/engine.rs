@@ -491,7 +491,6 @@ impl TxEngine {
         let view = LedgerView::with_fees(ledger, fees.clone());
         let mut sandbox = Sandbox::new(&view);
         sandbox.set_sorted_directories(rules.enabled(&feature_id("SortedDirectories")));
-        sandbox.set_thread_directories(rules.enabled(&feature_id("fixPreviousTxnID")));
 
         // Mirror rippled Transactor::apply: in the PARENT sandbox, deduct the
         // sender's fee AND consume its Sequence/Ticket centrally (before
@@ -656,6 +655,7 @@ impl TxEngine {
             let node_prev_txn = changes.stamp_previous_txn(
                 &hex::encode_upper(tx_hash.as_bytes()),
                 ledger.header.sequence,
+                rules.enabled(&feature_id("fixPreviousTxnID")),
             );
 
             // Thread the sender's sfAccountTxnID to this tx id (rippled base
