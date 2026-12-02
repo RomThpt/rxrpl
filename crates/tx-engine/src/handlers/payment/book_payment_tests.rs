@@ -268,6 +268,11 @@ fn ledger_105504854_book_payment() {
 }
 
 #[test]
+fn ledger_105505624_book_payment() {
+    assert_book_payment(105505624);
+}
+
+#[test]
 fn ledger_105506263_book_payment() {
     assert_book_payment(105506263);
 }
@@ -348,6 +353,11 @@ fn ledger_105508958_book_payment() {
 }
 
 #[test]
+fn ledger_105508981_book_payment() {
+    assert_book_payment(105508981);
+}
+
+#[test]
 fn ledger_105509308_book_payment() {
     assert_book_payment(105509308);
 }
@@ -355,6 +365,107 @@ fn ledger_105509308_book_payment() {
 #[test]
 fn ledger_105509424_book_payment() {
     assert_book_payment(105509424);
+}
+
+#[test]
+fn book_payment_credits_each_quality_band_once() {
+    let issuer = decode_account_id(ISSUER).unwrap();
+    let dest = decode_account_id(BOB).unwrap();
+    let currency = helpers::currency_to_bytes("USD");
+    let line = keylet::trust_line(&dest, &issuer, &currency);
+    let book = keylet::book_dir(&[0; 20], &AccountId::from([0; 20]), &currency, &issuer);
+    let dest_is_high = dest > issuer;
+    let (low_limit, high_limit) = if dest_is_high {
+        (iou("USD", ISSUER, "0"), iou("USD", BOB, "2000000000000000"))
+    } else {
+        (iou("USD", BOB, "2000000000000000"), iou("USD", ISSUER, "0"))
+    };
+    let stored_balance = |magnitude: &str| {
+        if dest_is_high {
+            format!("-{magnitude}")
+        } else {
+            magnitude.to_owned()
+        }
+    };
+
+    // At this balance 0.4 rounds away, but the same band's total of 0.8
+    // rounds up by one unit. Both transactions deliver the full 0.8 USD.
+    for (second_pays, expected) in [("40", "1000000000000001"), ("80", "1000000000000000")] {
+        let mut ledger = Ledger::genesis();
+        for account in [ALICE, BOB, ISSUER] {
+            put_account(&mut ledger, account, "100000000", None);
+        }
+        let mut put_entry = |key, entry: Value| {
+            ledger
+                .put_state(key, serde_json::to_vec(&entry).unwrap())
+                .unwrap();
+        };
+        put_entry(
+            line,
+            serde_json::json!({
+                "LedgerEntryType": "RippleState", "Flags": 0,
+                "Balance": iou("USD", ISSUER, &stored_balance("1000000000000000")),
+                "LowLimit": low_limit, "HighLimit": high_limit
+            }),
+        );
+        let mut directories = BTreeMap::<_, Vec<_>>::new();
+        for (sequence, pays) in [(1, "40"), (2, second_pays)] {
+            let quality = rxrpl_amount::get_rate(
+                &IOUAmount::from_decimal_string(pays).unwrap(),
+                &IOUAmount::from_decimal_string("0.4").unwrap(),
+            )
+            .unwrap();
+            let directory = crate::handlers::offer_create::book_dir_with_quality(&book, quality);
+            let offer = keylet::offer(&issuer, sequence);
+            directories
+                .entry(directory)
+                .or_default()
+                .push(offer.to_string());
+            put_entry(
+                offer,
+                serde_json::json!({
+                    "LedgerEntryType": "Offer", "Account": ISSUER, "Sequence": sequence,
+                    "BookDirectory": directory.to_string(), "BookNode": "0", "OwnerNode": "0",
+                    "TakerPays": pays, "TakerGets": iou("USD", ISSUER, "0.4"), "Flags": 0,
+                }),
+            );
+        }
+        for (directory, indexes) in directories {
+            put_entry(
+                directory,
+                serde_json::json!({
+                    "LedgerEntryType": "DirectoryNode", "RootIndex": directory.to_string(),
+                    "Indexes": indexes, "Flags": 0,
+                }),
+            );
+        }
+
+        let fees = FeeSettings::default();
+        let view = LedgerView::with_fees(&ledger, fees.clone());
+        let mut sandbox = Sandbox::new(&view);
+        let rules =
+            Rules::from_enabled(["Flow", "FlowCross", "fixUniversalNumber"].map(feature_id));
+        let tx = serde_json::json!({
+            "TransactionType": "Payment", "Account": ALICE, "Destination": BOB,
+            "Amount": iou("USD", ISSUER, "0.8"), "SendMax": "1000", "Fee": "12",
+        });
+        let mut ctx = ApplyContext {
+            tx: &tx,
+            view: &mut sandbox,
+            rules: &rules,
+            fees: &fees,
+        };
+        assert_eq!(
+            PaymentTransactor.apply(&mut ctx),
+            Ok(TransactionResult::TesSuccess)
+        );
+        let entry: Value = serde_json::from_slice(&sandbox.read(&line).unwrap()).unwrap();
+        assert_eq!(
+            entry["Balance"]["value"],
+            stored_balance(expected),
+            "second offer pays {second_pays}"
+        );
+    }
 }
 
 #[test]

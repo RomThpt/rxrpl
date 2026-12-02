@@ -1041,6 +1041,7 @@ fn ledger_105500117_reconciles_endpoint_credit_rounding() {
 
     let ulp = endpoint_credit_shortfall_ulp(1, &before, &actual, &delivered).unwrap();
     assert_eq!(ulp.to_decimal_string(), "0.000000000000001");
+    assert!(endpoint_credit_shortfall_ulp(2, &before, &actual, &delivered).is_none());
     assert!(endpoint_credit_shortfall_ulp(1, &before, &expected, &delivered).is_none());
 }
 

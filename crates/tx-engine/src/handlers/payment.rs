@@ -2129,17 +2129,15 @@ fn exact_delivery_excess_ulp(
     IOUAmount::from_parts(1_000_000_000_000_000, requested_iou.exponent() - 15, false).ok()
 }
 
-/// Return the endpoint-balance ULP missing after per-hop settlement. Flow
-/// aggregates delivery before applying the destination DirectStep, while the
-/// collapsed executor credits each synthetic offer separately. Re-adding the
-/// aggregate to the pre-flow holding reproduces the canonical endpoint rounding.
+/// A single pass credits the sum of its fills in one destination DirectStep.
+/// Recover a rounding unit if the collapsed executor credited each fill.
 fn endpoint_credit_shortfall_ulp(
-    strand_count: usize,
+    pass_count: usize,
     before: &rxrpl_amount::number::Number,
     after: &rxrpl_amount::number::Number,
     delivered: &rxrpl_amount::number::Number,
 ) -> Option<IOUAmount> {
-    if strand_count != 1 {
+    if pass_count != 1 {
         return None;
     }
     let expected = IOUAmount::add_round(&before.to_iou(), &delivered.to_iou()).ok()?;
@@ -2277,7 +2275,7 @@ fn apply_paths_payment_multi(
             .then(|| send_max_num.div(&deliver_req));
 
     let mut amm_ctx = crate::handlers::flow::AmmContext::new(strands.len() > 1);
-    let (delivered_num, _spent_num, mut preserve_output_ulp) =
+    let (delivered_num, _spent_num, mut preserve_output_ulp, pass_count) =
         crate::handlers::offer_create::flow_multi(
             ctx,
             &src_id,
@@ -2296,7 +2294,11 @@ fn apply_paths_payment_multi(
         preserve_output_ulp |= source_xrp_exhausted;
     }
     let mut delivered_iou_override = None;
-    if let Some((before, currency, issuer)) = output_holding_before {
+    // Each winning sandbox already applied its destination DirectStep.
+    // Only a single pass can settle by adding the total delivery once.
+    if pass_count == 1
+        && let Some((before, currency, issuer)) = output_holding_before
+    {
         let preserve_exact_zero_balance = before.is_zero()
             && source_xrp_exhausted
             && strands.len() == 1
@@ -2308,7 +2310,7 @@ fn apply_paths_payment_multi(
             let credited = after.sub(&before).to_iou();
             let aggregate = delivered_num.to_iou();
             if let Some(ulp) =
-                endpoint_credit_shortfall_ulp(strands.len(), &before, &after, &delivered_num)
+                endpoint_credit_shortfall_ulp(pass_count, &before, &after, &delivered_num)
             {
                 crate::handlers::offer_create::credit_line(
                     ctx,
