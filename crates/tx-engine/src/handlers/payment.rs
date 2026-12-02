@@ -391,14 +391,7 @@ impl Transactor for PaymentTransactor {
                             && ctx.view.exists(&destination_line)
                             && num_le(&Number::from_iou(&target), &receive_capacity)
                         {
-                            return apply_iou(
-                                ctx,
-                                account_str,
-                                destination_str,
-                                &sm_cur,
-                                &sm_iss,
-                                amount_value,
-                            );
+                            return apply_iou(ctx, account_str, destination_str, &sm_cur, &sm_iss);
                         }
                     }
                     // Every cross-asset conversion ends in a book followed by
@@ -564,7 +557,6 @@ impl Transactor for PaymentTransactor {
             }
         }
 
-        // IOU branch: dispatch to issuer-mint handler.
         if let Some((currency, issuer, value)) = helpers::get_iou_amount(ctx.tx) {
             // Cross-currency: a SendMax in a different currency, or one naming a
             // third-party issuer, means the payment must flow through the order
@@ -582,7 +574,7 @@ impl Transactor for PaymentTransactor {
                     );
                 }
             }
-            return apply_iou(ctx, account_str, destination_str, currency, issuer, value);
+            return apply_iou(ctx, account_str, destination_str, currency, issuer);
         }
 
         let amount = helpers::get_xrp_amount(ctx.tx).ok_or(TransactionResult::TemBadAmount)?;
@@ -875,349 +867,393 @@ fn apply_mpt(
     Ok(TransactionResult::TesSuccess)
 }
 
-/// Apply a Payment whose Amount is an Issued-Currency object.
-///
-/// Currently scoped to the issuer-mint case (Account == Amount.issuer):
-/// the issuer credits the holder's trust line balance for `value` units.
-/// Non-issuer IOU sends require trust-line balance arithmetic on the
-/// source side and end-to-end pathfinding; left as a follow-up.
-fn apply_iou(
-    ctx: &mut ApplyContext<'_>,
-    account_str: &str,
-    destination_str: &str,
-    currency: &str,
-    issuer: &str,
-    value: &str,
-) -> Result<TransactionResult, TransactionResult> {
-    let src_id =
-        decode_account_id(account_str).map_err(|_| TransactionResult::TemInvalidAccountId)?;
-    let dest_id =
-        decode_account_id(destination_str).map_err(|_| TransactionResult::TemInvalidAccountId)?;
-    let issuer_id =
-        decode_account_id(issuer).map_err(|_| TransactionResult::TemInvalidAccountId)?;
-    let cur_bytes = helpers::currency_to_bytes(currency);
+const DIRECT_QUALITY_ONE: u32 = 1_000_000_000;
 
-    // GlobalFreeze: when the issuer has lsfGlobalFreeze set, only the issuer
-    // can move its IOU. Non-issuer transfers must fail.
-    // Per rippled's RippleCalc/PathTransfer logic, a strand encountering a
-    // frozen issuer fails with tecPATH_DRY.
-    const LSF_GLOBAL_FREEZE: u32 = 0x00400000;
-    if account_str != issuer {
-        let issuer_key = keylet::account(&issuer_id);
-        if let Some(bytes) = ctx.view.read(&issuer_key) {
-            if let Ok(issuer_acct) = serde_json::from_slice::<serde_json::Value>(&bytes) {
-                let issuer_flags = issuer_acct
-                    .get("Flags")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(0) as u32;
-                if issuer_flags & LSF_GLOBAL_FREEZE != 0 {
-                    return Err(TransactionResult::TecPathDry);
-                }
-            }
+struct DirectIouStep {
+    source: AccountId,
+    destination: AccountId,
+    key: Hash256,
+    line: Value,
+    source_balance: IOUAmount,
+    destination_limit: IOUAmount,
+    quality_in: u32,
+    quality_out: u32,
+}
+
+impl DirectIouStep {
+    fn read(
+        view: &dyn ReadView,
+        source: AccountId,
+        destination: AccountId,
+        currency: &[u8; 20],
+    ) -> Result<Self, TransactionResult> {
+        let key = keylet::trust_line(&source, &destination, currency);
+        let bytes = view.read(&key).ok_or(TransactionResult::TecPathDry)?;
+        let line: Value =
+            serde_json::from_slice(&bytes).map_err(|_| TransactionResult::TefInternal)?;
+        let source_low = source.as_bytes() < destination.as_bytes();
+        let amount = |field: &str| {
+            IOUAmount::from_decimal_string(line[field]["value"].as_str().unwrap_or("0"))
+                .map_err(|_| TransactionResult::TefInternal)
+        };
+        let quality = |field: &str| {
+            line[field]
+                .as_u64()
+                .and_then(|value| u32::try_from(value).ok())
+                .filter(|&value| value != 0)
+                .unwrap_or(DIRECT_QUALITY_ONE)
+        };
+        let balance = amount("Balance")?;
+        Ok(Self {
+            source,
+            destination,
+            key,
+            source_balance: if source_low {
+                balance
+            } else {
+                balance.negate()
+            },
+            destination_limit: amount(if source_low { "HighLimit" } else { "LowLimit" })?,
+            quality_in: quality(if source_low {
+                "HighQualityIn"
+            } else {
+                "LowQualityIn"
+            }),
+            quality_out: quality(if source_low {
+                "LowQualityOut"
+            } else {
+                "HighQualityOut"
+            }),
+            line,
+        })
+    }
+
+    fn redeems(&self) -> bool {
+        self.source_balance > IOUAmount::ZERO
+    }
+
+    // DirectStepI::maxPaymentFlow uses the balance from the step source's
+    // perspective. Redeeming ends at zero. Issuing uses the receiver's limit.
+    fn capacity(&self) -> Result<IOUAmount, TransactionResult> {
+        if self.redeems() {
+            Ok(self.source_balance)
+        } else {
+            add_direct_iou(&self.destination_limit, &self.source_balance)
         }
     }
 
-    if account_str == issuer {
-        // Issuer mints IOUs into holder's trust line.
-        let trust_key = keylet::trust_line(&issuer_id, &dest_id, &cur_bytes);
+    fn terminal_qualities(&self, previous: &Self, transfer_rate: u32) -> (u32, u32) {
+        if self.redeems() {
+            (
+                self.quality_out.max(previous.quality_in),
+                DIRECT_QUALITY_ONE,
+            )
+        } else {
+            let quality_out = if previous.redeems() {
+                transfer_rate
+            } else {
+                DIRECT_QUALITY_ONE
+            };
+            (quality_out, self.quality_in.min(DIRECT_QUALITY_ONE))
+        }
+    }
+
+    fn commit(
+        mut self,
+        ctx: &mut ApplyContext<'_>,
+        currency: &[u8; 20],
+    ) -> Result<(), TransactionResult> {
+        let stored = if self.source.as_bytes() < self.destination.as_bytes() {
+            self.source_balance
+        } else {
+            self.source_balance.negate()
+        };
+        let value = stored.to_decimal_string();
+        let previous_value = self.line["Balance"]["value"].as_str().unwrap_or("0");
+        if previous_value == value {
+            return Ok(());
+        }
+        let previous = IOUAmount::from_decimal_string(previous_value)
+            .map_err(|_| TransactionResult::TefInternal)?;
+        self.line["Balance"]["value"] = Value::String(value);
+        let data = serde_json::to_vec(&self.line).map_err(|_| TransactionResult::TefInternal)?;
+        ctx.view
+            .update(self.key, data)
+            .map_err(|_| TransactionResult::TefInternal)?;
+
+        // A step that drains its source's holding can release the line's reserve.
+        let previous_owed = if self.source.as_bytes() < self.destination.as_bytes() {
+            previous
+        } else {
+            previous.negate()
+        };
+        if self.source_balance.is_zero() && previous_owed > IOUAmount::ZERO {
+            let account_key = keylet::account(&self.source);
+            let mut account = PaymentTransactor::read_account(ctx.view, &self.source)
+                .ok_or(TransactionResult::TerNoAccount)?;
+            if crate::handlers::trust_set::maybe_delete_drained_trust_line(
+                ctx,
+                &self.source,
+                &mut account,
+                &self.destination,
+                currency,
+            )? {
+                let data =
+                    serde_json::to_vec(&account).map_err(|_| TransactionResult::TefInternal)?;
+                ctx.view
+                    .update(account_key, data)
+                    .map_err(|_| TransactionResult::TefInternal)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn add_direct_iou(a: &IOUAmount, b: &IOUAmount) -> Result<IOUAmount, TransactionResult> {
+    IOUAmount::add_round(a, b).map_err(|_| TransactionResult::TefInternal)
+}
+
+// DirectStep's mulRatio retains guard digits before normalizing to an IOU.
+// The final directed adjustment only applies if the integer division still
+// has a remainder at that precision.
+fn direct_iou_ratio(
+    amount: IOUAmount,
+    numerator: u32,
+    denominator: u32,
+    round_up: bool,
+) -> Result<IOUAmount, TransactionResult> {
+    if amount.is_zero() || numerator == denominator {
+        return Ok(amount);
+    }
+    const MAX_INTERMEDIATE: u128 = 1_000_000_000_000_000_000;
+    let mut dividend = u128::from(amount.mantissa()) * u128::from(numerator);
+    let mut divisor = u128::from(denominator);
+    let mut exponent = amount.exponent();
+    if dividend % divisor != 0 {
+        while dividend / divisor <= MAX_INTERMEDIATE / 10 {
+            dividend *= 10;
+            exponent -= 1;
+        }
+    }
+    while dividend / divisor > MAX_INTERMEDIATE {
+        divisor *= 10;
+        exponent += 1;
+    }
+    let result = Number::new(false, (dividend / divisor) as u64, exponent).to_iou();
+    if round_up && dividend % divisor != 0 {
+        if result.is_zero() {
+            return Ok(IOUAmount::MIN_POSITIVE);
+        }
+        return IOUAmount::from_parts(result.mantissa() + 1, result.exponent(), false)
+            .map_err(|_| TransactionResult::TefInternal);
+    }
+    Ok(result)
+}
+
+fn direct_iou_tx_amount(amount: &Value) -> Result<IOUAmount, TransactionResult> {
+    let value = amount["value"]
+        .as_str()
+        .ok_or(TransactionResult::TemBadAmount)?;
+    if value.contains(['e', 'E']) {
+        let bytes = rxrpl_codec::binary::encode(&serde_json::json!({ "Amount": amount }))
+            .map_err(|_| TransactionResult::TemBadAmount)?;
+        let canonical =
+            rxrpl_codec::binary::decode(&bytes).map_err(|_| TransactionResult::TemBadAmount)?;
+        return IOUAmount::from_decimal_string(
+            canonical["Amount"]["value"]
+                .as_str()
+                .ok_or(TransactionResult::TemBadAmount)?,
+        )
+        .map_err(|_| TransactionResult::TemBadAmount);
+    }
+    IOUAmount::from_decimal_string(value).map_err(|_| TransactionResult::TemBadAmount)
+}
+
+/// Apply the direct IOU strand, inserting the issuer between two holders.
+fn apply_iou(
+    ctx: &mut ApplyContext<'_>,
+    account: &str,
+    destination: &str,
+    currency: &str,
+    issuer: &str,
+) -> Result<TransactionResult, TransactionResult> {
+    use rxrpl_protocol::flags::payment::{
+        TF_LIMIT_QUALITY, TF_NO_RIPPLE_DIRECT, TF_PARTIAL_PAYMENT,
+    };
+
+    let source = decode_account_id(account).map_err(|_| TransactionResult::TemInvalidAccountId)?;
+    let destination =
+        decode_account_id(destination).map_err(|_| TransactionResult::TemInvalidAccountId)?;
+    let issuer = decode_account_id(issuer).map_err(|_| TransactionResult::TemInvalidAccountId)?;
+    let currency = helpers::currency_to_bytes(currency);
+    let flags = helpers::get_flags(ctx.tx);
+    if flags & TF_NO_RIPPLE_DIRECT != 0
+        && ctx
+            .tx
+            .get("Paths")
+            .and_then(Value::as_array)
+            .is_none_or(Vec::is_empty)
+    {
+        return Err(TransactionResult::TemRippleRedundant);
+    }
+
+    const LSF_GLOBAL_FREEZE: u32 = 0x0040_0000;
+    if source != issuer
+        && PaymentTransactor::read_account(ctx.view, &issuer)
+            .is_some_and(|account| helpers::get_flags(&account) & LSF_GLOBAL_FREEZE != 0)
+    {
+        return Err(TransactionResult::TecPathDry);
+    }
+
+    if source == issuer {
+        let trust_key = keylet::trust_line(&issuer, &destination, &currency);
         let trust_bytes = ctx
             .view
             .read(&trust_key)
             .ok_or(TransactionResult::TecPathDry)?;
-        let mut trust: serde_json::Value =
+        let mut trust: Value =
             serde_json::from_slice(&trust_bytes).map_err(|_| TransactionResult::TefInternal)?;
-
-        let new_value = adjust_iou_balance(&trust, value, &issuer_id, &dest_id)?;
-        trust["Balance"]["value"] = serde_json::Value::String(new_value);
-
-        let trust_data = serde_json::to_vec(&trust).map_err(|_| TransactionResult::TefInternal)?;
+        let value = ctx.tx["Amount"]["value"]
+            .as_str()
+            .ok_or(TransactionResult::TemBadAmount)?;
+        let new_value = adjust_iou_balance(&trust, value, &issuer, &destination)?;
+        trust["Balance"]["value"] = Value::String(new_value);
+        let data = serde_json::to_vec(&trust).map_err(|_| TransactionResult::TefInternal)?;
         ctx.view
-            .update(trust_key, trust_data)
+            .update(trust_key, data)
             .map_err(|_| TransactionResult::TefInternal)?;
-
         return Ok(TransactionResult::TesSuccess);
     }
 
-    let destination_capacity =
-        (dest_id != issuer_id).then(|| iou_receive_capacity(ctx, &dest_id, &issuer_id, &cur_bytes));
-    if destination_capacity.is_some_and(|capacity| capacity.is_zero()) {
-        let partial_payment =
-            helpers::get_flags(ctx.tx) & rxrpl_protocol::flags::payment::TF_PARTIAL_PAYMENT != 0;
-        let destination_holding =
-            crate::amm_helpers::iou_holding_number(ctx.view, &dest_id, &issuer_id, &cur_bytes);
-        // Explicit paths and partial payments into a positive holding
-        // reject a destination with no room.
-        if ctx.tx.get("Paths").is_some()
-            || (partial_payment
-                && !destination_holding.is_zero()
-                && !destination_holding.negative())
-        {
-            return Err(TransactionResult::TecPathDry);
-        }
-    }
-
-    // Non-issuer IOU send: debit source's RippleState. If the destination is
-    // the issuer itself, this is a burn (only debit). Otherwise also credit
-    // destination's RippleState with the issuer.
-    let send_value: f64 = value.parse().map_err(|_| TransactionResult::TemBadAmount)?;
-    if send_value <= 0.0 {
+    let mut first = DirectIouStep::read(ctx.view, source, issuer, &currency)?;
+    let requested = direct_iou_tx_amount(&ctx.tx["Amount"])?;
+    let budget = ctx
+        .tx
+        .get("SendMax")
+        .map(direct_iou_tx_amount)
+        .transpose()?
+        .unwrap_or(requested);
+    if requested <= IOUAmount::ZERO || budget <= IOUAmount::ZERO {
         return Err(TransactionResult::TemBadAmount);
     }
 
-    // Flow checks whether the first direct step has any usable source funds
-    // before applying transfer-rate or SendMax constraints. An empty source
-    // is dry; only a positive but insufficient source is partial.
-    let src_trust_key = keylet::trust_line(&src_id, &issuer_id, &cur_bytes);
-    let src_trust_bytes = ctx
-        .view
-        .read(&src_trust_key)
-        .ok_or(TransactionResult::TecPathDry)?;
-    let mut src_trust: serde_json::Value =
-        serde_json::from_slice(&src_trust_bytes).map_err(|_| TransactionResult::TefInternal)?;
-    let source_holding = compute_holder_balance(&src_trust, &issuer_id, &src_id);
-    if source_holding <= 0.0 {
+    if destination == issuer {
+        // This is a single direct step. After redeeming the holding, any
+        // remainder must fit the peer's limit and the source payment budget.
+        if !first.redeems() {
+            return Err(TransactionResult::TecPathDry);
+        }
+        if requested > budget {
+            return Err(TransactionResult::TecPathPartial);
+        }
+        if requested > first.source_balance {
+            let remainder = add_direct_iou(&requested, &first.source_balance.negate())?;
+            if remainder.is_zero()
+                || remainder > first.destination_limit
+                || first.quality_in < DIRECT_QUALITY_ONE
+            {
+                return Err(TransactionResult::TecPathPartial);
+            }
+        }
+        first.source_balance = add_direct_iou(&first.source_balance, &requested.negate())?;
+        first.commit(ctx, &currency)?;
+        return Ok(TransactionResult::TesSuccess);
+    }
+
+    let mut last = DirectIouStep::read(ctx.view, issuer, destination, &currency)?;
+    if first.capacity()? <= IOUAmount::ZERO || last.capacity()? <= IOUAmount::ZERO {
         return Err(TransactionResult::TecPathDry);
     }
 
-    // TransferRate: when the issuer charges a transfer fee and is not party
-    // to the transfer, the source is debited `value * rate` while the
-    // destination still receives `value`. The grossed-up debit must fit
-    // within SendMax if one was supplied.
-    let rate = issuer_transfer_rate(ctx, &issuer_id);
-    let src_debit_value = if dest_id == issuer_id {
-        send_value
-    } else {
-        send_value * rate
-    };
-    // Without SendMax, rippled uses Amount's value as the implicit maximum
-    // source spend (issued by the sender). A third-party transfer fee cannot
-    // be added on top of that budget for a direct, non-partial payment.
-    if ctx.tx.get("SendMax").is_none()
-        && ctx.tx.get("Paths").is_none()
-        && dest_id != issuer_id
-        && rate > 1.0
-        && helpers::get_flags(ctx.tx) & rxrpl_protocol::flags::payment::TF_PARTIAL_PAYMENT == 0
-    {
-        return Err(TransactionResult::TecPathPartial);
-    }
-    if let Some((sm_cur, sm_iss, sm_val)) = get_send_max_iou(ctx.tx) {
-        if sm_cur == currency && sm_iss == issuer {
-            use rxrpl_protocol::flags::payment::{
-                TF_LIMIT_QUALITY, TF_NO_RIPPLE_DIRECT, TF_PARTIAL_PAYMENT,
-            };
-            // The default strand issues into an existing positive holding.
-            // Check the destination's room in delivered units before SendMax.
-            if let Some(capacity) = destination_capacity
-                && ctx.tx.get("Paths").is_none()
-                && helpers::get_flags(ctx.tx)
-                    & (TF_PARTIAL_PAYMENT | TF_NO_RIPPLE_DIRECT | TF_LIMIT_QUALITY)
-                    == 0
-                && exact_iou_holding(ctx.view, &dest_id, &issuer_id, &cur_bytes)
-                    .is_some_and(|holding| holding > IOUAmount::ZERO)
-            {
-                if capacity.is_zero() {
-                    return Err(TransactionResult::TecPathDry);
-                }
-                if let Ok(requested) = IOUAmount::from_decimal_string(value)
-                    && requested > capacity.to_iou()
-                {
-                    return Err(TransactionResult::TecPathPartial);
-                }
-            }
-            let sm: f64 = sm_val.parse().unwrap_or(0.0);
-            if src_debit_value > sm + 1e-9 {
-                return Err(TransactionResult::TecPathPartial);
-            }
-        }
-    }
-
-    // Flow gives a pathless payment without SendMax an implicit source cap
-    // equal to Amount. With tfPartialPayment, a transfer fee reduces what the
-    // destination receives; it does not increase that source cap (105501274).
-    let partial_direct = ctx.tx.get("SendMax").is_none()
-        && ctx.tx.get("Paths").is_none()
-        && dest_id != issuer_id
-        && issuer_transfer_rate_units(ctx, &issuer_id) > 1_000_000_000
-        && helpers::get_flags(ctx.tx) & rxrpl_protocol::flags::payment::TF_PARTIAL_PAYMENT != 0;
-    let partial_quote = if partial_direct {
-        let requested =
-            IOUAmount::from_decimal_string(value).map_err(|_| TransactionResult::TemBadAmount)?;
-        let stored = IOUAmount::from_decimal_string(
-            src_trust["Balance"]["value"]
-                .as_str()
-                .ok_or(TransactionResult::TefInternal)?,
-        )
+    let transfer_rate = u32::try_from(issuer_transfer_rate_units(ctx, &issuer))
         .map_err(|_| TransactionResult::TefInternal)?;
-        let holding = if src_id.as_bytes() < issuer_id.as_bytes() {
-            stored
-        } else {
-            stored.negate()
-        };
-        if holding.is_zero() || holding.is_negative() {
-            return Err(TransactionResult::TecPathDry);
-        }
-        let input = if holding < requested {
-            holding
-        } else {
-            requested
-        };
-        let rate_units = issuer_transfer_rate_units(ctx, &issuer_id);
-        let rate = IOUAmount::from_decimal_string(&format!(
-            "{}.{:09}",
-            rate_units / 1_000_000_000,
-            rate_units % 1_000_000_000
-        ))
-        .map_err(|_| TransactionResult::TefInternal)?;
-        let delivered = Number::from_iou(&input)
-            .div(&Number::from_iou(&rate))
-            .to_iou();
-        if delivered.is_zero() || delivered.is_negative() {
-            return Err(TransactionResult::TecPathDry);
-        }
-        if let Some((dm_cur, dm_iss, dm_value)) = get_deliver_min_iou(ctx.tx) {
-            if dm_cur == currency && dm_iss == issuer {
-                let minimum = IOUAmount::from_decimal_string(dm_value)
-                    .map_err(|_| TransactionResult::TemBadAmount)?;
-                if delivered < minimum {
-                    return Err(TransactionResult::TecPathPartial);
-                }
-            }
-        }
-        Some((input, delivered))
-    } else {
-        None
+    let rate = |input: &IOUAmount, output: &IOUAmount| {
+        rxrpl_amount::get_rate(input, output).map_err(|_| TransactionResult::TefInternal)
     };
-    let direct_redemption = dest_id == issuer_id
-        && ctx.tx.get("SendMax").is_none()
-        && ctx.tx.get("Paths").is_none()
-        && helpers::get_flags(ctx.tx) & rxrpl_protocol::flags::payment::TF_PARTIAL_PAYMENT == 0;
-    let debit_text = if direct_redemption {
-        let requested = if value.contains(['e', 'E']) {
-            // JSON submissions can use scientific notation. Decode it to the
-            // same exact decimal form as a binary transaction.
-            let amount = serde_json::json!({ "Amount": ctx.tx["Amount"] });
-            let bytes = rxrpl_codec::binary::encode(&amount)
-                .map_err(|_| TransactionResult::TemBadAmount)?;
-            let canonical =
-                rxrpl_codec::binary::decode(&bytes).map_err(|_| TransactionResult::TemBadAmount)?;
-            IOUAmount::from_decimal_string(
-                canonical["Amount"]["value"]
-                    .as_str()
-                    .ok_or(TransactionResult::TemBadAmount)?,
-            )
-        } else {
-            IOUAmount::from_decimal_string(value)
+    let limit_quality = (flags & TF_LIMIT_QUALITY != 0)
+        .then(|| rate(&budget, &requested))
+        .transpose()?;
+    let mut spent = IOUAmount::ZERO;
+    let mut delivered = IOUAmount::ZERO;
+    // A limiting redemption can expose issuance in the next pass.
+    // Flow caps the number of attempts at 1000.
+    for pass in 1..=1000 {
+        if delivered >= requested || spent >= budget {
+            break;
         }
-        .map_err(|_| TransactionResult::TemBadAmount)?;
-        let balance =
-            IOUAmount::from_decimal_string(src_trust["Balance"]["value"].as_str().unwrap_or("0"))
-                .map_err(|_| TransactionResult::TefInternal)?;
-        let holder_is_low = src_id.as_bytes() < issuer_id.as_bytes();
-        let holding = if holder_is_low {
-            balance
+        if pass == 1000 {
+            return Err(TransactionResult::TelFailedProcessing);
+        }
+        let remaining = add_direct_iou(&requested, &delivered.negate())?;
+        let available = add_direct_iou(&budget, &spent.negate())?;
+        let first_cap = first.capacity()?.min(available);
+        let last_cap = last.capacity()?;
+        if first_cap <= IOUAmount::ZERO || last_cap <= IOUAmount::ZERO {
+            break;
+        }
+        let first_q_in = if first.redeems() {
+            DIRECT_QUALITY_ONE
         } else {
-            balance.negate()
+            first.quality_in
         };
-        if requested > holding {
-            // DirectStep redeems the holding first. Flow can issue the rest
-            // only within the peer's limit and the remaining implicit SendMax.
-            let (limit_field, quality_field) = if holder_is_low {
-                ("HighLimit", "HighQualityIn")
+        let (last_q_out, last_q_in) = last.terminal_qualities(&first, transfer_rate);
+        let wanted = direct_iou_ratio(remaining, DIRECT_QUALITY_ONE, last_q_in, true)?;
+        let last_moved = wanted.min(last_cap);
+        let required = direct_iou_ratio(last_moved, last_q_out, DIRECT_QUALITY_ONE, true)?;
+        let first_moved = direct_iou_ratio(required, DIRECT_QUALITY_ONE, first_q_in, true)?;
+        let (first_moved, last_moved, output) = if first_moved <= first_cap {
+            let output = if wanted <= last_cap {
+                remaining
             } else {
-                ("LowLimit", "LowQualityIn")
+                direct_iou_ratio(last_moved, last_q_in, DIRECT_QUALITY_ONE, false)?
             };
-            let limit = IOUAmount::from_decimal_string(
-                src_trust[limit_field]["value"].as_str().unwrap_or("0"),
-            )
-            .map_err(|_| TransactionResult::TefInternal)?;
-            let remainder = IOUAmount::add_round(&requested, &holding.negate())
-                .map_err(|_| TransactionResult::TefInternal)?;
-            let quality_in = src_trust[quality_field].as_u64().unwrap_or(0);
-            if remainder.is_zero() || remainder > limit || (1..1_000_000_000).contains(&quality_in)
-            {
-                return Err(TransactionResult::TecPathPartial);
-            }
+            (first_moved, last_moved, output)
+        } else {
+            let input = direct_iou_ratio(first_cap, first_q_in, DIRECT_QUALITY_ONE, false)?;
+            let last_moved =
+                direct_iou_ratio(input, DIRECT_QUALITY_ONE, last_q_out, false)?.min(last_moved);
+            let output = direct_iou_ratio(last_moved, last_q_in, DIRECT_QUALITY_ONE, false)?;
+            (first_cap, last_moved, output.min(remaining))
+        };
+        if output.is_zero() {
+            break;
         }
-        requested.to_decimal_string()
-    } else if let Some((input, _)) = &partial_quote {
-        input.to_decimal_string()
-    } else {
-        src_debit_value.to_string()
-    };
-    let delivered_text = partial_quote
-        .as_ref()
-        .map(|(_, output)| output.to_decimal_string())
-        .unwrap_or_else(|| value.to_string());
-
-    let new_src_value =
-        adjust_iou_balance(&src_trust, &format!("-{debit_text}"), &issuer_id, &src_id)?;
-    let source_is_short =
-        !direct_redemption && partial_quote.is_none() && source_holding < src_debit_value - 1e-9;
-    if source_is_short {
-        return Err(TransactionResult::TecPathPartial);
+        if let Some(limit) = limit_quality
+            && rate(&first_moved, &output)? > limit
+        {
+            break;
+        }
+        let new_delivered = add_direct_iou(&delivered, &output)?;
+        if new_delivered == delivered {
+            break;
+        }
+        first.source_balance = add_direct_iou(&first.source_balance, &first_moved.negate())?;
+        last.source_balance = add_direct_iou(&last.source_balance, &last_moved.negate())?;
+        spent = add_direct_iou(&spent, &first_moved)?;
+        delivered = new_delivered;
     }
-    // A large IOU balance can round back to the same 16-digit mantissa after
-    // this debit. Do not mark the line as modified when its balance is unchanged.
-    if src_trust["Balance"]["value"].as_str() != Some(new_src_value.as_str()) {
-        src_trust["Balance"]["value"] = serde_json::Value::String(new_src_value);
-        let src_trust_data =
-            serde_json::to_vec(&src_trust).map_err(|_| TransactionResult::TefInternal)?;
-        ctx.view
-            .update(src_trust_key, src_trust_data)
-            .map_err(|_| TransactionResult::TefInternal)?;
+    if delivered > requested {
+        return Err(TransactionResult::TefException);
     }
-
-    // `directSendNoFeeIOU` ultimately uses `rippleCredit`, which reaps a
-    // source trust line when redeeming its entire balance leaves the line in
-    // the default state. Keep the source AccountRoot as the working copy so
-    // trustDelete can release its reserve and thread both owner directories.
-    let src_key = keylet::account(&src_id);
-    let src_bytes = ctx
-        .view
-        .read(&src_key)
-        .ok_or(TransactionResult::TerNoAccount)?;
-    let mut src_account: Value =
-        serde_json::from_slice(&src_bytes).map_err(|_| TransactionResult::TefInternal)?;
-    if crate::handlers::trust_set::maybe_delete_drained_trust_line(
-        ctx,
-        &src_id,
-        &mut src_account,
-        &issuer_id,
-        &cur_bytes,
-    )? {
-        let src_data =
-            serde_json::to_vec(&src_account).map_err(|_| TransactionResult::TefInternal)?;
-        ctx.view
-            .update(src_key, src_data)
-            .map_err(|_| TransactionResult::TefInternal)?;
+    if delivered < requested {
+        if flags & TF_PARTIAL_PAYMENT == 0 {
+            return Err(TransactionResult::TecPathPartial);
+        }
+        if delivered.is_zero() {
+            return Err(TransactionResult::TecPathDry);
+        }
+        if let Some(minimum) = ctx.tx.get("DeliverMin")
+            && delivered < direct_iou_tx_amount(minimum)?
+        {
+            return Err(TransactionResult::TecPathPartial);
+        }
+        let mut amount = ctx.tx["Amount"].clone();
+        amount["value"] = Value::String(delivered.to_decimal_string());
+        ctx.view.set_delivered_amount(amount);
     }
 
-    // If destination is the issuer, we just burned IOU -- no trust line on
-    // the issuer's side to credit. Otherwise credit destination's RippleState.
-    if dest_id != issuer_id {
-        let dst_trust_key = keylet::trust_line(&dest_id, &issuer_id, &cur_bytes);
-        let dst_trust_bytes = ctx
-            .view
-            .read(&dst_trust_key)
-            .ok_or(TransactionResult::TecPathDry)?;
-        let mut dst_trust: serde_json::Value =
-            serde_json::from_slice(&dst_trust_bytes).map_err(|_| TransactionResult::TefInternal)?;
-
-        let new_dst_value = adjust_iou_balance(&dst_trust, &delivered_text, &issuer_id, &dest_id)?;
-        dst_trust["Balance"]["value"] = serde_json::Value::String(new_dst_value);
-        let dst_trust_data =
-            serde_json::to_vec(&dst_trust).map_err(|_| TransactionResult::TefInternal)?;
-        ctx.view
-            .update(dst_trust_key, dst_trust_data)
-            .map_err(|_| TransactionResult::TefInternal)?;
-    }
-
-    if partial_quote.is_some() && delivered_text != value {
-        ctx.view.set_delivered_amount(serde_json::json!({
-            "currency": currency, "issuer": issuer, "value": delivered_text
-        }));
-    }
-
+    first.commit(ctx, &currency)?;
+    last.commit(ctx, &currency)?;
     Ok(TransactionResult::TesSuccess)
 }
 
@@ -1340,10 +1376,6 @@ fn issuer_transfer_rate_units(
         .and_then(|a| a.get("TransferRate").and_then(|v| v.as_u64()))
         .unwrap_or(1_000_000_000)
         .max(1_000_000_000)
-}
-
-fn issuer_transfer_rate(ctx: &ApplyContext<'_>, issuer_id: &rxrpl_primitives::AccountId) -> f64 {
-    issuer_transfer_rate_units(ctx, issuer_id) as f64 / 1_000_000_000.0
 }
 
 /// Adjust a holder's RippleState balance toward an issuer by `delta`
@@ -4177,7 +4209,7 @@ mod no_op_source_line_regression {
 
         let issuer_id = decode_account_id(ISSUER).unwrap();
         let currency = helpers::currency_to_bytes(CURRENCY);
-        let put_line = |ledger: &mut Ledger, holder: &str, balance: &str| {
+        let put_line = |ledger: &mut Ledger, holder: &str, balance: &str, limit: &str| {
             let holder_id = decode_account_id(holder).unwrap();
             let holder_is_low = holder_id.as_bytes() < issuer_id.as_bytes();
             let stored = if holder_is_low {
@@ -4193,8 +4225,8 @@ mod no_op_source_line_regression {
             let line = serde_json::json!({
                 "LedgerEntryType": "RippleState", "Flags": 0,
                 "Balance": {"currency": CURRENCY, "issuer": ISSUER, "value": stored},
-                "LowLimit": {"currency": CURRENCY, "issuer": low, "value": "0"},
-                "HighLimit": {"currency": CURRENCY, "issuer": high, "value": "0"},
+                "LowLimit": {"currency": CURRENCY, "issuer": low, "value": if holder_is_low { limit } else { "0" }},
+                "HighLimit": {"currency": CURRENCY, "issuer": high, "value": if holder_is_low { "0" } else { limit }},
             });
             let key = keylet::trust_line(&holder_id, &issuer_id, &currency);
             ledger
@@ -4203,8 +4235,9 @@ mod no_op_source_line_regression {
             key
         };
         // At this magnitude, debiting 1000 is smaller than one IOU ULP.
-        let source_key = put_line(&mut ledger, SOURCE, "100000000000000000000");
-        let destination_key = put_line(&mut ledger, DESTINATION, "290860");
+        let source_key = put_line(&mut ledger, SOURCE, "100000000000000000000", "0");
+        // The successful delivery establishes this lower bound on the limit.
+        let destination_key = put_line(&mut ledger, DESTINATION, "290860", "291860");
         assert_eq!(
             source_key.to_string(),
             "33ED676D86D20720BA4D2C1372A47DC4BF9E60E95ADACAA62F11B5C9F8D8F8BB"
