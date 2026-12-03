@@ -1,0 +1,239 @@
+{
+  "105514620": {
+    "tx": {
+      "TransactionType": "Payment",
+      "Flags": 0,
+      "Sequence": 70621882,
+      "LastLedgerSequence": 105514638,
+      "Amount": {
+        "value": "2010",
+        "currency": "CNY",
+        "issuer": "rKiCet8SdvWxPXnAgYarFUXMh1zCPz432Y"
+      },
+      "Fee": "12",
+      "SendMax": {
+        "value": "2030.1",
+        "currency": "CNY",
+        "issuer": "rNFWYcxbGGaBiqeZfeZ6sLCSP6HrAcNDmn"
+      },
+      "SigningPubKey": "02D480023733AB6F8BB650948550C39F792B76DF1C313EBE1642933E74AB28E7EB",
+      "TxnSignature": "3044022040081F4622FE9A1B66721F4E606FED408D59C9142C5498AFFC268848D8587F61022020B22DE5069102214B8888470C7D69A9F0B6DC15CF6C406F2A8662B07901EB79",
+      "Account": "rNFWYcxbGGaBiqeZfeZ6sLCSP6HrAcNDmn",
+      "Destination": "rfWmQdDGmpAupoVCa4Dt7WecbSzPkszugC"
+    },
+    "meta": {
+      "TransactionIndex": 66,
+      "AffectedNodes": [
+        {
+          "ModifiedNode": {
+            "LedgerEntryType": "RippleState",
+            "PreviousTxnLgrSeq": 105499054,
+            "PreviousTxnID": "7B7BAAC695BFEA2A5EAC022FDFD2BD418138A2060FB974E0843E8813C7294146",
+            "LedgerIndex": "37711903C864B2FCB7EEF7A254BECED9D922806A95A4D37E25D805789BFEE027",
+            "PreviousFields": {
+              "Balance": {
+                "value": "43063",
+                "currency": "CNY",
+                "issuer": "rrrrrrrrrrrrrrrrrrrrBZbvji"
+              }
+            },
+            "FinalFields": {
+              "Flags": 1114112,
+              "LowNode": "0000000000000000",
+              "HighNode": "0000000000000420",
+              "Balance": {
+                "value": "45073",
+                "currency": "CNY",
+                "issuer": "rrrrrrrrrrrrrrrrrrrrBZbvji"
+              },
+              "LowLimit": {
+                "value": "100000000000",
+                "currency": "CNY",
+                "issuer": "rfWmQdDGmpAupoVCa4Dt7WecbSzPkszugC"
+              },
+              "HighLimit": {
+                "value": "0",
+                "currency": "CNY",
+                "issuer": "rKiCet8SdvWxPXnAgYarFUXMh1zCPz432Y"
+              }
+            }
+          }
+        },
+        {
+          "ModifiedNode": {
+            "LedgerEntryType": "AccountRoot",
+            "PreviousTxnLgrSeq": 105514518,
+            "PreviousTxnID": "DB7CAA26E91107008DB811C86C63C8B3061F3B3E8F0C09DA3E1097F0A543129D",
+            "LedgerIndex": "6B6145BFC1B4387D6A0666BC15F19EEF3EF248CB4D0575C1528CB44F0C81F648",
+            "PreviousFields": {
+              "Sequence": 70621882,
+              "Balance": "62953770"
+            },
+            "FinalFields": {
+              "Flags": 0,
+              "Sequence": 70621883,
+              "OwnerCount": 4,
+              "Balance": "62953758",
+              "Account": "rNFWYcxbGGaBiqeZfeZ6sLCSP6HrAcNDmn"
+            }
+          }
+        },
+        {
+          "ModifiedNode": {
+            "LedgerEntryType": "RippleState",
+            "PreviousTxnLgrSeq": 105514518,
+            "PreviousTxnID": "DB7CAA26E91107008DB811C86C63C8B3061F3B3E8F0C09DA3E1097F0A543129D",
+            "LedgerIndex": "D79535CB7B1DEC0AD67E452A64A1B9A8448ED7E6FA3BE32791547613095FA07F",
+            "PreviousFields": {
+              "Balance": {
+                "value": "2289.3581161289",
+                "currency": "CNY",
+                "issuer": "rrrrrrrrrrrrrrrrrrrrBZbvji"
+              }
+            },
+            "FinalFields": {
+              "Flags": 1114112,
+              "LowNode": "0000000000000000",
+              "HighNode": "000000000000049D",
+              "Balance": {
+                "value": "279.3581161289",
+                "currency": "CNY",
+                "issuer": "rrrrrrrrrrrrrrrrrrrrBZbvji"
+              },
+              "LowLimit": {
+                "value": "1000000000",
+                "currency": "CNY",
+                "issuer": "rNFWYcxbGGaBiqeZfeZ6sLCSP6HrAcNDmn"
+              },
+              "HighLimit": {
+                "value": "0",
+                "currency": "CNY",
+                "issuer": "rKiCet8SdvWxPXnAgYarFUXMh1zCPz432Y"
+              }
+            }
+          }
+        }
+      ],
+      "TransactionResult": "tesSUCCESS"
+    }
+  },
+  "105519262": {
+    "tx": {
+      "TransactionType": "Payment",
+      "Flags": 0,
+      "Sequence": 4366,
+      "LastLedgerSequence": 105519280,
+      "Amount": {
+        "value": "5000",
+        "currency": "CNY",
+        "issuer": "rKiCet8SdvWxPXnAgYarFUXMh1zCPz432Y"
+      },
+      "Fee": "12",
+      "SendMax": {
+        "value": "5050",
+        "currency": "CNY",
+        "issuer": "ruXG4L3TYY3pb3Eaavc8DCUsw4Vp6J1sh"
+      },
+      "SigningPubKey": "02C1E96C458E2E1FC43952C7540027874E510AAA7526123BE97023FC2AFC6C12C7",
+      "TxnSignature": "3045022100AEF727F37E9A5D7581F8976D06EEA859044CB8A0CF22DEC817EEE93D454455A802202A1022776341ACE986E6DFB7EAB95888C091D50EAFC532A5B37D45707BD99C71",
+      "Account": "ruXG4L3TYY3pb3Eaavc8DCUsw4Vp6J1sh",
+      "Destination": "rfRvjTots9KKNnuALtkKMRVDvGXnzxS2Hd"
+    },
+    "meta": {
+      "TransactionIndex": 4,
+      "AffectedNodes": [
+        {
+          "ModifiedNode": {
+            "LedgerEntryType": "RippleState",
+            "PreviousTxnLgrSeq": 105519200,
+            "PreviousTxnID": "7A6043C3C0C5A2EB765B33E45E0B3F1F16BBFD2BB4AF92DC1CF44061BEC5B738",
+            "LedgerIndex": "BC8DC3A26FE5DA2BE29DA552E69E5F39B78A34364290518BFEB90888F3A1AC6C",
+            "PreviousFields": {
+              "Balance": {
+                "value": "0.14746491930844",
+                "currency": "CNY",
+                "issuer": "rrrrrrrrrrrrrrrrrrrrBZbvji"
+              }
+            },
+            "FinalFields": {
+              "Flags": 1114112,
+              "LowNode": "0000000000000000",
+              "HighNode": "000000000000050C",
+              "Balance": {
+                "value": "5000.147464919308",
+                "currency": "CNY",
+                "issuer": "rrrrrrrrrrrrrrrrrrrrBZbvji"
+              },
+              "LowLimit": {
+                "value": "1000000000",
+                "currency": "CNY",
+                "issuer": "rfRvjTots9KKNnuALtkKMRVDvGXnzxS2Hd"
+              },
+              "HighLimit": {
+                "value": "0",
+                "currency": "CNY",
+                "issuer": "rKiCet8SdvWxPXnAgYarFUXMh1zCPz432Y"
+              }
+            }
+          }
+        },
+        {
+          "ModifiedNode": {
+            "LedgerEntryType": "AccountRoot",
+            "PreviousTxnLgrSeq": 105454537,
+            "PreviousTxnID": "D65FB464CD1F6D49C93F7038966293FF6CBF2E5F34C411B7944A60CB27FF29F7",
+            "LedgerIndex": "DCA44041767B206C8FA4E46E8ABFFE2D29F2F6BEAE0302B29111C3A55089D41D",
+            "PreviousFields": {
+              "Sequence": 4366,
+              "Balance": "2497722636"
+            },
+            "FinalFields": {
+              "Flags": 0,
+              "Sequence": 4367,
+              "OwnerCount": 2,
+              "Balance": "2497722624",
+              "MessageKey": "020000000000000000000000000189E95FD5E662E48CC2704347A8DCCCAD9F9E6A",
+              "Account": "ruXG4L3TYY3pb3Eaavc8DCUsw4Vp6J1sh"
+            }
+          }
+        },
+        {
+          "ModifiedNode": {
+            "LedgerEntryType": "RippleState",
+            "PreviousTxnLgrSeq": 105454581,
+            "PreviousTxnID": "F18D4EC78206653D645C455D083B8E08DF04CEF96AFCBBAA0152CBFC27955FB6",
+            "LedgerIndex": "DFBDE187F4E93DD44DFD33E97852E222E12469D0BF1C489C30A6DF43DFFFE0B3",
+            "PreviousFields": {
+              "Balance": {
+                "value": "21024.16150719387",
+                "currency": "CNY",
+                "issuer": "rrrrrrrrrrrrrrrrrrrrBZbvji"
+              }
+            },
+            "FinalFields": {
+              "Flags": 1114112,
+              "LowNode": "0000000000000000",
+              "HighNode": "0000000000000322",
+              "Balance": {
+                "value": "16024.16150719387",
+                "currency": "CNY",
+                "issuer": "rrrrrrrrrrrrrrrrrrrrBZbvji"
+              },
+              "LowLimit": {
+                "value": "1000000000",
+                "currency": "CNY",
+                "issuer": "ruXG4L3TYY3pb3Eaavc8DCUsw4Vp6J1sh"
+              },
+              "HighLimit": {
+                "value": "0",
+                "currency": "CNY",
+                "issuer": "rKiCet8SdvWxPXnAgYarFUXMh1zCPz432Y"
+              }
+            }
+          }
+        }
+      ],
+      "TransactionResult": "tesSUCCESS"
+    }
+  }
+}

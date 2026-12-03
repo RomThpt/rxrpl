@@ -321,225 +321,157 @@ impl Transactor for PaymentTransactor {
         }
         crate::flow::check_default_path(ctx)?;
 
-        // Cross-currency Payment (a SendMax in a different asset than Amount):
-        // cross the order book via the shared Taker engine — for a conversion
-        // (Account == Destination) or a direct payment to another account.
-        if let Some(send_max) = ctx.tx.get("SendMax") {
-            if cross_assets_differ(send_max, &ctx.tx["Amount"]) {
-                // Same-currency SendMax issued by the sender, Amount issued by
-                // the destination, no Paths: redeem/direct IOU spend, not a
-                // book conversion (30000071 51FF9B2E).
-                let (sm_cur, sm_iss) = asset_of(send_max);
-                let (am_cur, am_iss) = asset_of(&ctx.tx["Amount"]);
-                let redeem_to_dest = sm_cur == am_cur
-                    && sm_iss == account_str
-                    && am_iss == destination_str
-                    && ctx.tx.get("Paths").is_none();
-                if redeem_to_dest {
-                    let amount_value = ctx.tx["Amount"]
-                        .get("value")
-                        .and_then(Value::as_str)
-                        .ok_or(TransactionResult::TemBadAmount)?;
-                    let send_max_value = send_max
-                        .get("value")
-                        .and_then(Value::as_str)
-                        .ok_or(TransactionResult::TemBadAmount)?;
-                    return apply_issuer_to_issuer(
-                        ctx,
-                        account_str,
-                        destination_str,
-                        &sm_cur,
-                        amount_value,
-                        send_max_value,
-                    );
-                } else {
-                    // Amount issued by the destination is an endpoint alias:
-                    // it accepts the SendMax issuer's IOU on a direct path.
-                    // When both trust lines exist, no order-book conversion is
-                    // needed (105502001 45CB4D92).
-                    if sm_cur == am_cur
-                        && am_iss == destination_str
-                        && ctx.tx.get("Paths").is_none()
-                        && helpers::get_flags(ctx.tx)
-                            & rxrpl_protocol::flags::payment::TF_NO_RIPPLE_DIRECT
-                            == 0
-                    {
-                        let source_id = decode_account_id(account_str)
-                            .map_err(|_| TransactionResult::TemInvalidAccountId)?;
-                        let destination_id = decode_account_id(destination_str)
-                            .map_err(|_| TransactionResult::TemInvalidAccountId)?;
-                        let send_issuer_id = decode_account_id(&sm_iss)
-                            .map_err(|_| TransactionResult::TemInvalidAccountId)?;
-                        let currency = helpers::currency_to_bytes(&sm_cur);
-                        let amount_value = ctx.tx["Amount"]
-                            .get("value")
-                            .and_then(Value::as_str)
-                            .ok_or(TransactionResult::TemBadAmount)?;
-                        let target = IOUAmount::from_decimal_string(amount_value)
-                            .map_err(|_| TransactionResult::TemBadAmount)?;
-                        let source_line =
-                            keylet::trust_line(&source_id, &send_issuer_id, &currency);
-                        let destination_line =
-                            keylet::trust_line(&destination_id, &send_issuer_id, &currency);
-                        let receive_capacity =
-                            iou_receive_capacity(ctx, &destination_id, &send_issuer_id, &currency);
-                        if ctx.view.exists(&source_line)
-                            && ctx.view.exists(&destination_line)
-                            && num_le(&Number::from_iou(&target), &receive_capacity)
-                        {
-                            return apply_iou(ctx, account_str, destination_str, &sm_cur, &sm_iss);
-                        }
-                    }
-                    // Every cross-asset conversion ends in a book followed by
-                    // the destination issuer's DirectStep. Reject strands that
-                    // rippled cannot construct before selecting the specialized
-                    // single- or multi-strand executor below.
-                    let destination_id = decode_account_id(destination_str)
-                        .map_err(|_| TransactionResult::TemInvalidAccountId)?;
-                    if terminal_direct_step_blocked(ctx.view, &destination_id, &ctx.tx["Amount"]) {
-                        return Err(TransactionResult::TecPathDry);
-                    }
-                    if ctx.tx.get("Paths").is_none() {
-                        if helpers::get_flags(ctx.tx)
-                            & rxrpl_protocol::flags::payment::TF_NO_RIPPLE_DIRECT
-                            != 0
-                        {
-                            return Err(TransactionResult::TemRippleRedundant);
-                        }
-                        let source_id = decode_account_id(account_str)
-                            .map_err(|_| TransactionResult::TemInvalidAccountId)?;
-                        if source_book_step_blocked(ctx.view, &source_id, send_max) {
-                            return Err(TransactionResult::TecPathDry);
-                        }
-                    }
-                    // Multi-path Flow: a Payment with two or more alternative `Paths`
-                    // that each resolve to a pure book/AMM boundary chain. rippled
-                    // runs these through the multi-pass Flow loop, consuming any
-                    // shared AMM pool in fibonacci-sized chunks clamped to the
-                    // competing CLOB quality; a single full swap over-delivers. Gated
-                    // narrowly (>= 2 resolvable boundary chains) so single-path
-                    // cross-currency and AMM-routed payments keep their existing
-                    // byte-exact single-strand engine.
-                    let flow_strand_count =
-                        count_flow_strands(ctx.view, ctx.tx, send_max, &ctx.tx["Amount"]);
-                    let single_native_amm_strand = flow_strand_count == 1
-                        && account_str == destination_str
-                        && send_max.is_string()
-                        && ctx.tx.get("DeliverMin").is_some()
-                        && ctx
-                            .tx
-                            .get("Paths")
-                            .and_then(Value::as_array)
-                            .is_some_and(|paths| {
-                                paths.len() == 1
-                                    && paths.iter().any(|path| {
-                                        path.as_array()
-                                            .and_then(|steps| {
-                                                build_path_boundaries(
-                                                    ctx.view,
-                                                    steps,
-                                                    send_max,
-                                                    &ctx.tx["Amount"],
-                                                    account_str,
-                                                )
-                                            })
-                                            .is_some_and(|boundaries| boundaries.len() >= 2)
-                                    })
-                            })
-                        && flow_strands_have_amm(ctx.view, ctx.tx, send_max, &ctx.tx["Amount"]);
-                    // A self-payment from an IOU into XRP can also contain a
-                    // mixed AMM/CLOB strand.  The legacy forward-only path
-                    // cannot conserve two AMM intermediates before a terminal
-                    // IOU->XRP book, so it reports tecPATH_DRY even though
-                    // Flow's reverse/forward pass can consume the strand.
-                    // Keep this gate to the mainnet shape: one explicit path,
-                    // one resolved strand, IOU source, native destination.
-                    let single_iou_to_native_amm_strand = flow_strand_count == 1
-                        && account_str == destination_str
-                        && !send_max.is_string()
-                        && ctx.tx["Amount"].is_string()
-                        && ctx
-                            .tx
-                            .get("Paths")
-                            .and_then(Value::as_array)
-                            .is_some_and(|paths| paths.len() == 1)
-                        && flow_strands_have_amm(ctx.view, ctx.tx, send_max, &ctx.tx["Amount"]);
-                    // A single explicit IOU -> IOU strand can still interleave
-                    // an AMM with a resting book. Flow must choose the better
-                    // quality even when the implicit direct path is permitted
-                    // (105503019/TX12, 105503665/CBE4F785).
-                    let single_iou_mixed_amm_strand = flow_strand_count == 1
-                        && account_str == destination_str
-                        && !send_max.is_string()
-                        && !ctx.tx["Amount"].is_string()
-                        && ctx.tx.get("DeliverMin").is_some()
-                        && ctx
-                            .tx
-                            .get("Paths")
-                            .and_then(Value::as_array)
-                            .is_some_and(|paths| paths.len() == 1)
-                        && flow_strands_have_amm(ctx.view, ctx.tx, send_max, &ctx.tx["Amount"]);
-                    let default_book_with_amm = ctx.tx.get("Paths").is_none()
-                        && flow_strands_have_amm(ctx.view, ctx.tx, send_max, &ctx.tx["Amount"]);
-                    if default_book_with_amm
-                        || single_native_amm_strand
-                        || single_iou_to_native_amm_strand
-                        || single_iou_mixed_amm_strand
-                        || (flow_strand_count >= 2
-                            && flow_strands_have_amm(ctx.view, ctx.tx, send_max, &ctx.tx["Amount"]))
-                    {
-                        return apply_paths_payment_multi(
-                            ctx,
-                            account_str,
-                            destination_str,
-                            ctx.tx["Amount"].clone(),
-                            send_max.clone(),
-                        );
-                    }
-                    if ctx.tx.get("Paths").is_none() {
-                        return apply_conversion(
-                            ctx,
-                            account_str,
-                            destination_str,
-                            ctx.tx["Amount"].clone(),
-                            send_max.clone(),
-                        );
-                    }
-                    // Multi-hop `Paths` with a native (XRP) source or destination
-                    // leg: the legacy IOU-only back-solve below cannot represent the
-                    // native leg, so route to the byte-exact book-chain crossing
-                    // built on the shared Taker engine. IOU<->IOU multi-hop keeps its
-                    // existing dispatch (apply_cross_currency) further down.
-                    if send_max.is_string() || ctx.tx["Amount"].is_string() {
-                        return apply_paths_payment(
-                            ctx,
-                            account_str,
-                            destination_str,
-                            ctx.tx["Amount"].clone(),
-                            send_max.clone(),
-                        );
-                    }
-                    // IOU<->IOU multi-hop `Paths`: when at least one path resolves to
-                    // a pure book/AMM chain (no genuine DirectStep), route it through
-                    // the same byte-exact engine as the native-leg case. Paths that
-                    // need a genuine DirectStep fall through to apply_cross_currency.
-                    let require_ripple_step = account_str != destination_str;
-                    if paths_resolve_to_chain(
-                        ctx.view,
-                        ctx.tx,
-                        send_max,
-                        &ctx.tx["Amount"],
-                        require_ripple_step,
-                    ) {
-                        return apply_paths_payment(
-                            ctx,
-                            account_str,
-                            destination_str,
-                            ctx.tx["Amount"].clone(),
-                            send_max.clone(),
-                        );
-                    }
+        // Fall back to the legacy conversion handlers for unsupported Flow paths.
+        if let Some(send_max) = ctx.tx.get("SendMax")
+            && cross_assets_differ(send_max, &ctx.tx["Amount"])
+        {
+            // Every cross-asset conversion ends in a book followed by
+            // the destination issuer's DirectStep. Reject strands that
+            // rippled cannot construct before selecting the specialized
+            // single- or multi-strand executor below.
+            let destination_id = decode_account_id(destination_str)
+                .map_err(|_| TransactionResult::TemInvalidAccountId)?;
+            if terminal_direct_step_blocked(ctx.view, &destination_id, &ctx.tx["Amount"]) {
+                return Err(TransactionResult::TecPathDry);
+            }
+            if ctx.tx.get("Paths").is_none() {
+                if helpers::get_flags(ctx.tx) & rxrpl_protocol::flags::payment::TF_NO_RIPPLE_DIRECT
+                    != 0
+                {
+                    return Err(TransactionResult::TemRippleRedundant);
                 }
+                let source_id = decode_account_id(account_str)
+                    .map_err(|_| TransactionResult::TemInvalidAccountId)?;
+                if source_book_step_blocked(ctx.view, &source_id, send_max) {
+                    return Err(TransactionResult::TecPathDry);
+                }
+            }
+            // Multi-path Flow: a Payment with two or more alternative `Paths`
+            // that each resolve to a pure book/AMM boundary chain. rippled
+            // runs these through the multi-pass Flow loop, consuming any
+            // shared AMM pool in fibonacci-sized chunks clamped to the
+            // competing CLOB quality; a single full swap over-delivers. Gated
+            // narrowly (>= 2 resolvable boundary chains) so single-path
+            // cross-currency and AMM-routed payments keep their existing
+            // byte-exact single-strand engine.
+            let flow_strand_count =
+                count_flow_strands(ctx.view, ctx.tx, send_max, &ctx.tx["Amount"]);
+            let single_native_amm_strand = flow_strand_count == 1
+                && account_str == destination_str
+                && send_max.is_string()
+                && ctx.tx.get("DeliverMin").is_some()
+                && ctx
+                    .tx
+                    .get("Paths")
+                    .and_then(Value::as_array)
+                    .is_some_and(|paths| {
+                        paths.len() == 1
+                            && paths.iter().any(|path| {
+                                path.as_array()
+                                    .and_then(|steps| {
+                                        build_path_boundaries(
+                                            ctx.view,
+                                            steps,
+                                            send_max,
+                                            &ctx.tx["Amount"],
+                                            account_str,
+                                        )
+                                    })
+                                    .is_some_and(|boundaries| boundaries.len() >= 2)
+                            })
+                    })
+                && flow_strands_have_amm(ctx.view, ctx.tx, send_max, &ctx.tx["Amount"]);
+            // A self-payment from an IOU into XRP can also contain a
+            // mixed AMM/CLOB strand.  The legacy forward-only path
+            // cannot conserve two AMM intermediates before a terminal
+            // IOU->XRP book, so it reports tecPATH_DRY even though
+            // Flow's reverse/forward pass can consume the strand.
+            // Keep this gate to the mainnet shape: one explicit path,
+            // one resolved strand, IOU source, native destination.
+            let single_iou_to_native_amm_strand = flow_strand_count == 1
+                && account_str == destination_str
+                && !send_max.is_string()
+                && ctx.tx["Amount"].is_string()
+                && ctx
+                    .tx
+                    .get("Paths")
+                    .and_then(Value::as_array)
+                    .is_some_and(|paths| paths.len() == 1)
+                && flow_strands_have_amm(ctx.view, ctx.tx, send_max, &ctx.tx["Amount"]);
+            // A single explicit IOU -> IOU strand can still interleave
+            // an AMM with a resting book. Flow must choose the better
+            // quality even when the implicit direct path is permitted
+            // (105503019/TX12, 105503665/CBE4F785).
+            let single_iou_mixed_amm_strand = flow_strand_count == 1
+                && account_str == destination_str
+                && !send_max.is_string()
+                && !ctx.tx["Amount"].is_string()
+                && ctx.tx.get("DeliverMin").is_some()
+                && ctx
+                    .tx
+                    .get("Paths")
+                    .and_then(Value::as_array)
+                    .is_some_and(|paths| paths.len() == 1)
+                && flow_strands_have_amm(ctx.view, ctx.tx, send_max, &ctx.tx["Amount"]);
+            let default_book_with_amm = ctx.tx.get("Paths").is_none()
+                && flow_strands_have_amm(ctx.view, ctx.tx, send_max, &ctx.tx["Amount"]);
+            if default_book_with_amm
+                || single_native_amm_strand
+                || single_iou_to_native_amm_strand
+                || single_iou_mixed_amm_strand
+                || (flow_strand_count >= 2
+                    && flow_strands_have_amm(ctx.view, ctx.tx, send_max, &ctx.tx["Amount"]))
+            {
+                return apply_paths_payment_multi(
+                    ctx,
+                    account_str,
+                    destination_str,
+                    ctx.tx["Amount"].clone(),
+                    send_max.clone(),
+                );
+            }
+            if ctx.tx.get("Paths").is_none() {
+                return apply_conversion(
+                    ctx,
+                    account_str,
+                    destination_str,
+                    ctx.tx["Amount"].clone(),
+                    send_max.clone(),
+                );
+            }
+            // Multi-hop `Paths` with a native (XRP) source or destination
+            // leg: the legacy IOU-only back-solve below cannot represent the
+            // native leg, so route to the byte-exact book-chain crossing
+            // built on the shared Taker engine. IOU<->IOU multi-hop keeps its
+            // existing dispatch (apply_cross_currency) further down.
+            if send_max.is_string() || ctx.tx["Amount"].is_string() {
+                return apply_paths_payment(
+                    ctx,
+                    account_str,
+                    destination_str,
+                    ctx.tx["Amount"].clone(),
+                    send_max.clone(),
+                );
+            }
+            // IOU<->IOU multi-hop `Paths`: when at least one path resolves to
+            // a pure book/AMM chain (no genuine DirectStep), route it through
+            // the same byte-exact engine as the native-leg case. Paths that
+            // need a genuine DirectStep fall through to apply_cross_currency.
+            let require_ripple_step = account_str != destination_str;
+            if paths_resolve_to_chain(
+                ctx.view,
+                ctx.tx,
+                send_max,
+                &ctx.tx["Amount"],
+                require_ripple_step,
+            ) {
+                return apply_paths_payment(
+                    ctx,
+                    account_str,
+                    destination_str,
+                    ctx.tx["Amount"].clone(),
+                    send_max.clone(),
+                );
             }
         }
 
@@ -1228,50 +1160,6 @@ fn apply_iou(
     Ok(TransactionResult::TesSuccess)
 }
 
-/// Apply a same-currency payment where the source issues `SendMax` and the
-/// destination issues `Amount`. This is a direct ripple across their shared
-/// trust line: the source creates its obligation to the destination, with no
-/// order-book liquidity or source holder balance required.
-fn apply_issuer_to_issuer(
-    ctx: &mut ApplyContext<'_>,
-    source: &str,
-    destination: &str,
-    currency: &str,
-    value: &str,
-    send_max: &str,
-) -> Result<TransactionResult, TransactionResult> {
-    let value_amount =
-        IOUAmount::from_decimal_string(value).map_err(|_| TransactionResult::TemBadAmount)?;
-    let send_max_amount =
-        IOUAmount::from_decimal_string(send_max).map_err(|_| TransactionResult::TemBadAmount)?;
-    if value_amount > send_max_amount {
-        return Err(TransactionResult::TecPathPartial);
-    }
-
-    let source_id =
-        decode_account_id(source).map_err(|_| TransactionResult::TemInvalidAccountId)?;
-    let destination_id =
-        decode_account_id(destination).map_err(|_| TransactionResult::TemInvalidAccountId)?;
-    let line_key = keylet::trust_line(
-        &source_id,
-        &destination_id,
-        &helpers::currency_to_bytes(currency),
-    );
-    let line_bytes = ctx
-        .view
-        .read(&line_key)
-        .ok_or(TransactionResult::TecPathDry)?;
-    let mut line: Value =
-        serde_json::from_slice(&line_bytes).map_err(|_| TransactionResult::TefInternal)?;
-    let new_value = compute_new_iou_balance(&line, value, &source_id, &destination_id)?;
-    line["Balance"]["value"] = Value::String(new_value);
-    let data = serde_json::to_vec(&line).map_err(|_| TransactionResult::TefInternal)?;
-    ctx.view
-        .update(line_key, data)
-        .map_err(|_| TransactionResult::TefInternal)?;
-    Ok(TransactionResult::TesSuccess)
-}
-
 /// Compute the new RippleState Balance.value after an issuer mint.
 ///
 /// RippleState Balance is stored from the low-account perspective.
@@ -1386,8 +1274,7 @@ fn asset_of(v: &serde_json::Value) -> (String, String) {
     (cur.to_string(), iss.to_string())
 }
 
-/// True when two Amount values name different assets (the payment must cross a
-/// book to convert one into the other).
+/// True when two Amount values name different assets.
 fn cross_assets_differ(a: &serde_json::Value, b: &serde_json::Value) -> bool {
     asset_of(a) != asset_of(b)
 }

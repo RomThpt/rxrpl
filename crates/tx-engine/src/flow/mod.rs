@@ -270,6 +270,18 @@ pub(crate) fn check_default_path(ctx: &ApplyContext<'_>) -> FlowResult<()> {
 pub(crate) fn supports(tx: &Value, rules: &rxrpl_amendment::Rules) -> bool {
     use rxrpl_amendment::feature::feature_id;
 
+    let has_paths = tx["Paths"]
+        .as_array()
+        .is_some_and(|paths| !paths.is_empty());
+    let issues = (Issue::parse(&tx["SendMax"]), Issue::parse(&tx["Amount"]));
+    // PaySteps implies issuer accounts as direct steps. The default IOU
+    // strand only inserts a book when the currency changes.
+    if !has_paths
+        && matches!(issues, (Ok(input), Ok(output)) if !input.native() && input.currency == output.currency)
+    {
+        return true;
+    }
+
     // Pre-UniversalNumber ledgers use a different STAmount canonicalization
     // policy. Early AMM ledgers also use different pool rounding and sizing.
     // MPT endpoints and permissioned books have separate settlement rules.
@@ -277,11 +289,9 @@ pub(crate) fn supports(tx: &Value, rules: &rxrpl_amendment::Rules) -> bool {
         && (!rules.enabled(&feature_id("AMM"))
             || (rules.enabled(&feature_id("fixAMMv1_1"))
                 && rules.enabled(&feature_id("fixAMMOverflowOffer"))))
-        && (tx["Paths"]
-            .as_array()
-            .is_some_and(|paths| !paths.is_empty())
+        && (has_paths
             || matches!(
-                (Issue::parse(&tx["SendMax"]), Issue::parse(&tx["Amount"])),
+                issues,
                 (Ok(input), Ok(output)) if input.currency != output.currency
             ))
         && tx.get("DomainID").is_none()

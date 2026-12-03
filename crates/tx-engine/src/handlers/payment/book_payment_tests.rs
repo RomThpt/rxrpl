@@ -349,6 +349,102 @@ fn assert_restricted_payment(sequence: u32) {
     assert_eq!(metadata, fixture["meta"]);
 }
 
+fn endpoint_issuer_fixture(sequence: u32) -> Value {
+    let fixtures: Value =
+        serde_json::from_str(include_str!("endpoint_issuer_fixtures.json")).unwrap();
+    fixtures[sequence.to_string()].clone()
+}
+
+fn assert_endpoint_issuer_payment(
+    fixture: &Value,
+    sequence: u32,
+    modify_tx: impl FnOnce(&mut Value),
+) {
+    let (result, metadata) = run_book_payment(fixture, sequence, modify_tx);
+    assert_eq!(result, TransactionResult::TesSuccess);
+    let mut oracle = fixture["meta"].clone();
+    oracle.as_object_mut().unwrap().remove("TransactionIndex");
+    oracle["TransactionResult"] = result.code().into();
+    assert_eq!(metadata.unwrap(), oracle);
+}
+
+#[test]
+fn ledger_105514620_self_issued_send_max_uses_sender_holdings() {
+    assert_endpoint_issuer_payment(&endpoint_issuer_fixture(105514620), 105514620, |_| {});
+}
+
+#[test]
+fn ledger_105519262_self_issued_send_max_uses_sender_holdings() {
+    assert_endpoint_issuer_payment(&endpoint_issuer_fixture(105519262), 105519262, |_| {});
+}
+
+#[test]
+fn destination_issuer_alias_uses_the_send_max_issuer() {
+    let fixture = endpoint_issuer_fixture(105514620);
+    assert_endpoint_issuer_payment(&fixture, 105514620, |tx| {
+        tx["SendMax"]["issuer"] = tx["Amount"]["issuer"].clone();
+        tx["Amount"]["issuer"] = tx["Destination"].clone();
+    });
+}
+
+#[test]
+fn self_issued_send_max_covers_the_intermediary_transfer_fee() {
+    let mut fixture = endpoint_issuer_fixture(105514620);
+    fixture["transfer_rate"] = 1_010_000_000u32.into();
+    fixture["meta"]["AffectedNodes"][2]["ModifiedNode"]["FinalFields"]["Balance"]["value"] =
+        "259.2581161289".into();
+    assert_endpoint_issuer_payment(&fixture, 105514620, |_| {});
+
+    let (result, metadata) = run_book_payment(&fixture, 105514620, |tx| {
+        tx["SendMax"]["value"] = "2030".into();
+    });
+    assert_eq!(result, TransactionResult::TecPathPartial);
+    assert_eq!(
+        metadata.unwrap()["AffectedNodes"],
+        serde_json::json!([fixture["meta"]["AffectedNodes"][1]])
+    );
+}
+
+#[test]
+fn self_issued_send_max_respects_destination_capacity() {
+    let mut fixture = endpoint_issuer_fixture(105514620);
+    for (limit, expected) in [
+        ("45000", TransactionResult::TecPathPartial),
+        ("43063", TransactionResult::TecPathDry),
+    ] {
+        fixture["meta"]["AffectedNodes"][0]["ModifiedNode"]["FinalFields"]["LowLimit"]["value"] =
+            limit.into();
+        let (result, metadata) = run_book_payment(&fixture, 105514620, |_| {});
+        assert_eq!(result, expected);
+        assert_eq!(
+            metadata.unwrap()["AffectedNodes"],
+            serde_json::json!([fixture["meta"]["AffectedNodes"][1]])
+        );
+    }
+}
+
+#[test]
+fn self_issued_send_max_respects_disabled_default_path() {
+    use rxrpl_protocol::flags::payment::TF_NO_RIPPLE_DIRECT;
+
+    let fixture = endpoint_issuer_fixture(105514620);
+    let (result, metadata) = run_book_payment(&fixture, 105514620, |tx| {
+        tx["Flags"] = TF_NO_RIPPLE_DIRECT.into();
+    });
+    assert_eq!(result, TransactionResult::TemRippleRedundant);
+    assert!(metadata.is_none());
+}
+
+#[test]
+fn same_currency_self_payment_without_paths_is_redundant() {
+    let fixture = endpoint_issuer_fixture(105514620);
+    let (result, metadata) = run_book_payment(&fixture, 105514620, |tx| {
+        tx["Destination"] = tx["Account"].clone();
+    });
+    assert_eq!(result, TransactionResult::TemRedundant);
+    assert!(metadata.is_none());
+}
+
 #[test]
 fn ledger_105510157_default_direct_payment_respects_no_ripple() {
     assert_restricted_payment(105510157);
