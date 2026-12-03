@@ -1,12 +1,13 @@
-use rxrpl_amount::number::Number;
+use rxrpl_amount::{IOUAmount, number::Number};
 use rxrpl_codec::address::classic::decode_account_id;
 use rxrpl_primitives::AccountId;
 use rxrpl_protocol::{TransactionResult, keylet};
 use serde_json::Value;
 
-use crate::amm_helpers;
+use crate::amm_helpers::{self, AmmIou};
 use crate::helpers;
 use crate::transactor::{ApplyContext, PreclaimContext, PreflightContext, Transactor};
+use crate::view::read_view::ReadView;
 
 const MAX_VOTE_SLOTS: usize = 8;
 const VOTE_WEIGHT_SCALE_FACTOR: i64 = 100_000;
@@ -36,11 +37,25 @@ impl Transactor for AMMVoteTransactor {
 
     fn preclaim(&self, ctx: &PreclaimContext<'_>) -> Result<(), TransactionResult> {
         let account_str = helpers::get_account(ctx.tx)?;
-        helpers::read_account_by_address(ctx.view, account_str)?;
+        let account_id =
+            decode_account_id(account_str).map_err(|_| TransactionResult::TemInvalidAccountId)?;
+        if !ctx.view.exists(&keylet::account(&account_id)) {
+            return Err(TransactionResult::TerNoAccount);
+        }
 
         let amm_key = amm_helpers::compute_amm_key_from_tx(ctx.tx)?;
-        amm_helpers::read_amm(ctx.view, &amm_key)?;
+        let amm = amm_helpers::read_amm(ctx.view, &amm_key).map_err(|result| match result {
+            TransactionResult::TecNoEntry => TransactionResult::TerNoAmm,
+            _ => result,
+        })?;
+        if outstanding_lp_tokens(&amm)?.is_zero() {
+            return Err(TransactionResult::TecAmmEmpty);
+        }
 
+        let lp_issue = lp_issue(ctx.view, &amm)?;
+        if lp_holds(ctx.view, &account_id, &lp_issue).is_zero() {
+            return Err(TransactionResult::TecAmmInvalidTokens);
+        }
         Ok(())
     }
 
@@ -55,24 +70,13 @@ impl Transactor for AMMVoteTransactor {
 
         let amm_key = amm_helpers::compute_amm_key_from_tx(ctx.tx)?;
         let mut amm = amm_helpers::read_amm(ctx.view, &amm_key)?;
-
-        let amm_account = decode_account_id(
-            amm["Account"]
-                .as_str()
-                .ok_or(TransactionResult::TefInternal)?,
-        )
-        .map_err(|_| TransactionResult::TefInternal)?;
-        let lp_currency = lp_currency_bytes(&amm)?;
+        let lp_issue = lp_issue(ctx.view, &amm)?;
 
         // T = total outstanding LP tokens (LPTokenBalance), as a Number.
-        let lpt_balance = Number::from_iou(&amm_helpers::parse_iou_value(
-            amm["LPTokenBalance"]["value"]
-                .as_str()
-                .ok_or(TransactionResult::TefInternal)?,
-        ));
+        let lpt_balance = Number::from_iou(&outstanding_lp_tokens(&amm)?);
 
         // The voter's own LP holding (lpTokensNew) and trading fee.
-        let lp_new = lp_holds(ctx.view, &account_id, &amm_account, &lp_currency);
+        let lp_new = lp_holds(ctx.view, &account_id, &lp_issue);
 
         let existing = amm
             .get("VoteSlots")
@@ -95,7 +99,7 @@ impl Transactor for AMMVoteTransactor {
             let entry_acct =
                 decode_account_id(entry_acct_str).map_err(|_| TransactionResult::TefInternal)?;
 
-            let mut lp = lp_holds(ctx.view, &entry_acct, &amm_account, &lp_currency);
+            let mut lp = lp_holds(ctx.view, &entry_acct, &lp_issue);
             if lp.is_zero() {
                 // No longer a liquidity provider: drop the entry.
                 continue;
@@ -200,14 +204,13 @@ impl Transactor for AMMVoteTransactor {
 }
 
 /// `ammLPHolds`: the account's LP-token trust-line balance against the AMM
-/// pseudo-account (issuer), in the holder's own perspective.
-fn lp_holds(
-    view: &dyn crate::view::read_view::ReadView,
-    account: &AccountId,
-    amm_account: &AccountId,
-    lp_currency: &[u8; 20],
-) -> Number {
-    amm_helpers::iou_holding_number(view, account, amm_account, lp_currency)
+/// pseudo-account (issuer), in the holder's own perspective. Freeze checks
+/// apply to the LP token issue itself.
+fn lp_holds(view: &dyn ReadView, account: &AccountId, issue: &AmmIou) -> Number {
+    if issue.globally_frozen() || issue.individually_frozen(view, account) {
+        return Number::ZERO;
+    }
+    amm_helpers::iou_holding_number(view, account, &issue.issuer, &issue.currency)
 }
 
 /// `int64(Number(lp) * kVoteWeightScaleFactor / T)`, truncated, as a u32.
@@ -233,36 +236,237 @@ fn lp_lt(a: &Number, b: &Number) -> bool {
     !a.sub(b).is_zero() && a.sub(b).negative()
 }
 
-fn lp_currency_bytes(amm: &Value) -> Result<[u8; 20], TransactionResult> {
-    let hex_str = amm["LPTokenBalance"]["currency"]
+fn outstanding_lp_tokens(amm: &Value) -> Result<IOUAmount, TransactionResult> {
+    let value = amm["LPTokenBalance"]["value"]
         .as_str()
         .ok_or(TransactionResult::TefInternal)?;
-    hex::decode(hex_str)
-        .ok()
-        .and_then(|b| b.try_into().ok())
-        .ok_or(TransactionResult::TefInternal)
+    IOUAmount::from_decimal_string(value).map_err(|_| TransactionResult::TefInternal)
+}
+
+fn lp_issue(view: &dyn ReadView, amm: &Value) -> Result<AmmIou, TransactionResult> {
+    let account = amm["Account"]
+        .as_str()
+        .ok_or(TransactionResult::TefInternal)?;
+    let issuer = decode_account_id(account).map_err(|_| TransactionResult::TefInternal)?;
+    let currency = amm_helpers::lp_currency_from_assets(&amm["Asset"], &amm["Asset2"])?;
+    Ok(AmmIou::new(view, issuer, currency))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::TxEngine;
     use crate::fees::FeeSettings;
+    use crate::registry::TransactorRegistry;
     use crate::transactor::{ApplyContext, PreflightContext};
     use crate::view::ledger_view::LedgerView;
-    use crate::view::read_view::ReadView;
     use crate::view::sandbox::Sandbox;
     use rxrpl_amendment::Rules;
-    use rxrpl_ledger::Ledger;
+    use rxrpl_amendment::feature::feature_id;
+    use rxrpl_ledger::{Ledger, sle_codec::decode_state};
+    use rxrpl_protocol::TransactionType;
+    use rxrpl_protocol::flags::account_root::LSF_GLOBAL_FREEZE;
 
     const ALICE: &str = "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh";
     const BOB: &str = "rDTXLQ7ZKZVKz33zJbHjgVShjsBnqMBhmN";
     const AMM: &str = "rNhA7WUtVEbZz6xVAPgESEQRUfYCHqGWPg";
 
+    #[test]
+    fn ledger_105526473_vote_without_lp_tokens_claims_only_fee_and_sequence() {
+        let fixture: Value =
+            serde_json::from_str(include_str!("ledger_105526473_amm_vote.json")).unwrap();
+        let tx = &fixture["tx"];
+        let oracle = &fixture["oracle_meta"];
+        let voter_node = &oracle["AffectedNodes"][0]["ModifiedNode"];
+        let amm_node = &fixture["amm_node"];
+        let voter = decode_account_id(tx["Account"].as_str().unwrap()).unwrap();
+        let voter_key = keylet::account(&voter);
+        let amm_key = amm_helpers::compute_amm_key_from_tx(tx).unwrap();
+        let lp_currency =
+            amm_helpers::lp_currency_from_assets(&tx["Asset"], &tx["Asset2"]).unwrap();
+        assert_eq!(
+            hex::encode_upper(lp_currency),
+            amm_node["FinalFields"]["LPTokenBalance"]["currency"]
+                .as_str()
+                .unwrap()
+        );
+        let mut ledger = Ledger::genesis();
+        ledger.header.sequence = fixture["ledger"].as_u64().unwrap() as u32;
+
+        // The divergent AMM node supplies the pre-state of the pool. The
+        // oracle lists only the voter's AccountRoot as affected.
+        for (key, node) in [(voter_key, voter_node), (amm_key, amm_node)] {
+            assert_eq!(key.to_string(), node["LedgerIndex"].as_str().unwrap());
+            let mut before = node["FinalFields"].clone();
+            before
+                .as_object_mut()
+                .unwrap()
+                .extend(node["PreviousFields"].as_object().unwrap().clone());
+            for field in ["LedgerEntryType", "PreviousTxnID", "PreviousTxnLgrSeq"] {
+                before[field] = node[field].clone();
+            }
+            ledger
+                .put_state(key, rxrpl_codec::binary::encode(&before).unwrap())
+                .unwrap();
+        }
+        let amm_before = ledger.get_state(&amm_key).unwrap().to_vec();
+        let drops_before = ledger.header.drops;
+
+        let mut registry = TransactorRegistry::new();
+        registry.register(TransactionType::AMMVote, AMMVoteTransactor);
+        let engine = TxEngine::new(registry);
+        let rules =
+            Rules::from_enabled([feature_id("AMM"), feature_id("fixFrozenLPTokenTransfer")]);
+        let result = engine
+            .apply(
+                tx,
+                &mut ledger,
+                &rules,
+                &FeeSettings {
+                    base_fee: 10,
+                    reserve_base: 1_000_000,
+                    reserve_increment: 200_000,
+                },
+            )
+            .unwrap();
+        assert_eq!(result, TransactionResult::TecAmmInvalidTokens);
+
+        let txid = fixture["txid"].as_str().unwrap().parse().unwrap();
+        let (_, meta) =
+            rxrpl_codec::binary::decode_tx_leaf(ledger.tx_map.get(&txid).unwrap()).unwrap();
+        assert_eq!(result.as_str(), oracle["TransactionResult"]);
+        assert_eq!(meta["TransactionResult"], 165);
+        assert_eq!(meta["AffectedNodes"], oracle["AffectedNodes"]);
+
+        let mut voter_after = voter_node["FinalFields"].clone();
+        voter_after["LedgerEntryType"] = voter_node["LedgerEntryType"].clone();
+        voter_after["PreviousTxnID"] = fixture["txid"].clone();
+        voter_after["PreviousTxnLgrSeq"] = fixture["ledger"].clone();
+        assert_eq!(
+            decode_state(ledger.get_state(&voter_key).unwrap()).unwrap(),
+            voter_after
+        );
+        assert_eq!(ledger.get_state(&amm_key).unwrap(), amm_before);
+        ledger.close(0, 0).unwrap();
+        assert_eq!(ledger.header.drops, drops_before - 12);
+    }
+
+    fn preclaim_vote(ledger: &Ledger, tx: &Value, rules: &Rules) -> Result<(), TransactionResult> {
+        AMMVoteTransactor.preclaim(&PreclaimContext {
+            tx,
+            view: &LedgerView::new(ledger),
+            rules,
+        })
+    }
+
+    fn vote_tx(account: &str) -> Value {
+        serde_json::json!({
+            "TransactionType": "AMMVote", "Account": account,
+            "Asset": "XRP", "Asset2": {"currency": "USD", "issuer": BOB},
+            "TradingFee": 300, "Fee": "12", "Sequence": 1,
+        })
+    }
+
+    #[test]
+    fn preclaim_checks_pool_existence_and_supply_before_voter_balance() {
+        let mut ledger = setup_with_amm();
+        let tx = vote_tx(BOB);
+        let rules = Rules::from_enabled([feature_id("AMM")]);
+        let amm_key = amm_helpers::compute_amm_key_from_tx(&tx).unwrap();
+        let mut amm = decode_state(ledger.get_state(&amm_key).unwrap()).unwrap();
+
+        amm["LPTokenBalance"]["value"] = serde_json::json!("0");
+        ledger
+            .put_state(amm_key, serde_json::to_vec(&amm).unwrap())
+            .unwrap();
+        assert_eq!(
+            preclaim_vote(&ledger, &tx, &rules),
+            Err(TransactionResult::TecAmmEmpty)
+        );
+
+        ledger.delete_state(&amm_key).unwrap();
+        assert_eq!(
+            preclaim_vote(&ledger, &tx, &rules),
+            Err(TransactionResult::TerNoAmm)
+        );
+    }
+
+    #[test]
+    fn preclaim_requires_nonzero_unfrozen_lp_tokens() {
+        let mut ledger = setup_with_amm();
+        let tx = vote_tx(BOB);
+        let rules = Rules::from_enabled([feature_id("AMM")]);
+
+        for value in [None, Some("0")] {
+            if let Some(value) = value {
+                seed_lp_line(&mut ledger, BOB, value);
+            }
+            assert_eq!(
+                preclaim_vote(&ledger, &tx, &rules),
+                Err(TransactionResult::TecAmmInvalidTokens)
+            );
+        }
+
+        seed_lp_line(&mut ledger, BOB, "0.00000000001");
+        assert_eq!(preclaim_vote(&ledger, &tx, &rules), Ok(()));
+
+        let voter = decode_account_id(BOB).unwrap();
+        let issuer = decode_account_id(AMM).unwrap();
+        let line_key = keylet::trust_line(&voter, &issuer, &lp_cur());
+        let mut line = decode_state(ledger.get_state(&line_key).unwrap()).unwrap();
+        let issuer_freeze = 0x0040_0000u32 << u32::from(issuer > voter);
+        let holder_freeze = 0x0040_0000u32 << u32::from(voter > issuer);
+        line["Flags"] = Value::from(holder_freeze);
+        ledger
+            .put_state(line_key, serde_json::to_vec(&line).unwrap())
+            .unwrap();
+        assert_eq!(preclaim_vote(&ledger, &tx, &rules), Ok(()));
+
+        line["Flags"] = Value::from(issuer_freeze);
+        ledger
+            .put_state(line_key, serde_json::to_vec(&line).unwrap())
+            .unwrap();
+        assert_eq!(
+            preclaim_vote(&ledger, &tx, &rules),
+            Err(TransactionResult::TecAmmInvalidTokens)
+        );
+    }
+
+    #[test]
+    fn preclaim_only_checks_global_freeze_of_lp_issuer() {
+        let mut ledger = setup_with_amm();
+        let tx = vote_tx(ALICE);
+        let rules =
+            Rules::from_enabled([feature_id("AMM"), feature_id("fixFrozenLPTokenTransfer")]);
+        seed_lp_line(&mut ledger, ALICE, "1");
+
+        let underlying_key = keylet::account(&decode_account_id(BOB).unwrap());
+        let mut underlying = decode_state(ledger.get_state(&underlying_key).unwrap()).unwrap();
+        underlying["Flags"] = Value::from(LSF_GLOBAL_FREEZE);
+        ledger
+            .put_state(underlying_key, serde_json::to_vec(&underlying).unwrap())
+            .unwrap();
+        assert_eq!(preclaim_vote(&ledger, &tx, &rules), Ok(()));
+
+        let lp_issuer_key = keylet::account(&decode_account_id(AMM).unwrap());
+        let lp_issuer = serde_json::json!({
+            "LedgerEntryType": "AccountRoot", "Account": AMM, "Flags": LSF_GLOBAL_FREEZE,
+        });
+        ledger
+            .put_state(lp_issuer_key, serde_json::to_vec(&lp_issuer).unwrap())
+            .unwrap();
+        assert_eq!(
+            preclaim_vote(&ledger, &tx, &rules),
+            Err(TransactionResult::TecAmmInvalidTokens)
+        );
+    }
+
     fn lp_cur() -> [u8; 20] {
-        let mut c = [0u8; 20];
-        c[0] = 0x03;
-        c[1] = 0xAB;
-        c
+        amm_helpers::lp_currency_from_assets(
+            &serde_json::json!("XRP"),
+            &serde_json::json!({"currency": "USD", "issuer": BOB}),
+        )
+        .unwrap()
     }
 
     fn seed_lp_line(ledger: &mut Ledger, holder: &str, value: &str) {

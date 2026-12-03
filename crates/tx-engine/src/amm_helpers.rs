@@ -877,12 +877,15 @@ impl AmmIou {
         if currency == [0; 20] {
             return Ok(None);
         }
-        let issuer = AccountId::from(issuer);
-        Ok(Some(Self {
+        Ok(Some(Self::new(view, AccountId::from(issuer), currency)))
+    }
+
+    pub(crate) fn new(view: &dyn ReadView, issuer: AccountId, currency: [u8; 20]) -> Self {
+        Self {
             issuer,
             currency,
             issuer_flags: amm_entry_flags(view, &keylet::account(&issuer)).unwrap_or_default(),
-        }))
+        }
     }
 
     fn line_flags(&self, view: &dyn ReadView, holder: &AccountId) -> Option<u32> {
