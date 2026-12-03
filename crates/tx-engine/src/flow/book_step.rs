@@ -467,7 +467,12 @@ impl Book {
             }
             band = Some(offer_quality);
             let owner = offer.owner();
-            if !authorized(context.all_funds, owner, self.input) {
+            let auth_view = if sb.rules.enabled(&feature_id("MPTokensV2")) {
+                &*sb
+            } else {
+                context.all_funds
+            };
+            if !authorized(auth_view, owner, self.input) {
                 if let Offer::Clob { key, .. } = offer {
                     context.removable.insert(key);
                     sb.reap(key)?;
@@ -756,11 +761,27 @@ fn line_flags(sb: &PaymentSandbox<'_>, owner: AccountId, issue: Issue) -> u32 {
 }
 
 fn authorized(sb: &PaymentSandbox<'_>, owner: AccountId, issue: Issue) -> bool {
-    issue.native()
+    if issue.native()
         || owner == issue.issuer
         || account(&sb.view, &issue.issuer)
             .is_none_or(|root| helpers::get_flags(&root) & LSF_REQUIRE_AUTH == 0)
-        || line_flags(sb, owner, issue) & side_flag(issue.issuer, owner, LOW_AUTH) != 0
+    {
+        return true;
+    }
+
+    let Some(line) = entry(
+        &sb.view,
+        &keylet::trust_line(&owner, &issue.issuer, &issue.currency),
+    ) else {
+        return false;
+    };
+    helpers::get_flags(&line) & side_flag(issue.issuer, owner, LOW_AUTH) != 0
+        || sb.rules.enabled(&feature_id("fixCleanup3_4_0"))
+            && account(&sb.view, &owner).is_some_and(|root| {
+                ["AMMID", "VaultID", "LoanBrokerID"]
+                    .iter()
+                    .any(|field| root.get(field).is_some())
+            })
 }
 
 fn frozen(sb: &PaymentSandbox<'_>, owner: AccountId, issue: Issue) -> FlowResult<bool> {
@@ -784,7 +805,9 @@ fn funds(
     if owner == issue.issuer {
         return Ok(offer_output);
     }
-    if !authorized(sb, owner, issue) || frozen(sb, owner, issue)? {
+    // OfferStream uses accountHolds for IOU output funds. BookStep checks
+    // authorization separately for the asset the offer owner receives.
+    if frozen(sb, owner, issue)? {
         return Ok(zero(issue));
     }
     Ok(Amount::Iou(

@@ -653,21 +653,19 @@ impl Payment {
             active = next;
         }
         let delivered = sum(outs, zero(self.output))?;
+        if delivered.is_zero() {
+            return Err(Ter::TecPathDry);
+        }
         if cmp(delivered, self.requested).is_gt() {
             return Err(Ter::TefException);
         }
-        if delivered != self.requested {
-            if !self.partial
+        if delivered != self.requested
+            && (!self.partial
                 || self
                     .minimum
-                    .is_some_and(|minimum| cmp(delivered, minimum).is_lt())
-                    && positive(delivered)
-            {
-                return Err(Ter::TecPathPartial);
-            }
-            if delivered.is_zero() {
-                return Err(Ter::TecPathDry);
-            }
+                    .is_some_and(|minimum| cmp(delivered, minimum).is_lt()))
+        {
+            return Err(Ter::TecPathPartial);
         }
         Ok(delivered)
     }
@@ -709,7 +707,12 @@ pub(super) fn preflight(tx: &Value) -> FlowResult<()> {
 pub(super) fn apply(ctx: &mut ApplyContext<'_>) -> FlowResult<Ter> {
     let _scale = crate::amm_helpers::amm_number_scale_guard(ctx.rules);
     let payment = Payment::read(ctx.tx, ctx.rules.enabled(&feature_id("fixUniversalNumber")))?;
-    let paths = ctx.tx["Paths"].as_array().ok_or(Ter::TemBadPath)?;
+    let paths = ctx
+        .tx
+        .get("Paths")
+        .map(|paths| paths.as_array().map(Vec::as_slice).ok_or(Ter::TemBadPath))
+        .transpose()?
+        .unwrap_or_default();
     let mut sb = PaymentSandbox::new(ctx);
     if !sb.view.exists(&keylet::account(&payment.destination)) {
         if !payment.output.native() {
@@ -731,13 +734,7 @@ pub(super) fn apply(ctx: &mut ApplyContext<'_>) -> FlowResult<Ter> {
         paths,
         payment.default_path,
     )
-    .map_err(|error| {
-        if error.is_retryable() {
-            Ter::TecPathDry
-        } else {
-            error
-        }
-    })?;
+    .map_err(super::pay_steps::payment_error)?;
     let delivered = payment.execute(&mut sb, strands)?;
     let changes = sb.into_changes().0;
     apply_changes(ctx.view, changes)?;

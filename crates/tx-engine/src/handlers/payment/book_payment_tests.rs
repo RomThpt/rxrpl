@@ -337,6 +337,52 @@ fn assert_book_payment(sequence: u32) {
     }
 }
 
+fn assert_restricted_payment(sequence: u32) {
+    let fixtures: Value =
+        serde_json::from_str(include_str!("restricted_payment_fixtures.json")).unwrap();
+    let fixture = &fixtures[sequence.to_string()];
+    let (result, metadata) = run_book_payment(fixture, sequence, |_| {});
+    assert_eq!(result, TransactionResult::TecPathDry);
+    let mut metadata = metadata.unwrap();
+    assert_eq!(metadata["TransactionResult"], result.code());
+    metadata["TransactionResult"] = result.to_string().into();
+    assert_eq!(metadata, fixture["meta"]);
+}
+
+#[test]
+fn ledger_105510157_default_direct_payment_respects_no_ripple() {
+    assert_restricted_payment(105510157);
+}
+
+#[test]
+fn ledger_105510972_default_direct_payment_respects_no_ripple() {
+    assert_restricted_payment(105510972);
+}
+
+#[test]
+fn ledger_105513058_default_book_requires_source_line_before_amm() {
+    // The failed OfferCreate at index 39 confirms that the holder had no
+    // XMN trust line. Its line in the divergent replay was created by that offer.
+    assert_restricted_payment(105513058);
+}
+
+#[test]
+fn ledger_105513138_default_book_with_missing_source_line_is_dry() {
+    assert_restricted_payment(105513138);
+}
+
+#[test]
+fn ledger_105517450_default_book_rejects_issuer_frozen_source() {
+    // TrustSet at index 4 froze the line before the payment at index 78.
+    assert_restricted_payment(105517450);
+}
+
+#[test]
+fn ledger_105518025_frozen_source_is_dry_with_deliver_min() {
+    // The issuer froze the source line in ledger 105518003.
+    assert_restricted_payment(105518025);
+}
+
 #[test]
 fn ledger_105504854_book_payment() {
     assert_book_payment(105504854);
