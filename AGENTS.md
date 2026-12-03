@@ -61,6 +61,12 @@ SLE as hex) or `KEY -` (absent) line per request, in any order. The worker
 continues only when the repaired account hash matches the oracle. Divergent
 rows include `resynced` or `resync_error`, and the survey summary counts
 successful repairs in `resynced`. Survey mode conflicts with `--output-state`.
+Repaired rows also include `state_diff`, with up to 200 keys in state-key
+order. Entries contain the `ledger_entry_type`, status (`missing`, `extra`,
+or `different`), and uppercase SLE hex in `our_sle` and `mainnet_sle` (`null`
+for an absent object). `state_diff_truncated: true` marks an exceeded cap.
+`state_diff_complete` checks that applying the listed changes reproduces the
+oracle account hash.
 
 When canonical replay diverges, the worker can infer ordering salt bits from
 the oracle's `TransactionIndex` and retry canonical multi-pass replay. Live

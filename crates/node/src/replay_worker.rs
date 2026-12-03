@@ -17,9 +17,11 @@ use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-use rxrpl_ledger::{Ledger, LedgerHeader};
+use rxrpl_ledger::{Ledger, LedgerHeader, sle_codec};
 use rxrpl_primitives::Hash256;
-use rxrpl_shamap::{SHAMap, SHAMapError, SortedAccountStateBuilder, transaction_set_root};
+use rxrpl_shamap::{
+    DiffEntry, SHAMap, SHAMapError, SortedAccountStateBuilder, transaction_set_root,
+};
 
 use crate::canonical_tx_set::decode_account_and_seq;
 use crate::play_forward::{
@@ -32,6 +34,7 @@ const MAGIC: &[u8; 4] = b"XSCP";
 const VERSION: u8 = 1;
 const KIND_STATE: u8 = 1;
 const KIND_LEDGER: u8 = 2;
+const STATE_DIFF_LIMIT: usize = 200;
 
 /// A decoded checkpoint `STATE` pack: the full mainnet state at `checkpoint_seq`.
 #[derive(Debug)]
@@ -67,6 +70,31 @@ pub struct TxReport {
     pub meta_blob: Vec<u8>,
 }
 
+#[derive(Debug)]
+pub struct StateDiff {
+    pub entries: Vec<StateDiffEntry>,
+    /// Applying the reported entries to our state reproduces the oracle root.
+    pub complete: bool,
+    pub truncated: bool,
+}
+
+#[derive(Debug, serde::Serialize)]
+pub struct StateDiffEntry {
+    pub key: Hash256,
+    pub ledger_entry_type: Option<serde_json::Value>,
+    pub status: StateDiffStatus,
+    pub our_sle: Option<String>,
+    pub mainnet_sle: Option<String>,
+}
+
+#[derive(Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StateDiffStatus {
+    Missing,
+    Extra,
+    Different,
+}
+
 /// Per-ledger replay result: the three hashes computed vs the mainnet header.
 pub struct LedgerReport {
     pub seq: u64,
@@ -91,6 +119,8 @@ pub struct LedgerReport {
     pub txs: Vec<TxReport>,
     /// Result of a survey repair, if one was attempted.
     pub resync: Option<Result<(), String>>,
+    /// State comparison after a successful survey repair.
+    pub state_diff: Option<StateDiff>,
 }
 
 /// Aggregate result emitted after the final audited ledger (or an early stop).
@@ -882,6 +912,7 @@ where
             expected_drops: hdr.drops,
             txs,
             resync: None,
+            state_diff: None,
         };
 
         summary.processed += 1;
@@ -898,11 +929,12 @@ where
         let carried = if let Some(command) = options.resync_cmd
             && (must_stop || !report.tx_hash_match || !report.ledger_hash_match)
         {
-            drop(outcome.ledger);
+            let computed = outcome.ledger;
             match resync_ledger(&parent, &hdr, rec, command) {
                 Ok(repaired) => {
                     summary.resynced += 1;
                     report.resync = Some(Ok(()));
+                    report.state_diff = Some(diff_repaired_state(&computed, &repaired));
                     Some(repaired)
                 }
                 Err(error) => {
@@ -1058,6 +1090,69 @@ fn resync_ledger(
     // The survey only rebuilt state. Carry the oracle's closed header forward.
     repaired.header.clone_from(header);
     Ok(repaired)
+}
+
+fn diff_repaired_state(ours: &Ledger, mainnet: &Ledger) -> StateDiff {
+    // Both maps are closed children of the same parent. The Merkle walk skips
+    // equal subtrees, including keys outside either child's changes.
+    let mut keys: Vec<_> = ours
+        .state_map
+        .find_difference(&mainnet.state_map)
+        .into_iter()
+        .map(|entry| match entry {
+            DiffEntry::Added { key } | DiffEntry::Removed { key } | DiffEntry::Modified { key } => {
+                key
+            }
+        })
+        .collect();
+    keys.sort_unstable();
+    keys.dedup();
+
+    let mut patched = ours.state_map.mutable_copy();
+    let mut entries = Vec::new();
+    let mut truncated = false;
+    let mut applied = true;
+    let entry_type = |data: &[u8]| {
+        sle_codec::decode_state(data)
+            .ok()?
+            .as_object_mut()?
+            .remove("LedgerEntryType")
+    };
+    for key in keys {
+        let our_sle = ours.get_state(&key);
+        let mainnet_sle = mainnet.get_state(&key);
+        // A branch split can report the same surviving leaf on both sides.
+        if our_sle == mainnet_sle {
+            continue;
+        }
+        if entries.len() == STATE_DIFF_LIMIT {
+            truncated = true;
+            break;
+        }
+        let status = match (our_sle, mainnet_sle) {
+            (None, _) => StateDiffStatus::Missing,
+            (_, None) => StateDiffStatus::Extra,
+            (Some(_), Some(_)) => StateDiffStatus::Different,
+        };
+        applied &= match mainnet_sle {
+            Some(data) => patched.put(key, data.to_vec()).is_ok(),
+            None => patched.delete(&key).is_ok(),
+        };
+        entries.push(StateDiffEntry {
+            key,
+            ledger_entry_type: mainnet_sle
+                .and_then(entry_type)
+                .or_else(|| our_sle.and_then(entry_type)),
+            status,
+            our_sle: our_sle.map(hex::encode_upper),
+            mainnet_sle: mainnet_sle.map(hex::encode_upper),
+        });
+    }
+    StateDiff {
+        entries,
+        complete: applied && patched.root_hash() == mainnet.header.account_hash,
+        truncated,
+    }
 }
 
 fn validate_range(checkpoint: u64, start: u64, end: u64) -> Result<(), String> {
@@ -2248,6 +2343,42 @@ test "$count" = 3
         assert!(!first.account_hash_match && !first.drops_match);
         assert_eq!(first.txs.len(), 1);
         assert!(!first.txs[0].meta_blob.is_empty());
+        let diff = first.state_diff.as_ref().unwrap();
+        assert!(diff.complete);
+        assert!(!diff.truncated);
+        assert_eq!(diff.entries.len(), 3);
+        let missing = diff
+            .entries
+            .iter()
+            .find(|entry| entry.key == SURVEY_CREATED)
+            .unwrap();
+        assert_eq!(missing.status, StateDiffStatus::Missing);
+        assert_eq!(
+            missing.ledger_entry_type,
+            Some(serde_json::json!("AccountRoot"))
+        );
+        assert_eq!(missing.our_sle, None);
+        assert_eq!(
+            missing.mainnet_sle.as_deref(),
+            Some(fixture.created_sle.as_str())
+        );
+        let extra = diff
+            .entries
+            .iter()
+            .find(|entry| entry.key == SURVEY_DELETED)
+            .unwrap();
+        assert_eq!(extra.status, StateDiffStatus::Extra);
+        assert_eq!(
+            extra.ledger_entry_type,
+            Some(serde_json::json!("AccountRoot"))
+        );
+        assert_eq!(extra.our_sle.as_deref(), Some(fixture.created_sle.as_str()));
+        assert_eq!(extra.mainnet_sle, None);
+        assert!(
+            diff.entries
+                .iter()
+                .any(|entry| entry.status == StateDiffStatus::Different)
+        );
         let next = &reports[1];
         assert!(
             next.account_hash_match
@@ -2258,6 +2389,143 @@ test "$count" = 3
         assert_eq!(next.applied, 1);
         assert_eq!(next.failed, 0);
         assert_eq!(next.resync, None);
+        assert!(next.state_diff.is_none());
+    }
+
+    #[test]
+    fn survey_reports_directory_difference_with_byte_identical_metadata() {
+        use rxrpl_codec::address::classic::decode_account_id;
+        use rxrpl_protocol::keylet;
+        use serde_json::json;
+
+        let sender = "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh";
+        let account = decode_account_id(sender).unwrap();
+        let mut parent = Ledger::genesis();
+        let sle = rxrpl_codec::binary::encode(&json!({
+            "LedgerEntryType": "AccountRoot", "Account": sender, "Balance": "1000000000",
+            "Sequence": 1, "OwnerCount": 0, "Flags": 0,
+        }))
+        .unwrap();
+        parent.put_state(keylet::account(&account), sle).unwrap();
+        parent.close(10, 0).unwrap();
+        let mut state = tempfile::NamedTempFile::new().unwrap();
+        write_state_pack(&mut state, 1, &parent.state_map).unwrap();
+
+        let blob = rxrpl_codec::binary::encode(&json!({
+            "TransactionType": "TicketCreate", "Account": sender, "TicketCount": 1,
+            "Fee": "10", "Sequence": 1,
+        }))
+        .unwrap();
+        let mut record = tx_record(&blob);
+        let txid = Hash256::new(record.tx_hash);
+        let outcome = replay_forward(
+            &parent,
+            transaction_set_root(&[txid]),
+            vec![(txid, blob)],
+            &LedgerHeader {
+                close_time: 20,
+                close_time_resolution: 10,
+                ..LedgerHeader::new()
+            },
+            &all_handlers_engine(),
+            &fees_for_ledger(&parent),
+        )
+        .unwrap();
+        assert_eq!((outcome.applied, outcome.failed), (1, 0));
+        record.meta_blob = emitted_meta(&outcome.ledger, std::slice::from_ref(&record))
+            .unwrap()
+            .pop()
+            .unwrap()
+            .meta_blob;
+        let expected_meta = record.meta_blob.clone();
+
+        // Change just the oracle's directory page bytes while keeping its
+        // transaction tree and metadata byte-identical to local replay.
+        let mut oracle = outcome.ledger;
+        let page = keylet::owner_dir(&account);
+        let original = oracle.get_state(&page).unwrap();
+        let original_hex = hex::encode_upper(original);
+        let mut changed = sle_codec::decode_state(original).unwrap();
+        changed["IndexNext"] = json!("0000000000000001");
+        let changed = rxrpl_codec::binary::encode(&changed).unwrap();
+        let changed_hex = hex::encode_upper(&changed);
+        oracle.state_map = oracle.state_map.mutable_copy();
+        oracle.state_map.put(page, changed).unwrap();
+        oracle.header.account_hash = oracle.state_map.root_hash();
+        oracle.header.hash = oracle.header.compute_hash();
+
+        let second = LedgerRecord {
+            seq: 2,
+            header_blob: oracle.header.to_raw_bytes(),
+            txs: vec![record],
+        };
+        let keys = oracle_touched_keys(&second).unwrap();
+        assert!(keys.contains(&page));
+        let replies: Vec<_> = keys
+            .into_iter()
+            .map(|key| {
+                let sle = hex::encode_upper(oracle.get_state(&key).unwrap());
+                format!("\"{key} {sle}\"")
+            })
+            .collect();
+        let cmd = format!(
+            "sh -c 'cat >/dev/null && printf \"%s\\n\" {}' survey",
+            replies.join(" ")
+        );
+        let pack = ledger_pack(
+            1,
+            &[
+                (1, parent.header.to_raw_bytes(), Vec::new()),
+                (2, second.header_blob, second.txs),
+            ],
+        );
+        let summary =
+            survey_segment_with_state_file(state.path(), &[&pack], 1, 2, 2, &cmd, |report| {
+                assert!(!report.account_hash_match);
+                assert!(report.tx_hash_match);
+                assert_eq!(report.txs[0].meta_blob, expected_meta);
+                assert_eq!(report.resync, Some(Ok(())));
+                let diff = report.state_diff.unwrap();
+                assert!(diff.complete);
+                assert!(!diff.truncated);
+                assert_eq!(diff.entries.len(), 1);
+                let entry = &diff.entries[0];
+                assert_eq!(entry.key, page);
+                assert_eq!(entry.status, StateDiffStatus::Different);
+                assert_eq!(entry.ledger_entry_type, Some(json!("DirectoryNode")));
+                assert_eq!(entry.our_sle.as_deref(), Some(original_hex.as_str()));
+                assert_eq!(entry.mainnet_sle.as_deref(), Some(changed_hex.as_str()));
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(summary.resynced, 1);
+    }
+
+    #[test]
+    fn state_diff_excludes_unchanged_split_leaves_and_signals_truncation() {
+        let mut parent = Ledger::genesis();
+        let preserved = Hash256::ZERO;
+        parent.put_state(preserved, vec![1]).unwrap();
+        parent.close(0, 0).unwrap();
+        let mut ours = Ledger::new_open(&parent);
+        ours.close(10, 0).unwrap();
+        let mut mainnet = Ledger::new_open(&parent);
+        for index in 1..=STATE_DIFF_LIMIT + 1 {
+            let mut key = [0; 32];
+            key[30..].copy_from_slice(&(index as u16).to_be_bytes());
+            mainnet.put_state(Hash256::new(key), vec![2]).unwrap();
+        }
+        mainnet.close(10, 0).unwrap();
+
+        let diff = diff_repaired_state(&ours, &mainnet);
+        assert_eq!(diff.entries.len(), STATE_DIFF_LIMIT);
+        assert!(diff.truncated);
+        assert!(!diff.complete);
+        assert!(
+            diff.entries
+                .iter()
+                .all(|entry| entry.key != preserved && entry.status == StateDiffStatus::Missing)
+        );
     }
 
     #[test]
