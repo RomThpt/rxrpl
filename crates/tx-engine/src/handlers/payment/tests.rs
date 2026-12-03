@@ -2938,10 +2938,11 @@ fn apply_iou_redemption_reaps_default_source_trust_line() {
     } else {
         (ISSUER, ALICE)
     };
-    let holder_reserve = if holder_is_low {
-        0x0001_0000
+    // The reserve holder also uses its default NoRipple setting.
+    let holder_flags = if holder_is_low {
+        0x0011_0000
     } else {
-        0x0002_0000
+        0x0022_0000
     };
     let balance = if holder_is_low { "100" } else { "-100" };
     let line = serde_json::json!({
@@ -2951,7 +2952,7 @@ fn apply_iou_redemption_reaps_default_source_trust_line() {
         "HighLimit": { "currency": "USD", "issuer": high, "value": "0" },
         "LowNode": "0",
         "HighNode": "0",
-        "Flags": holder_reserve,
+        "Flags": holder_flags,
     });
     ledger
         .put_state(line_key, serde_json::to_vec(&line).unwrap())

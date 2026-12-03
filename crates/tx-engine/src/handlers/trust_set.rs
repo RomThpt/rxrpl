@@ -1,3 +1,4 @@
+use rxrpl_amount::IOUAmount;
 use rxrpl_codec::address::classic::{decode_account_id, encode_account_id};
 use rxrpl_primitives::AccountId;
 use rxrpl_protocol::TransactionResult;
@@ -42,136 +43,100 @@ const DEFAULT_RIPPLE_AMENDMENT_ID: [u8; 32] = [
     0x3B, 0x46, 0x80, 0x5A, 0xEC, 0x5D, 0x3C, 0x48, 0x05, 0xC9, 0x02, 0xB5, 0x14, 0x39, 0x91, 0x46,
 ];
 
-/// rippled `trustDelete` fired from `rippleCredit`/`directSendNoFeeIOU`: after an
-/// IOU credit has rewritten a RippleState balance, delete the line if it has
-/// fallen to the default state with a zero balance. No-op when the line is
-/// absent, non-default (non-zero limit/quality/freeze/noRipple-override on either
-/// side), or still carries a non-zero balance. Only the sender (the reserve
-/// holder whose balance drained to zero) has its OwnerCount decremented, in the
-/// caller's `sender_acct` working copy; the issuer AccountRoot is re-threaded.
-pub(crate) fn maybe_delete_drained_trust_line(
+/// Release the sender's reserve after direct IOU settlement, as in rippled's
+/// directSendNoFeeIOU. The receiver's reserve determines whether a zero-balance
+/// line stays in the ledger. Return whether the sender's working copy changed.
+pub(crate) fn maybe_release_trust_line_reserve(
     ctx: &mut ApplyContext<'_>,
     sender_id: &AccountId,
     sender_acct: &mut Value,
-    issuer_id: &AccountId,
+    receiver_id: &AccountId,
     currency: &[u8; 20],
+    before: IOUAmount,
 ) -> Result<bool, TransactionResult> {
-    let tl_key = keylet::trust_line(sender_id, issuer_id, currency);
-    let Some(bytes) = ctx.view.read(&tl_key) else {
-        return Ok(false);
-    };
-    let obj: Value = serde_json::from_slice(&bytes).map_err(|_| TransactionResult::TefInternal)?;
-
-    let default_ripple = ctx.rules.enabled(&rxrpl_primitives::Hash256::from(
-        DEFAULT_RIPPLE_AMENDMENT_ID,
-    ));
-
-    let is_low = sender_id.as_bytes() < issuer_id.as_bytes();
-    let low_id: &AccountId = if is_low { sender_id } else { issuer_id };
-    let high_id: &AccountId = if is_low { issuer_id } else { sender_id };
-
-    let issuer_key = keylet::account(issuer_id);
-    let issuer_acct = ctx
-        .view
-        .read(&issuer_key)
-        .and_then(|b| serde_json::from_slice::<Value>(&b).ok());
-
-    let amt = |o: &Value, field: &str| -> f64 {
-        o.get(field)
-            .and_then(|a| a.get("value"))
-            .and_then(|v| v.as_str())
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(0.0)
-    };
-    let qual = |o: &Value, field: &str| -> u32 {
-        let q = o.get(field).and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-        if q == QUALITY_ONE { 0 } else { q }
-    };
-    let def_ripple = |a: &Value| -> bool {
-        (a.get("Flags").and_then(|v| v.as_u64()).unwrap_or(0) as u32 & LSF_DEFAULT_RIPPLE) != 0
-    };
-
-    let flags = obj.get("Flags").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-    let low_balance = amt(&obj, "Balance");
-    let high_balance = -low_balance;
-
-    let low_def_ripple = if is_low {
-        def_ripple(sender_acct)
-    } else {
-        issuer_acct.as_ref().map(def_ripple).unwrap_or(false)
-    };
-    let high_def_ripple = if is_low {
-        issuer_acct.as_ref().map(def_ripple).unwrap_or(false)
-    } else {
-        def_ripple(sender_acct)
-    };
-
-    let low_no_ripple_reserve = if default_ripple {
-        ((flags & LSF_LOW_NO_RIPPLE) == 0) != low_def_ripple
-    } else {
-        (flags & LSF_LOW_NO_RIPPLE) != 0
-    };
-    let high_no_ripple_reserve = if default_ripple {
-        ((flags & LSF_HIGH_NO_RIPPLE) == 0) != high_def_ripple
-    } else {
-        (flags & LSF_HIGH_NO_RIPPLE) != 0
-    };
-
-    let low_reserve_set = qual(&obj, "LowQualityIn") != 0
-        || qual(&obj, "LowQualityOut") != 0
-        || low_no_ripple_reserve
-        || (flags & LSF_LOW_FREEZE) != 0
-        || amt(&obj, "LowLimit") != 0.0
-        || low_balance > 0.0;
-    let high_reserve_set = qual(&obj, "HighQualityIn") != 0
-        || qual(&obj, "HighQualityOut") != 0
-        || high_no_ripple_reserve
-        || (flags & LSF_HIGH_FREEZE) != 0
-        || amt(&obj, "HighLimit") != 0.0
-        || high_balance > 0.0;
-
-    if low_reserve_set || high_reserve_set || low_balance != 0.0 {
+    if before <= IOUAmount::ZERO {
         return Ok(false);
     }
-
-    let sender_reserve_flag = if is_low {
-        LSF_LOW_RESERVE
-    } else {
-        LSF_HIGH_RESERVE
+    let key = keylet::trust_line(sender_id, receiver_id, currency);
+    let Some(bytes) = ctx.view.read(&key) else {
+        return Ok(false);
     };
-    if (flags & sender_reserve_flag) != 0 {
-        helpers::adjust_owner_count(sender_acct, -1);
-        // rippled's trustDelete releases the sender's reserve before removing
-        // the line: clear its reserve flag so the DeletedNode metadata shows
-        // FinalFields with the flag cleared and PreviousFields with the
-        // original flags. The erase below snapshots this cleared value; the
-        // line leaves state either way, so account_hash is unaffected.
-        let mut cleared = obj.clone();
-        cleared["Flags"] = Value::from(flags & !sender_reserve_flag);
-        if let Ok(nb) = serde_json::to_vec(&cleared) {
-            let _ = ctx.view.update(tl_key, nb);
-        }
+    let mut line: Value =
+        serde_json::from_slice(&bytes).map_err(|_| TransactionResult::TefInternal)?;
+    let amount = |field: &str| {
+        line[field]["value"]
+            .as_str()
+            .and_then(|value| IOUAmount::from_decimal_string(value).ok())
+            .ok_or(TransactionResult::TefInternal)
+    };
+    let sender_is_low = sender_id.as_bytes() < receiver_id.as_bytes();
+    let balance = amount("Balance")?;
+    let (after, reserve, no_ripple, freeze, limit, quality_in, quality_out, peer_reserve) =
+        if sender_is_low {
+            (
+                balance,
+                LSF_LOW_RESERVE,
+                LSF_LOW_NO_RIPPLE,
+                LSF_LOW_FREEZE,
+                "LowLimit",
+                "LowQualityIn",
+                "LowQualityOut",
+                LSF_HIGH_RESERVE,
+            )
+        } else {
+            (
+                balance.negate(),
+                LSF_HIGH_RESERVE,
+                LSF_HIGH_NO_RIPPLE,
+                LSF_HIGH_FREEZE,
+                "HighLimit",
+                "HighQualityIn",
+                "HighQualityOut",
+                LSF_LOW_RESERVE,
+            )
+        };
+    let flags = helpers::get_flags(&line);
+    let default_ripple = helpers::get_flags(sender_acct) & LSF_DEFAULT_RIPPLE != 0;
+    if after > IOUAmount::ZERO
+        || flags & reserve == 0
+        || (flags & no_ripple != 0) == default_ripple
+        || flags & freeze != 0
+        || !amount(limit)?.is_zero()
+        || line[quality_in].as_u64().unwrap_or(0) != 0
+        || line[quality_out].as_u64().unwrap_or(0) != 0
+    {
+        return Ok(false);
     }
+    helpers::adjust_owner_count(sender_acct, -1);
+    line["Flags"] = Value::from(flags & !reserve);
+    let data = serde_json::to_vec(&line).map_err(|_| TransactionResult::TefInternal)?;
+    ctx.view
+        .update(key, data)
+        .map_err(|_| TransactionResult::TefInternal)?;
+    if after.is_zero() && flags & peer_reserve == 0 {
+        let (low, high) = if sender_is_low {
+            (sender_id, receiver_id)
+        } else {
+            (receiver_id, sender_id)
+        };
+        let page = |field: &str| {
+            line[field]
+                .as_str()
+                .and_then(|s| u64::from_str_radix(s, 16).ok())
+                .unwrap_or(0)
+        };
+        crate::owner_dir::remove_from_owner_dir_page(ctx.view, low, page("LowNode"), &key)?;
+        crate::owner_dir::remove_from_owner_dir_page(ctx.view, high, page("HighNode"), &key)?;
+        ctx.view
+            .erase(&key)
+            .map_err(|_| TransactionResult::TefInternal)?;
 
-    let parse_node = |o: &Value, f: &str| -> u64 {
-        o.get(f)
-            .and_then(|v| v.as_str())
-            .and_then(|s| u64::from_str_radix(s, 16).ok())
-            .unwrap_or(0)
-    };
-    let low_node = parse_node(&obj, "LowNode");
-    let high_node = parse_node(&obj, "HighNode");
-    crate::owner_dir::remove_from_owner_dir_page(ctx.view, low_id, low_node, &tl_key)?;
-    crate::owner_dir::remove_from_owner_dir_page(ctx.view, high_id, high_node, &tl_key)?;
-    let _ = ctx.view.erase(&tl_key);
-
-    // rippled threadOwners re-threads BOTH owner roots on delete. The sender's
-    // root is the caller's working copy (written back → threaded); the issuer's
-    // root is re-written unchanged here so central stamping bumps its
-    // PreviousTxnID into a threading-only ModifiedNode.
-    if let Some(a) = issuer_acct {
-        if let Ok(nb) = serde_json::to_vec(&a) {
-            let _ = ctx.view.update(issuer_key, nb);
+        // The sender is written by the caller. Thread the other owner as well.
+        let receiver_key = keylet::account(receiver_id);
+        if let Some(data) = ctx.view.read(&receiver_key) {
+            ctx.view
+                .update(receiver_key, data)
+                .map_err(|_| TransactionResult::TefInternal)?;
         }
     }
 

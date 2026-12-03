@@ -1950,7 +1950,7 @@ fn add_iou_balance_half_upward(
 /// Apply a signed IOU change to a holder's trust line toward `issuer`.
 /// `gain` > 0 credits the holder, < 0 debits. Balance is stored from the low
 /// account's perspective, so a high-account holder's balance moves opposite to
-/// its gain. Byte-exact via `IOUAmount` (no floating point).
+/// its gain. Returns the previous balance in the holder's terms.
 pub(crate) fn credit_line(
     ctx: &mut ApplyContext<'_>,
     holder: &AccountId,
@@ -1958,7 +1958,7 @@ pub(crate) fn credit_line(
     currency: &[u8; 20],
     gain: &IOUAmount,
     round: bool,
-) -> Result<(), TransactionResult> {
+) -> Result<IOUAmount, TransactionResult> {
     let rounding = if round {
         BalanceRounding::Nearest
     } else {
@@ -1974,7 +1974,7 @@ fn credit_line_with_rounding(
     currency: &[u8; 20],
     gain: &IOUAmount,
     rounding: BalanceRounding,
-) -> Result<(), TransactionResult> {
+) -> Result<IOUAmount, TransactionResult> {
     let key = keylet::trust_line(holder, issuer, currency);
     let bytes = ctx.view.read(&key).ok_or(TransactionResult::TecPathDry)?;
     let mut line: Value =
@@ -1987,6 +1987,11 @@ fn credit_line_with_rounding(
     let balance =
         IOUAmount::from_decimal_string(cur).map_err(|_| TransactionResult::TefInternal)?;
     let holder_is_high = holder.as_bytes() > issuer.as_bytes();
+    let before = if holder_is_high {
+        balance.negate()
+    } else {
+        balance
+    };
     let delta = if holder_is_high { gain.negate() } else { *gain };
     // Legacy crossing (pre-Number 2013 ledgers) truncates the smaller term;
     // modern Flow conversions round to nearest. See [`IOUAmount::add_round`].
@@ -2012,14 +2017,14 @@ fn credit_line_with_rounding(
     // rippleCredit leaves that line untouched when its rounded balance does
     // not move; writing it would create an extra ModifiedNode (105501848).
     if new == balance {
-        return Ok(());
+        return Ok(before);
     }
     line["Balance"]["value"] = Value::String(new.to_decimal_string());
     let nb = serde_json::to_vec(&line).map_err(|_| TransactionResult::TefInternal)?;
     ctx.view
         .update(key, nb)
         .map_err(|_| TransactionResult::TefInternal)?;
-    Ok(())
+    Ok(before)
 }
 
 fn credit_line_ulp_if_coarse(
@@ -2054,7 +2059,7 @@ fn credit_line_ulp_if_coarse(
     let Ok(ulp) = IOUAmount::from_parts(1, bal.exponent(), false) else {
         return Ok(());
     };
-    credit_line(ctx, holder, &amount.issuer, &amount.currency, &ulp, round)
+    credit_line(ctx, holder, &amount.issuer, &amount.currency, &ulp, round).map(|_| ())
 }
 
 /// Add `delta` drops to an account's XRP balance (read/modify/write the SLE).
@@ -2304,14 +2309,31 @@ fn cross_offers(
         None
     };
 
+    // ActiveStrands filters the direct and bridge bounds while both paths
+    // still price AMM liquidity in multipath mode. A strand pruned here never
+    // opens its OfferStream or gets a single-path quote on this crossing.
+    let sort_strands = ctx.rules.enabled(&feature_id("FlowSortStrands"));
+    let direct = if sort_strands && bridge.is_some() {
+        build_flow_strand(ctx, &[taker_gets.clone(), taker_pays.clone()])
+    } else {
+        None
+    };
+    let direct_active = !sort_strands
+        || bridge.is_none()
+        || direct
+            .as_ref()
+            .and_then(|strand| {
+                let _scale = crate::amm_helpers::amm_number_scale_guard(ctx.rules);
+                offer_crossing_strand_quality(ctx, strand, &AmmContext::new(true), Some(threshold))
+            })
+            .is_some_and(|quality| quality <= threshold);
+
     // An IOU/IOU AMM competes with the XRP autobridge on every Flow pass when
     // its first Fibonacci offer leads the direct CLOB and the bridge. The
     // bridge's presence keeps AMM sizing in multi-path mode even when its
     // quality is outside this taker's limit (105504158 / 85F8EBBF).
-    if let Some(bridge_strand) = bridge.as_ref()
-        && let Some(direct_strand) =
-            build_flow_strand(ctx, &[taker_gets.clone(), taker_pays.clone()])
-        && ctx.rules.enabled(&feature_id("FlowSortStrands"))
+    if direct_active
+        && let (Some(bridge_strand), Some(direct_strand)) = (bridge.as_ref(), direct)
         && direct_strand.terminal_has_amm()
         && ((!direct_strand.hops[0].has_clob
             && transfer_rate_value(ctx, &in_leg.issuer) == 1_000_000_000)
@@ -2400,7 +2422,7 @@ fn cross_offers(
     let mut probe = book_dir_with_quality(inverse_book, 0);
     let mut deferred_out_of_quality_dir = None;
     let mut searching_for_first_tip = false;
-    'walk: while let Some(dir_key) = ctx.view.succ(&probe) {
+    'walk: while let Some(dir_key) = ctx.view.succ(&probe).filter(|_| direct_active) {
         // A partial buy fill can meet the requested output before spending
         // the whole input. Flow leaves that BookTip in place and does not
         // materialise a self-offer at the next quality (105500242 / TX 9).
@@ -3233,9 +3255,10 @@ fn cross_offers(
         let mut direct_flow_pass = false;
         if let Some(b) = &bridge {
             let source_before_bridge = source_remaining.clone();
-            let multi_path = offer_crossing_strand_reaches_limit_with_amm_mode(
-                ctx, taker, taker_gets, taker_pays, threshold, true,
-            );
+            let multi_path = direct_active
+                && offer_crossing_strand_reaches_limit_with_amm_mode(
+                    ctx, taker, taker_gets, taker_pays, threshold, true,
+                );
             let bridge_handoff = try_bridge_step(
                 ctx,
                 taker,
@@ -3293,6 +3316,7 @@ fn cross_offers(
         // fill ends that pass dry; it must not reopen the AMM at the looser
         // taker limit (105501188).
         if !direct_flow_pass
+            && direct_active
             && !domain_only
             && terminal_amm_allowed
             && !amm_context.max_iters_reached()
@@ -4032,14 +4056,17 @@ fn try_bridge_step(
         // Flow ranks both strands again after each pass. The direct path may
         // overtake the next bridge band through either an AMM (105503523) or
         // a resting book offer (105503720).
-        if let Some(direct) = build_flow_strand(
-            ctx,
-            &[ctx.tx["TakerGets"].clone(), ctx.tx["TakerPays"].clone()],
-        ) && let (Some(direct_q), Some(bridge_q), Some(limit_q)) = (
-            strand_quality_ub(ctx, &direct, taker, &amm_ctx),
-            strand_quality_ub(ctx, bridge, taker, &amm_ctx),
-            bridge_limit.as_ref(),
-        ) && num_le(&direct_q, &bridge_q)
+        if multi_path
+            && let Some(direct) = build_flow_strand(
+                ctx,
+                &[ctx.tx["TakerGets"].clone(), ctx.tx["TakerPays"].clone()],
+            )
+            && let (Some(direct_q), Some(bridge_q), Some(limit_q)) = (
+                strand_quality_ub(ctx, &direct, taker, &amm_ctx),
+                strand_quality_ub(ctx, bridge, taker, &amm_ctx),
+                bridge_limit.as_ref(),
+            )
+            && num_le(&direct_q, &bridge_q)
             && num_le(&direct_q, limit_q)
         {
             handoff_to_direct = direct.terminal_has_amm();
@@ -4708,6 +4735,7 @@ fn cross_book_hop_with_reaps(
             &output,
             true,
         )
+        .map(|_| ())
     };
     let mut spent_parts: Vec<Number> = Vec::new();
     let mut balance_delivered_parts: Vec<Number> = Vec::new();
@@ -10503,12 +10531,13 @@ fn pay_in(
         let gross = options
             .gross_override
             .unwrap_or_else(|| grossed(&amount.iou, &rate));
-        let source_funds = owner_funds_leg(ctx, taker, amount);
-        let mut gross_leg = amount.clone();
-        gross_leg.iou = gross;
-        let drains_source =
-            options.allow_dust_drain && debit_drains_source(&source_funds, &gross_leg);
-        credit_line(
+        let drains_source = options.allow_dust_drain && {
+            let source_funds = owner_funds_leg(ctx, taker, amount);
+            let mut gross_leg = amount.clone();
+            gross_leg.iou = gross;
+            debit_drains_source(&source_funds, &gross_leg)
+        };
+        let before = credit_line(
             ctx,
             taker,
             &amount.issuer,
@@ -10525,15 +10554,13 @@ fn pay_in(
                 &Number::ZERO,
             )?;
         }
-        // Flow's rippleCredit immediately removes a default trust line once
-        // the source debit drains it to zero. Besides releasing the reserve,
-        // this updates both owner directories and threads the issuer account.
-        crate::handlers::trust_set::maybe_delete_drained_trust_line(
+        crate::handlers::trust_set::maybe_release_trust_line_reserve(
             ctx,
             taker,
             taker_acct,
             &amount.issuer,
             &amount.currency,
+            before,
         )?;
     }
     if owner == &amount.issuer {
@@ -10562,6 +10589,7 @@ fn pay_in(
         &amount.iou,
         round,
     )
+    .map(|_| ())
 }
 
 /// Settle a Payment BookStep whose input transfer fee is accounted separately
@@ -10582,16 +10610,6 @@ fn pay_in_book_payment(
     debug_assert_eq!(net.currency, gross.currency);
     debug_assert_eq!(net.issuer, gross.issuer);
 
-    if !skip_taker_debit && taker != &net.issuer {
-        credit_line(
-            ctx,
-            taker,
-            &net.issuer,
-            &net.currency,
-            &gross.iou.negate(),
-            round,
-        )?;
-    }
     pay_in(
         ctx,
         taker,
@@ -10600,9 +10618,9 @@ fn pay_in_book_payment(
         net,
         round,
         PayInOptions {
-            skip_taker_debit: true,
-            allow_dust_drain: true,
-            gross_override: None,
+            skip_taker_debit,
+            allow_dust_drain: false,
+            gross_override: Some(gross.iou),
         },
     )
 }
@@ -10648,7 +10666,7 @@ fn pay_out(
     if owner != &amount.issuer {
         let gross = owner_gives
             .unwrap_or_else(|| grossed(&amount.iou, &transfer_rate(ctx, &amount.issuer)));
-        credit_line(
+        let before = credit_line(
             ctx,
             owner,
             &amount.issuer,
@@ -10666,12 +10684,13 @@ fn pay_out(
             .ok_or(TransactionResult::TefInternal)?;
         let mut owner_acct: Value =
             serde_json::from_slice(&owner_bytes).map_err(|_| TransactionResult::TefInternal)?;
-        if crate::handlers::trust_set::maybe_delete_drained_trust_line(
+        if crate::handlers::trust_set::maybe_release_trust_line_reserve(
             ctx,
             owner,
             &mut owner_acct,
             &amount.issuer,
             &amount.currency,
+            before,
         )? {
             let owner_data =
                 serde_json::to_vec(&owner_acct).map_err(|_| TransactionResult::TefInternal)?;
@@ -10726,6 +10745,7 @@ fn pay_out(
         &amount.iou,
         round,
     )
+    .map(|_| ())
 }
 
 /// Move the offer owner's output to `recipient` and return the NET delivered
@@ -10848,7 +10868,7 @@ fn pay_out_gross(
     // nonexistent self-line otherwise fails the crossing with tecPATH_DRY, exactly
     // as `pay_out` did for issuer-owned offers before the guard.
     if amount.issuer != *owner {
-        credit_line_with_rounding(
+        let before = credit_line_with_rounding(
             ctx,
             owner,
             &amount.issuer,
@@ -10867,12 +10887,13 @@ fn pay_out_gross(
             .ok_or(TransactionResult::TefInternal)?;
         let mut owner_acct: Value =
             serde_json::from_slice(&owner_bytes).map_err(|_| TransactionResult::TefInternal)?;
-        if crate::handlers::trust_set::maybe_delete_drained_trust_line(
+        if crate::handlers::trust_set::maybe_release_trust_line_reserve(
             ctx,
             owner,
             &mut owner_acct,
             &amount.issuer,
             &amount.currency,
+            before,
         )? {
             let owner_data =
                 serde_json::to_vec(&owner_acct).map_err(|_| TransactionResult::TefInternal)?;
@@ -12289,7 +12310,7 @@ fn settle_in_legacy(
     }
     let issuer = order_in.issuer;
     if taker != &issuer {
-        credit_line(
+        let before = credit_line(
             ctx,
             taker,
             &issuer,
@@ -12299,12 +12320,13 @@ fn settle_in_legacy(
         )?;
         // rippled's rippleCredit deletes the payer's line when it drains to a
         // default zero-balance state (View.cpp:994) — the taker just paid out.
-        crate::handlers::trust_set::maybe_delete_drained_trust_line(
+        crate::handlers::trust_set::maybe_release_trust_line_reserve(
             ctx,
             taker,
             taker_acct,
             &issuer,
             &order_in.currency,
+            before,
         )?;
     }
     if owner != &issuer {
@@ -12363,7 +12385,7 @@ fn settle_out_legacy(
     }
     let issuer = order_out.issuer;
     if owner != &issuer {
-        credit_line(
+        let before = credit_line(
             ctx,
             owner,
             &issuer,
@@ -12376,12 +12398,13 @@ fn settle_out_legacy(
         if let Some(ob) = ctx.view.read(&owner_key) {
             let mut oacct: Value =
                 serde_json::from_slice(&ob).map_err(|_| TransactionResult::TefInternal)?;
-            if crate::handlers::trust_set::maybe_delete_drained_trust_line(
+            if crate::handlers::trust_set::maybe_release_trust_line_reserve(
                 ctx,
                 owner,
                 &mut oacct,
                 &issuer,
                 &order_out.currency,
+                before,
             )? {
                 let nb = serde_json::to_vec(&oacct).map_err(|_| TransactionResult::TefInternal)?;
                 ctx.view
@@ -17742,14 +17765,15 @@ mod taker_bridge_integration {
         } else {
             (holder, ISS)
         };
-        // Reserve on the holder side only; no NoRipple so DefaultRipple-off
-        // still treats the drained line as deletable (View.cpp:994).
+        // The holder has the reserve and uses its default NoRipple setting.
         const LSF_LOW_RESERVE: u64 = 0x0001_0000;
         const LSF_HIGH_RESERVE: u64 = 0x0002_0000;
+        const LSF_LOW_NO_RIPPLE: u64 = 0x0010_0000;
+        const LSF_HIGH_NO_RIPPLE: u64 = 0x0020_0000;
         let flags = if issuer_is_low {
-            LSF_HIGH_RESERVE
+            LSF_HIGH_RESERVE | LSF_HIGH_NO_RIPPLE
         } else {
-            LSF_LOW_RESERVE
+            LSF_LOW_RESERVE | LSF_LOW_NO_RIPPLE
         };
         let tl = serde_json::json!({
             "LedgerEntryType": "RippleState",
