@@ -9323,6 +9323,9 @@ fn limit_strand_output_by_quality(
     // rippled `QualityFunction`: average output/input quality is linear in the
     // terminal output, q(out) = m*out + b. Compose the collapsed DirectStep /
     // BookStep chain in forward order, then solve it at the taker's limit.
+    // Both the coefficients and the upward-rounded solve use the scale set by
+    // the transaction rules. Near spot quality the solve subtracts close values.
+    let _scale = crate::amm_helpers::amm_number_scale_guard(ctx.rules);
     let offer_crossing =
         ctx.tx.get("TransactionType").and_then(Value::as_str) == Some("OfferCreate");
     let mut m = Number::ZERO;
@@ -9366,9 +9369,12 @@ fn limit_strand_output_by_quality(
             } else {
                 let fee = Number::from_int(hop.amm_tfee as i64).div(&Number::from_int(100_000));
                 let fee_mult = Number::from_int(1).sub(&fee);
+                // Recreate the reserve Numbers in the quality function's scale.
+                let pool_in = leg_to_number(&number_to_leg(&amm.pool_in, &hop.in_leg));
+                let pool_out = leg_to_number(&number_to_leg(&amm.pool_out, &hop.out_leg));
                 (
-                    fee_mult.negate().div(&amm.pool_in),
-                    amm.pool_out.mul(&fee_mult).div(&amm.pool_in),
+                    fee_mult.negate().div(&pool_in),
+                    pool_out.mul(&fee_mult).div(&pool_in),
                 )
             }
         } else if let Some(quality) = clob_quality {
