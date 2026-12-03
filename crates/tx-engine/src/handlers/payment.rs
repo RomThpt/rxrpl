@@ -889,16 +889,17 @@ impl DirectIouStep {
         } else {
             previous.negate()
         };
-        if self.source_balance.is_zero() && previous_owed > IOUAmount::ZERO {
+        if self.source_balance <= IOUAmount::ZERO && previous_owed > IOUAmount::ZERO {
             let account_key = keylet::account(&self.source);
             let mut account = PaymentTransactor::read_account(ctx.view, &self.source)
                 .ok_or(TransactionResult::TerNoAccount)?;
-            if crate::handlers::trust_set::maybe_delete_drained_trust_line(
+            if crate::handlers::trust_set::maybe_release_trust_line_reserve(
                 ctx,
                 &self.source,
                 &mut account,
                 &self.destination,
                 currency,
+                previous_owed,
             )? {
                 let data =
                     serde_json::to_vec(&account).map_err(|_| TransactionResult::TefInternal)?;

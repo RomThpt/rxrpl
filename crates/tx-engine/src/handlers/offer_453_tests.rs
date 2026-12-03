@@ -17,7 +17,7 @@ fn restore_node(affected: &Value, before: &mut Entries) {
     if kind == "CreatedNode" {
         return;
     }
-    let mut entry = node["FinalFields"].as_object().unwrap().clone();
+    let mut entry = node["FinalFields"].as_object().cloned().unwrap_or_default();
     if let Some(fields) = node["PreviousFields"].as_object() {
         entry.extend(fields.clone());
     }
