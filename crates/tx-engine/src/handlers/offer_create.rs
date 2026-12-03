@@ -3874,7 +3874,10 @@ fn try_bridge_step(
     // transaction's Number precision. The 16-digit scale applies until the
     // vault or lending amendments enable the larger mantissa.
     let _number_scale = crate::amm_helpers::amm_number_scale_guard(ctx.rules);
-    let mut budget = leg_min(remaining_in, source_remaining);
+    // Flow's SendMax includes the gateway fee and is capped by source funds.
+    // remaining_in tracks the nominal offer amount used for the remainder.
+    let send_max = leg_to_number(source_remaining);
+    let mut budget = send_max;
     let number_switchover = ctx.rules.enabled(&feature_id("fixUniversalNumber"));
     let prior_in = leg_to_number(in_leg).sub(&leg_to_number(remaining_in));
     let prior_out = leg_to_number(out_leg).sub(&leg_to_number(remaining_out));
@@ -3941,7 +3944,7 @@ fn try_bridge_step(
         remaining_out.clone()
     };
     for _ in 0..FLOW_MAX_TRIES {
-        if budget.is_zero() || (!is_sell && demand.is_zero()) {
+        if budget.is_zero() || budget.negative() || (!is_sell && demand.is_zero()) {
             break;
         }
         amm_ctx.clear();
@@ -3953,7 +3956,6 @@ fn try_bridge_step(
         {
             break;
         }
-        let ri = leg_to_number(&budget);
         let ro = leg_to_number(&demand);
         let pass_cp = ctx.view.checkpoint();
         let taker_acct_before_pass = taker_acct.clone();
@@ -3963,7 +3965,7 @@ fn try_bridge_step(
             taker_acct,
             taker,
             bridge,
-            &ri,
+            &budget,
             &ro,
             &mut amm_ctx,
             /*offer_create_bridge=*/ true,
@@ -4011,7 +4013,7 @@ fn try_bridge_step(
         took_self_offer |= res.took_self_offer;
         pass_ins.push(res.in_amt);
         pass_outs.push(res.out_amt);
-        budget = leg_sub(&budget, &spent);
+        budget = send_max.sub(&sum_flow_amounts(ctx, &pass_ins, in_leg.is_xrp));
         if !is_sell {
             demand = if leg_ge(&delivered, &demand) {
                 leg_sub(&demand, &demand)
@@ -4044,7 +4046,7 @@ fn try_bridge_step(
         }
     }
 
-    let total_in = sum_smallest_to_largest(&pass_ins);
+    let total_in = sum_flow_amounts(ctx, &pass_ins, in_leg.is_xrp);
     let total_out = sum_smallest_to_largest(&pass_outs);
     let quality_limit = if is_sell { cq } else { threshold };
     if pass_ins.is_empty()
@@ -4088,7 +4090,11 @@ fn try_bridge_step(
     bridge_inputs.extend(pass_ins);
     *remaining_in =
         bridge_offer_input_remainder(remaining_in, &net_spent, number_switchover, took_self_offer);
-    *source_remaining = leftover_leg(source_remaining, &spent, number_switchover);
+    *source_remaining = leftover_leg(
+        source_remaining,
+        &leg_min(source_remaining, &spent),
+        number_switchover,
+    );
     *remaining_out = if leg_ge(&delivered, remaining_out) {
         leg_sub(remaining_out, remaining_out)
     } else {
@@ -4123,8 +4129,7 @@ fn continue_crossing_strands(
     let Some(direct) = build_flow_strand(ctx, &[taker_gets.clone(), taker_pays.clone()]) else {
         return Ok(None);
     };
-    let budget = leg_min(remaining_in, source_remaining);
-    if budget.is_zero() || (!is_sell && remaining_out.is_zero()) {
+    if source_remaining.is_zero() || (!is_sell && remaining_out.is_zero()) {
         return Ok(None);
     }
     let demand = if is_sell {
@@ -4141,7 +4146,7 @@ fn continue_crossing_strands(
         taker,
         &[direct, bridge.clone()],
         &leg_to_number(&demand),
-        &leg_to_number(&budget),
+        &leg_to_number(source_remaining),
         Some(&limit_rate),
         amm_ctx,
     );
@@ -4152,7 +4157,16 @@ fn continue_crossing_strands(
     let number_switchover = ctx.rules.enabled(&feature_id("fixUniversalNumber"));
     let spent = leg_from_magnitude(&actual_in.to_iou(), in_leg);
     let delivered = leg_from_magnitude(&actual_out.to_iou(), out_leg);
-    *remaining_in = leftover_leg(remaining_in, &spent, number_switchover);
+    let net_spent = if in_leg.is_xrp || taker == &in_leg.issuer {
+        spent.clone()
+    } else {
+        net_offer_crossing_input(&spent, &transfer_rate(ctx, &in_leg.issuer))
+    };
+    *remaining_in = leftover_leg(
+        remaining_in,
+        &leg_min(remaining_in, &net_spent),
+        number_switchover,
+    );
     *source_remaining = leftover_leg(source_remaining, &spent, number_switchover);
     *remaining_out = if leg_ge(&delivered, remaining_out) {
         leg_sub(remaining_out, remaining_out)
@@ -4971,8 +4985,12 @@ fn cross_book_hop_with_reaps(
             } else {
                 1_000_000_000
             };
-            let available_offer_out = if bridge_terminal_net_offer {
-                net_book_payment_input(&funds, output_rate)
+            let owner_funds_cap = bridge_terminal_net_offer
+                && funds.iou < gross_book_output_with_guard_digits(&offer_out.iou, output_rate);
+            let available_offer_out = if owner_funds_cap {
+                let mut available = funds.clone();
+                available.iou = book_net_transfer_amount(&funds.iou, output_rate);
+                available
             } else {
                 funds.clone()
             };
@@ -5351,15 +5369,23 @@ fn cross_book_hop_with_reaps(
             } else {
                 balance_rounding
             };
-            let fee_rounding = if direct_payment_demand && single_band {
+            let fee_rounding = if bridge_terminal_net_offer {
+                TransferFeeRounding::BookStepOutput(order_out.iou)
+            } else if direct_payment_demand && single_band {
                 TransferFeeRounding::Nearest
             } else {
                 book_output_fee_rounding(budget_binds, skip_output_credit)
             };
             let gross_owner_out = if bridge_terminal_net_offer {
                 let mut gross = order_out.clone();
-                gross.iou = grossed(&order_out.iou, &transfer_rate(ctx, &offer_out.issuer));
-                leg_min(&gross, &funds)
+                // BookStep keeps the original owner funds when their reduced
+                // offer is consumed. A further output cap recomputes the fee.
+                gross.iou = if owner_funds_cap && order_out.iou == available_offer_out.iou {
+                    funds.iou
+                } else {
+                    gross_book_output_with_guard_digits(&order_out.iou, output_rate)
+                };
+                gross
             } else {
                 order_out.clone()
             };
@@ -9946,10 +9972,9 @@ fn execute_strand_pass(
     if (source_in.is_zero() && !zero_cost_xrp_clob) || carry.is_zero() {
         return None;
     }
-    source_in = if n == 1 && !offer_create_bridge && source_capped && source_in == source_available
-    {
-        // A capped BookStep records the gross limit even when converting
-        // it to the net offer input rounded the latter by an IOU ULP.
+    source_in = if source_capped && source_in == source_available {
+        // The capped path reports the gross limit that entered the strand.
+        // Converting the rounded net book input back to gross can change it.
         *remaining_in
     } else {
         flow_gross_input(&source_in, source_rate)
@@ -10760,6 +10785,7 @@ fn pay_out(
 enum TransferFeeRounding {
     Down,
     BookStepRatio,
+    BookStepOutput(IOUAmount),
     Nearest,
 }
 
@@ -10848,6 +10874,7 @@ fn pay_out_gross(
                 TransferFeeRounding::BookStepRatio => {
                     book_net_transfer_amount(&amount.iou, transfer_rate_value(ctx, &amount.issuer))
                 }
+                TransferFeeRounding::BookStepOutput(output) => output,
                 TransferFeeRounding::Nearest => net_amm_output(&amount.iou, &rate, round),
             }
         } else {
