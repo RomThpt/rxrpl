@@ -75,8 +75,8 @@ impl Transactor for MPTokenIssuanceCreateTransactor {
             "PreviousTxnLgrSeq": 0,
         });
 
-        // Optional fields are only serialized when the transaction carries them
-        // (mirrors rippled's `if (args.foo)` guards).
+        // Assign fields carried by the transaction, like rippled's create helper.
+        // The ledger entry template makes default-valued fields absent.
         if let Some(max_amount) = helpers::get_str_field(ctx.tx, "MaximumAmount") {
             issuance["MaximumAmount"] = serde_json::Value::String(max_amount.to_string());
         }

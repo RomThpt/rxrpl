@@ -1,9 +1,12 @@
 use rxrpl_amendment::{Rules, feature::feature_id};
 use rxrpl_codec::{
     address::classic::{decode_account_id, encode_account_id},
-    binary::decode_tx_leaf,
+    binary::{decode_tx_leaf, encode, parser::BinaryParser},
 };
-use rxrpl_ledger::{Ledger, sle_codec::encode_sle};
+use rxrpl_ledger::{
+    Ledger,
+    sle_codec::{decode_state, encode_sle},
+};
 use rxrpl_primitives::{AccountId, Hash256};
 use rxrpl_protocol::{TransactionResult, keylet};
 use serde_json::{Value, json};
@@ -186,5 +189,84 @@ fn ledger_105517405_account_set_keeps_legacy_disallow_xrp() {
     check_reconstructed_transaction(
         include_str!("transactor_replay_fixtures/105517405.json"),
         TransactionResult::TesSuccess,
+    );
+}
+
+#[test]
+fn ledger_105531867_mpt_issuance_omits_explicit_defaults() {
+    let fixture: Value =
+        serde_json::from_str(include_str!("transactor_replay_fixtures/105531867.json")).unwrap();
+    let tx = &fixture["tx"];
+    let mut expected = fixture["oracle_meta"].clone();
+    let [account, directory, issuance] = expected["AffectedNodes"].as_array().unwrap().as_slice()
+    else {
+        panic!("expected three affected nodes");
+    };
+    let account = &account["ModifiedNode"];
+    let directory = &directory["ModifiedNode"];
+    let issuance = &issuance["CreatedNode"];
+    let modified = [account, directory];
+    let [account_key, dir_key]: [Hash256; 2] =
+        modified.map(|node| node["LedgerIndex"].as_str().unwrap().parse().unwrap());
+    let issuance_key = issuance["LedgerIndex"].as_str().unwrap().parse().unwrap();
+
+    let mut ledger = Ledger::genesis();
+    ledger.header.sequence = fixture["ledger"].as_u64().unwrap() as u32;
+    let mut final_entries = modified.map(|node| {
+        let mut fields = node["FinalFields"].clone();
+        fields["LedgerEntryType"] = node["LedgerEntryType"].clone();
+        fields
+    });
+    // Metadata omits Indexes. Seed the existing root page with a stand-in
+    // member to exercise appending to that page and preserving its contents.
+    let existing_index = Hash256::new([1; 32]).to_string();
+    final_entries[1]["Indexes"] = json!([existing_index]);
+    for (i, key) in [account_key, dir_key].into_iter().enumerate() {
+        let node = modified[i];
+        let fields = &mut final_entries[i];
+        let mut before = fields.clone();
+        if let Some(previous) = node["PreviousFields"].as_object() {
+            before.as_object_mut().unwrap().extend(previous.clone());
+        }
+        before["PreviousTxnID"] = node["PreviousTxnID"].clone();
+        before["PreviousTxnLgrSeq"] = node["PreviousTxnLgrSeq"].clone();
+        put_sle(&mut ledger, key, &before);
+
+        fields["PreviousTxnID"] = fixture["txid"].clone();
+        fields["PreviousTxnLgrSeq"] = fixture["ledger"].clone();
+    }
+    final_entries[1]["Indexes"] = json!([existing_index, issuance["LedgerIndex"]]);
+
+    let mut registry = TransactorRegistry::new();
+    handlers::register_phase_c3(&mut registry);
+    let engine = TxEngine::new(registry);
+    let rules = Rules::from_enabled(
+        ["MPTokensV1", "SortedDirectories", "fixPreviousTxnID"].map(feature_id),
+    );
+    let fees = FeeSettings {
+        base_fee: 10,
+        reserve_base: 1_000_000,
+        reserve_increment: 200_000,
+    };
+    let result = engine.apply(tx, &mut ledger, &rules, &fees).unwrap();
+    assert_eq!(result, TransactionResult::TesSuccess);
+    assert_eq!(expected["TransactionResult"], result.as_str());
+
+    let id = fixture["txid"].as_str().unwrap().parse().unwrap();
+    let mut leaf = BinaryParser::new(ledger.tx_map.get(&id).unwrap());
+    assert_eq!(leaf.read_vl_blob().unwrap(), encode(tx).unwrap());
+    expected["TransactionIndex"] = json!(0);
+    expected["TransactionResult"] = json!(result.code());
+    assert_eq!(leaf.read_vl_blob().unwrap(), encode(&expected).unwrap());
+
+    for (key, fields) in [account_key, dir_key].into_iter().zip(final_entries) {
+        assert_eq!(
+            decode_state(ledger.get_state(&key).unwrap()).unwrap(),
+            fields
+        );
+    }
+    assert_eq!(
+        hex::encode_upper(ledger.get_state(&issuance_key).unwrap()),
+        fixture["mainnet_sle"].as_str().unwrap(),
     );
 }

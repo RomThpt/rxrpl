@@ -8,21 +8,35 @@ use rxrpl_codec::CodecError;
 use rxrpl_codec::binary;
 use serde_json::Value;
 
+use crate::sle_defaults::omit_default_fields;
+
 /// Encode a JSON ledger entry to XRPL binary format.
 ///
-/// Parses `json_bytes` as JSON, then serializes to canonical XRPL binary.
-/// Falls back to storing the original bytes if:
-/// - The input is not valid JSON (raw data from tests)
-/// - The binary codec does not yet support all fields in this entry type
+/// Omits default-valued SoeDefault fields before serializing to canonical XRPL
+/// binary. Non-JSON input is passed through. Entries the binary codec cannot
+/// encode fall back to JSON.
 pub fn encode_sle(json_bytes: &[u8]) -> Result<Vec<u8>, CodecError> {
-    let value: Value = match serde_json::from_slice(json_bytes) {
+    let mut value: Value = match serde_json::from_slice(json_bytes) {
         Ok(v) => v,
         Err(_) => return Ok(json_bytes.to_vec()),
     };
+    let changed = omit_default_fields(&mut value);
     match binary::encode(&value) {
         Ok(binary) => Ok(binary),
+        Err(_) if changed => serde_json::to_vec(&value).map_err(CodecError::Json),
         Err(_) => Ok(json_bytes.to_vec()),
     }
+}
+
+/// Apply the ledger entry template to JSON writes before reading them back or
+/// comparing them for transaction metadata.
+pub fn normalize_sle_json(data: Vec<u8>) -> Vec<u8> {
+    if let Ok(mut value) = serde_json::from_slice(&data) {
+        if omit_default_fields(&mut value) {
+            return serde_json::to_vec(&value).expect("parsed JSON value serializes");
+        }
+    }
+    data
 }
 
 /// Decode XRPL binary to JSON bytes.
@@ -76,6 +90,89 @@ mod tests {
         assert_eq!(decoded["Sequence"], 1);
         assert_eq!(decoded["OwnerCount"], 0);
         assert_eq!(decoded["Flags"], 0);
+    }
+
+    #[test]
+    fn account_root_defaults_keep_required_and_optional_zeros() {
+        let expected = serde_json::json!({
+            "LedgerEntryType": "AccountRoot",
+            "Flags": 0,
+            "Balance": "0",
+            "OwnerCount": 0,
+            "TransferRate": 0,
+            "BurnedNFTokens": 1,
+        });
+        let mut explicit = expected.clone();
+        explicit["MintedNFTokens"] = 0.into();
+        assert_eq!(
+            encode_sle(&serde_json::to_vec(&explicit).unwrap()).unwrap(),
+            binary::encode(&expected).unwrap(),
+        );
+    }
+
+    #[test]
+    fn amm_omits_zero_trading_fee_but_keeps_zero_owner_node() {
+        let expected = serde_json::json!({
+            "LedgerEntryType": "AMM",
+            "Flags": 0,
+            "OwnerNode": "0000000000000000",
+        });
+        let mut explicit = expected.clone();
+        explicit["TradingFee"] = 0.into();
+        assert_eq!(
+            encode_sle(&serde_json::to_vec(&explicit).unwrap()).unwrap(),
+            binary::encode(&expected).unwrap(),
+        );
+    }
+
+    #[test]
+    fn mptoken_omits_decimal_zero_by_numeric_entry_type() {
+        let expected = serde_json::json!({
+            "LedgerEntryType": 0x007f,
+            "Flags": 0,
+            "LockedAmount": "0000000000000000",
+        });
+        let mut explicit = expected.clone();
+        explicit["MPTAmount"] = "0000000000000000".into();
+        assert_eq!(
+            encode_sle(&serde_json::to_vec(&explicit).unwrap()).unwrap(),
+            binary::encode(&expected).unwrap(),
+        );
+    }
+
+    #[test]
+    fn vault_omits_number_zero_and_preserves_optional_empty_data() {
+        let expected = serde_json::json!({
+            "LedgerEntryType": "Vault",
+            "Flags": 0,
+            "Data": "",
+            "AssetsTotal": "0.0000000000000001",
+        });
+        let mut explicit = expected.clone();
+        explicit["AssetsMaximum"] = "-0.00e+3".into();
+        assert_eq!(
+            encode_sle(&serde_json::to_vec(&explicit).unwrap()).unwrap(),
+            binary::encode(&expected).unwrap(),
+        );
+    }
+
+    #[test]
+    fn loan_broker_omits_empty_data_but_keeps_a_zero_byte() {
+        let expected = serde_json::json!({"LedgerEntryType": "LoanBroker", "Flags": 0});
+        let mut explicit = expected.clone();
+        explicit["Data"] = "".into();
+        explicit["OwnerCount"] = 0.into();
+        assert_eq!(
+            encode_sle(&serde_json::to_vec(&explicit).unwrap()).unwrap(),
+            binary::encode(&expected).unwrap(),
+        );
+        explicit["Data"] = "00".into();
+        let mut expected = expected;
+        expected["Data"] = "00".into();
+        assert_eq!(
+            encode_sle(&serde_json::to_vec(&explicit).unwrap()).unwrap(),
+            binary::encode(&expected).unwrap(),
+        );
     }
 
     #[test]
