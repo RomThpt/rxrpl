@@ -6680,11 +6680,16 @@ fn ledger_30000071_redeems_iou_to_issuer_with_self_issued_sendmax() {
         PaymentTransactor.apply(&mut ctx).unwrap(),
         TransactionResult::TesSuccess
     );
-    let left = holder_balance(&sandbox, ALICE, ISSUER, "JPY");
-    assert!(
-        (left - 0.99999999999).abs() < 1e-8,
-        "redeem leftover, got {left}"
-    );
+    let holder = decode_account_id(ALICE).unwrap();
+    let issuer = decode_account_id(ISSUER).unwrap();
+    let line = keylet::trust_line(&holder, &issuer, &helpers::currency_to_bytes("JPY"));
+    let entry: Value = serde_json::from_slice(&sandbox.read(&line).unwrap()).unwrap();
+    let stored = if holder.as_bytes() < issuer.as_bytes() {
+        "0.99999999999"
+    } else {
+        "-0.99999999999"
+    };
+    assert_eq!(entry["Balance"]["value"], stored);
 }
 
 /// 30000095 256D45D9: XRP→CNY→USD conversion with tfLimitQuality + tfPartialPayment

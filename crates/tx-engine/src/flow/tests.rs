@@ -110,6 +110,39 @@ fn normalizes_implied_issuers_and_deduplicates_default_strand() {
 }
 
 #[test]
+fn default_payment_ripples_between_distinct_issuers_of_one_currency() {
+    use crate::handlers::payment::PaymentTransactor;
+    use crate::transactor::Transactor;
+
+    let mut ledger = ledger();
+    line(&mut ledger, ALICE, BOB, "25", 0);
+    line(&mut ledger, BOB, CAROL, "15", 0);
+    line(&mut ledger, CAROL, DAN, "-10", 0);
+    let view = LedgerView::new(&ledger);
+    let mut sandbox = Sandbox::new(&view);
+    let tx = json!({
+        "Account": encode_account_id(&ALICE),
+        "Destination": encode_account_id(&DAN),
+        "Amount": Issue::new(usd(), CAROL).amount_json(Amount::Iou(IOUAmount::new(5, 0).unwrap())),
+        "SendMax": Issue::new(usd(), BOB).amount_json(Amount::Iou(IOUAmount::new(5, 0).unwrap())),
+    });
+    let rules = Rules::from_enabled([feature_id("Flow"), feature_id("fixUniversalNumber")]);
+    let fees = FeeSettings::default();
+    let result = PaymentTransactor.apply(&mut ApplyContext {
+        tx: &tx,
+        view: &mut sandbox,
+        rules: &rules,
+        fees: &fees,
+    });
+    assert_eq!(result, Ok(Ter::TesSuccess));
+    for (from, to, balance) in [(ALICE, BOB, "20"), (BOB, CAROL, "10"), (CAROL, DAN, "-15")] {
+        let key = keylet::trust_line(&from, &to, &usd());
+        assert_eq!(entry(&sandbox, &key).unwrap()["Balance"]["value"], balance);
+    }
+    assert_eq!(sandbox.into_changes().updates.len(), 3);
+}
+
+#[test]
 fn rejects_malformed_path_even_with_valid_default_strand() {
     let mut ledger = ledger();
     line(&mut ledger, ALICE, BOB, "25", 0);

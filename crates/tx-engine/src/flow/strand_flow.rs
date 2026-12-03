@@ -686,6 +686,12 @@ pub(super) fn preflight(tx: &Value) -> FlowResult<()> {
     if [payment.input.currency, payment.output.currency].contains(&bad_currency) {
         return Err(Ter::TemBadCurrency);
     }
+    if payment.source == payment.destination
+        && payment.input.currency == payment.output.currency
+        && tx.get("Paths").is_none()
+    {
+        return Err(Ter::TemRedundant);
+    }
     if payment.input.native() && payment.output.native() {
         return Err(if tx.get("SendMax").is_some() {
             Ter::TemBadSendXrpMax
