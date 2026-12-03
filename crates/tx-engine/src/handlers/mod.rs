@@ -66,6 +66,8 @@ pub mod set_hook;
 pub mod set_regular_key;
 pub mod signer_list_set;
 pub mod ticket_create;
+#[cfg(test)]
+mod transactor_replay_tests;
 pub mod trust_set;
 pub mod unl_modify;
 pub mod vault_clawback;

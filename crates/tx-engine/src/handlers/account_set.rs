@@ -1,6 +1,7 @@
 use super::escrow::{LSF_ALLOW_TRUST_LINE_LOCKING, token_escrow};
 use rxrpl_codec::address::classic::decode_account_id;
 use rxrpl_protocol::TransactionResult;
+use rxrpl_protocol::flags::account_set::TF_REQUIRE_DEST_TAG;
 use rxrpl_protocol::keylet;
 use serde_json::Value;
 
@@ -24,6 +25,12 @@ const ASF_DISALLOW_INCOMING_TRUSTLINE: u32 = 15;
 const ASF_ALLOW_TRUST_LINE_CLAWBACK: u32 = 16;
 const ASF_ALLOW_TRUST_LINE_LOCKING: u32 = 17;
 
+const TF_OPTIONAL_DEST_TAG: u32 = 0x0002_0000;
+const TF_REQUIRE_AUTH: u32 = 0x0004_0000;
+const TF_OPTIONAL_AUTH: u32 = 0x0008_0000;
+const TF_DISALLOW_XRP: u32 = 0x0010_0000;
+const TF_ALLOW_XRP: u32 = 0x0020_0000;
+
 /// Ledger flags corresponding to account set flags.
 const LSF_REQUIRE_DEST_TAG: u32 = 0x00020000;
 const LSF_REQUIRE_AUTH: u32 = 0x00040000;
@@ -39,11 +46,30 @@ const LSF_DISALLOW_INCOMING_PAY_CHAN: u32 = 0x10000000;
 const LSF_DISALLOW_INCOMING_TRUSTLINE: u32 = 0x20000000;
 const LSF_ALLOW_TRUST_LINE_CLAWBACK: u32 = 0x80000000;
 
+// Each legacy setting can be expressed in Flags or as a SetFlag/ClearFlag value.
+const LEGACY_FLAGS: [(u32, u32, u32, u32); 3] = [
+    (
+        ASF_REQUIRE_AUTH,
+        TF_REQUIRE_AUTH,
+        TF_OPTIONAL_AUTH,
+        LSF_REQUIRE_AUTH,
+    ),
+    (
+        ASF_REQUIRE_DEST,
+        TF_REQUIRE_DEST_TAG,
+        TF_OPTIONAL_DEST_TAG,
+        LSF_REQUIRE_DEST_TAG,
+    ),
+    (
+        ASF_DISALLOW_XRP,
+        TF_DISALLOW_XRP,
+        TF_ALLOW_XRP,
+        LSF_DISALLOW_XRP,
+    ),
+];
+
 fn asf_to_lsf(asf: u32, allow_token_escrow: bool) -> Option<u32> {
     match asf {
-        ASF_REQUIRE_DEST => Some(LSF_REQUIRE_DEST_TAG),
-        ASF_REQUIRE_AUTH => Some(LSF_REQUIRE_AUTH),
-        ASF_DISALLOW_XRP => Some(LSF_DISALLOW_XRP),
         ASF_DISABLE_MASTER => Some(LSF_DISABLE_MASTER),
         ASF_NO_FREEZE => Some(LSF_NO_FREEZE),
         ASF_GLOBAL_FREEZE => Some(LSF_GLOBAL_FREEZE),
@@ -67,12 +93,16 @@ pub struct AccountSetTransactor;
 
 impl Transactor for AccountSetTransactor {
     fn preflight(&self, ctx: &PreflightContext<'_>) -> Result<(), TransactionResult> {
-        let set_flag = ctx.tx.get("SetFlag").and_then(|v| v.as_u64());
-        let clear_flag = ctx.tx.get("ClearFlag").and_then(|v| v.as_u64());
-
-        // Cannot set and clear the same flag
-        if let (Some(sf), Some(cf)) = (set_flag, clear_flag) {
-            if sf == cf {
+        let flags = helpers::get_flags(ctx.tx);
+        let set_flag = helpers::get_u32_field(ctx.tx, "SetFlag").unwrap_or(0);
+        let clear_flag = helpers::get_u32_field(ctx.tx, "ClearFlag").unwrap_or(0);
+        if flags & !0xC03F_0000 != 0 || (set_flag != 0 && set_flag == clear_flag) {
+            return Err(TransactionResult::TemInvalidFlag);
+        }
+        for (asf, set_bit, clear_bit, _) in LEGACY_FLAGS {
+            if (set_flag == asf || flags & set_bit != 0)
+                && (clear_flag == asf || flags & clear_bit != 0)
+            {
                 return Err(TransactionResult::TemInvalidFlag);
             }
         }
@@ -104,12 +134,29 @@ impl Transactor for AccountSetTransactor {
             return Err(TransactionResult::TerNoAccount);
         }
 
+        let set_flag = helpers::get_u32_field(ctx.tx, "SetFlag");
+        if (set_flag == Some(ASF_REQUIRE_AUTH) || helpers::get_flags(ctx.tx) & TF_REQUIRE_AUTH != 0)
+            && let Some(bytes) = ctx.view.read(&keylet::owner_dir(&account_id))
+        {
+            let (_, account) = helpers::read_account_by_address(ctx.view, account_str)?;
+            if helpers::get_flags(&account) & LSF_REQUIRE_AUTH == 0 {
+                let directory: Value =
+                    serde_json::from_slice(&bytes).map_err(|_| TransactionResult::TefInternal)?;
+                if directory["Indexes"]
+                    .as_array()
+                    .is_some_and(|indexes| !indexes.is_empty())
+                    || directory["IndexNext"]
+                        .as_str()
+                        .and_then(|s| u64::from_str_radix(s, 16).ok())
+                        .unwrap_or(0)
+                        != 0
+                {
+                    return Err(TransactionResult::TecOwners);
+                }
+            }
+        }
+
         // Cannot set NoFreeze if GlobalFreeze is already set
-        let set_flag = ctx
-            .tx
-            .get("SetFlag")
-            .and_then(|v| v.as_u64())
-            .map(|v| v as u32);
         if set_flag == Some(ASF_NO_FREEZE) {
             if let Some(bytes) = ctx.view.read(&key) {
                 if let Ok(obj) = serde_json::from_slice::<Value>(&bytes) {
@@ -146,25 +193,27 @@ impl Transactor for AccountSetTransactor {
 
         let mut flags = obj["Flags"].as_u64().unwrap_or(0) as u32;
 
+        let tx_flags = helpers::get_flags(ctx.tx);
+        let set_flag = helpers::get_u32_field(ctx.tx, "SetFlag");
+        let clear_flag = helpers::get_u32_field(ctx.tx, "ClearFlag");
+        for (asf, set_bit, clear_bit, lsf) in LEGACY_FLAGS {
+            if set_flag == Some(asf) || tx_flags & set_bit != 0 {
+                flags |= lsf;
+            }
+            if clear_flag == Some(asf) || tx_flags & clear_bit != 0 {
+                flags &= !lsf;
+            }
+        }
+
         // Apply SetFlag
-        if let Some(asf) = ctx
-            .tx
-            .get("SetFlag")
-            .and_then(|v| v.as_u64())
-            .map(|v| v as u32)
-        {
+        if let Some(asf) = set_flag {
             if let Some(lsf) = asf_to_lsf(asf, token_escrow(ctx.rules)) {
                 flags |= lsf;
             }
         }
 
         // Apply ClearFlag
-        if let Some(asf) = ctx
-            .tx
-            .get("ClearFlag")
-            .and_then(|v| v.as_u64())
-            .map(|v| v as u32)
-        {
+        if let Some(asf) = clear_flag {
             if let Some(lsf) = asf_to_lsf(asf, token_escrow(ctx.rules)) {
                 flags &= !lsf;
             }
@@ -276,6 +325,129 @@ mod tests {
             .put_state(key, serde_json::to_vec(&obj).unwrap())
             .unwrap();
         key
+    }
+
+    #[test]
+    fn legacy_flags_set_clear_and_reject_contradictory_settings() {
+        let address = "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh";
+        let mut ledger = Ledger::genesis();
+        let key = setup_account(&mut ledger, address);
+        let fees = crate::FeeSettings::default();
+        let rules = Rules::new();
+        let view = LedgerView::new(&ledger);
+        let mut sandbox = Sandbox::new(&view);
+        let all_set = TF_REQUIRE_AUTH | TF_REQUIRE_DEST_TAG | TF_DISALLOW_XRP;
+        let all_clear = TF_OPTIONAL_AUTH | TF_OPTIONAL_DEST_TAG | TF_ALLOW_XRP;
+        for (flags, expected) in [
+            (
+                all_set,
+                LSF_REQUIRE_AUTH | LSF_REQUIRE_DEST_TAG | LSF_DISALLOW_XRP,
+            ),
+            (all_clear, 0),
+        ] {
+            let tx = serde_json::json!({"Account": address, "Flags": flags});
+            let mut ctx = ApplyContext {
+                tx: &tx,
+                view: &mut sandbox,
+                rules: &rules,
+                fees: &fees,
+            };
+            assert_eq!(
+                AccountSetTransactor.apply(&mut ctx),
+                Ok(TransactionResult::TesSuccess)
+            );
+            let account: Value = serde_json::from_slice(&sandbox.read(&key).unwrap()).unwrap();
+            assert_eq!(helpers::get_flags(&account), expected);
+        }
+
+        for (asf, set_bit, clear_bit, _) in LEGACY_FLAGS {
+            for tx in [
+                serde_json::json!({"Flags": set_bit | clear_bit}),
+                serde_json::json!({"Flags": set_bit, "ClearFlag": asf}),
+                serde_json::json!({"Flags": clear_bit, "SetFlag": asf}),
+            ] {
+                let ctx = PreflightContext {
+                    tx: &tx,
+                    rules: &rules,
+                    fees: &fees,
+                };
+                assert_eq!(
+                    AccountSetTransactor.preflight(&ctx),
+                    Err(TransactionResult::TemInvalidFlag)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn require_auth_checks_owner_directory_only_when_enabling() {
+        let address = "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh";
+        let id = decode_account_id(address).unwrap();
+        let mut ledger = Ledger::genesis();
+        let key = setup_account(&mut ledger, address);
+        let dir_key = keylet::owner_dir(&id);
+        let rules = Rules::new();
+        let legacy = serde_json::json!({
+            "TransactionType": "AccountSet",
+            "Account": address,
+            "Flags": TF_REQUIRE_AUTH,
+            "Sequence": 1,
+            "Fee": "12",
+        });
+        let modern = serde_json::json!({"Account": address, "SetFlag": ASF_REQUIRE_AUTH});
+        let preclaim = |ledger: &Ledger, tx| {
+            let view = LedgerView::new(ledger);
+            AccountSetTransactor.preclaim(&PreclaimContext {
+                tx,
+                view: &view,
+                rules: &rules,
+            })
+        };
+        assert_eq!(preclaim(&ledger, &legacy), Ok(()));
+        // An empty root with a linked overflow page is still a nonempty directory.
+        let directory = serde_json::json!({"LedgerEntryType": "DirectoryNode", "Indexes": [], "IndexNext": "0000000000000001"});
+        ledger
+            .put_state(dir_key, serde_json::to_vec(&directory).unwrap())
+            .unwrap();
+        assert_eq!(
+            preclaim(&ledger, &legacy),
+            Err(TransactionResult::TecOwners)
+        );
+        assert_eq!(
+            preclaim(&ledger, &modern),
+            Err(TransactionResult::TecOwners)
+        );
+        let mut registry = crate::TransactorRegistry::new();
+        crate::handlers::register_phase_a(&mut registry);
+        let engine = crate::TxEngine::new_without_sig_check(registry);
+        let fees = crate::FeeSettings::default();
+        let mut retry_ledger = ledger.clone();
+        assert_eq!(
+            engine
+                .apply_retriable(&legacy, &mut retry_ledger, &rules, &fees)
+                .unwrap(),
+            TransactionResult::TerOwners
+        );
+        assert!(retry_ledger.tx_map.is_empty());
+        assert_eq!(
+            retry_ledger.state_map.root_hash(),
+            ledger.state_map.root_hash()
+        );
+        assert_eq!(
+            engine
+                .apply(&legacy, &mut retry_ledger, &rules, &fees)
+                .unwrap(),
+            TransactionResult::TecOwners
+        );
+
+        let mut account: Value = serde_json::from_slice(ledger.get_state(&key).unwrap()).unwrap();
+        account["Flags"] = Value::from(LSF_REQUIRE_AUTH);
+        ledger
+            .put_state(key, serde_json::to_vec(&account).unwrap())
+            .unwrap();
+        assert_eq!(preclaim(&ledger, &legacy), Ok(()));
+        let clear = serde_json::json!({"Account": address, "Flags": TF_OPTIONAL_AUTH});
+        assert_eq!(preclaim(&ledger, &clear), Ok(()));
     }
 
     #[test]
