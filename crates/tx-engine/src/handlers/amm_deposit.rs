@@ -1,53 +1,265 @@
+use rxrpl_amendment::feature::feature_id;
+use rxrpl_amount::number::Number;
 use rxrpl_codec::address::classic::{decode_account_id, encode_account_id};
 use rxrpl_primitives::AccountId;
-use rxrpl_protocol::{TransactionResult, keylet};
+use rxrpl_protocol::{TransactionResult, flags::amm_deposit::*, keylet};
 
-use crate::amm_helpers;
+use crate::amm_helpers::{self, AmmIou};
 use crate::helpers;
 use crate::owner_dir::add_to_owner_dir;
 use crate::transactor::{ApplyContext, PreclaimContext, PreflightContext, Transactor};
+use crate::view::read_view::ReadView;
 
 pub struct AMMDepositTransactor;
 
 impl Transactor for AMMDepositTransactor {
     fn preflight(&self, ctx: &PreflightContext<'_>) -> Result<(), TransactionResult> {
+        let flags = helpers::get_u32_field(ctx.tx, "Flags").unwrap_or_default();
+        const MODES: u32 = TF_LP_TOKEN
+            | TF_SINGLE_ASSET
+            | TF_TWO_ASSET
+            | TF_ONE_ASSET_LP_TOKEN
+            | TF_LIMIT_LP_TOKEN
+            | TF_TWO_ASSET_IF_EMPTY;
+        const UNIVERSAL_FLAGS: u32 = 0xc000_0000;
+        if flags & !(MODES | UNIVERSAL_FLAGS) != 0 {
+            return Err(TransactionResult::TemInvalidFlag);
+        }
+        let amount = ctx.tx.get("Amount");
+        let amount2 = ctx.tx.get("Amount2");
+        let price = ctx.tx.get("EPrice");
+        let lp = ctx.tx.get("LPTokenOut");
+        let fee = ctx.tx.get("TradingFee");
+        let valid = match flags & MODES {
+            TF_LP_TOKEN => {
+                lp.is_some()
+                    && amount.is_some() == amount2.is_some()
+                    && price.is_none()
+                    && fee.is_none()
+            }
+            TF_SINGLE_ASSET => {
+                amount.is_some() && amount2.is_none() && price.is_none() && fee.is_none()
+            }
+            TF_TWO_ASSET => {
+                amount.is_some() && amount2.is_some() && price.is_none() && fee.is_none()
+            }
+            TF_ONE_ASSET_LP_TOKEN => {
+                amount.is_some()
+                    && lp.is_some()
+                    && amount2.is_none()
+                    && price.is_none()
+                    && fee.is_none()
+            }
+            TF_LIMIT_LP_TOKEN => {
+                amount.is_some()
+                    && price.is_some()
+                    && lp.is_none()
+                    && amount2.is_none()
+                    && fee.is_none()
+            }
+            TF_TWO_ASSET_IF_EMPTY => {
+                amount.is_some() && amount2.is_some() && lp.is_none() && price.is_none()
+            }
+            _ => false,
+        };
+        if !valid {
+            return Err(TransactionResult::TemMalformed);
+        }
+
         let asset = ctx.tx.get("Asset").ok_or(TransactionResult::TemMalformed)?;
         let asset2 = ctx
             .tx
             .get("Asset2")
             .ok_or(TransactionResult::TemMalformed)?;
-
+        let pair = [
+            amm_helpers::asset_to_bytes(asset)?,
+            amm_helpers::asset_to_bytes(asset2)?,
+        ];
+        if pair[0] == pair[1] {
+            return Err(TransactionResult::TemBadAmmTokens);
+        }
         amm_helpers::validate_asset(asset)?;
         amm_helpers::validate_asset(asset2)?;
 
-        // Two-asset deposit (default) requires both Amount + Amount2; the
-        // tfSingleAsset variant requires exactly one. Any present amount must be
-        // strictly positive (fractional IOU values included).
-        let amount = ctx.tx.get("Amount");
-        let amount2 = ctx.tx.get("Amount2");
-        let pos1 = amount.map(amm_helpers::amount_is_positive).unwrap_or(false);
-        let pos2 = amount2
-            .map(amm_helpers::amount_is_positive)
-            .unwrap_or(false);
-        if amount.is_some() && !pos1 {
-            return Err(TransactionResult::TemBadAmount);
+        let amount_issue = |field: &serde_json::Value| {
+            let asset = amm_helpers::asset_spec_from_amount(field)
+                .ok_or(TransactionResult::TemBadAmount)?;
+            amm_helpers::validate_asset(&asset)?;
+            amm_helpers::asset_to_bytes(&asset)
+        };
+        let issue = amount.map(amount_issue).transpose()?;
+        let issue2 = amount2.map(amount_issue).transpose()?;
+        if issue.is_some() && issue == issue2
+            || lp.is_some_and(|lp| !amm_helpers::amount_is_positive(lp))
+        {
+            return Err(TransactionResult::TemBadAmmTokens);
         }
-        if amount2.is_some() && !pos2 {
-            return Err(TransactionResult::TemBadAmount);
+        for (field, asset, allow_zero) in
+            [(amount, issue, price.is_some()), (amount2, issue2, false)]
+        {
+            if let Some((field, asset)) = field.zip(asset) {
+                if !pair.contains(&asset) {
+                    return Err(TransactionResult::TemBadAmmTokens);
+                }
+                if !(amm_helpers::amount_is_positive(field) || allow_zero && amount_is_zero(field))
+                {
+                    return Err(TransactionResult::TemBadAmount);
+                }
+            }
         }
-        if !pos1 && !pos2 {
-            return Err(TransactionResult::TemBadAmount);
+        if let Some(price) = price {
+            if Some(amount_issue(price)?) != issue {
+                return Err(TransactionResult::TemBadAmmTokens);
+            }
+            if !amm_helpers::amount_is_positive(price) {
+                return Err(TransactionResult::TemBadAmount);
+            }
+        }
+        if fee
+            .and_then(serde_json::Value::as_u64)
+            .is_some_and(|fee| fee > 1000)
+        {
+            return Err(TransactionResult::TemBadFee);
         }
         Ok(())
     }
 
     fn preclaim(&self, ctx: &PreclaimContext<'_>) -> Result<(), TransactionResult> {
+        let _scale = amm_helpers::amm_number_scale_guard(ctx.rules);
         let account_str = helpers::get_account(ctx.tx)?;
-        helpers::read_account_by_address(ctx.view, account_str)?;
-
+        let depositor =
+            decode_account_id(account_str).map_err(|_| TransactionResult::TemInvalidAccountId)?;
+        let (_, account) = helpers::read_account_by_address(ctx.view, account_str)?;
         let amm_key = amm_helpers::compute_amm_key_from_tx(ctx.tx)?;
-        amm_helpers::read_amm(ctx.view, &amm_key)?;
+        let amm = amm_helpers::read_amm(ctx.view, &amm_key).map_err(|err| match err {
+            TransactionResult::TecNoEntry => TransactionResult::TerNoAmm,
+            other => other,
+        })?;
+        let (amm_account, lp_currency, total_lp) = deposit_amm_fields(&amm)?;
+        let pool = [&amm["Asset"], &amm["Asset2"]];
+        let lp = ctx.tx.get("LPTokenOut");
+        let flags = helpers::get_u32_field(ctx.tx, "Flags").unwrap_or_default();
+        let is_lp_token = flags & TF_LP_TOKEN != 0;
+        let empty_deposit = flags & TF_TWO_ASSET_IF_EMPTY != 0;
+        if empty_deposit && !total_lp.is_zero() {
+            return Err(TransactionResult::TecAmmNotEmpty);
+        }
+        if !empty_deposit && total_lp.is_zero() {
+            return Err(TransactionResult::TecAmmEmpty);
+        }
+        for asset in pool {
+            let leg = DepositLeg::from_asset(asset)?;
+            let balance = leg_pool_number(ctx.view, &amm_account, &leg);
+            if (empty_deposit && !balance.is_zero())
+                || (!empty_deposit && (balance.is_zero() || balance.negative()))
+            {
+                return Err(TransactionResult::TecInternalError);
+            }
+        }
+        if total_lp < rxrpl_amount::IOUAmount::ZERO {
+            return Err(TransactionResult::TecInternalError);
+        }
 
+        let unified_freeze = ctx.rules.enabled(&feature_id("fixCleanup3_3_0"));
+        if unified_freeze || ctx.rules.enabled(&feature_id("AMMClawback")) {
+            for field in ["Asset", "Asset2"] {
+                if let Some(iou) = AmmIou::read(ctx.view, &ctx.tx[field])? {
+                    iou.require_auth(ctx.view, &depositor)?;
+                    if iou.globally_frozen()
+                        || iou.individually_frozen(ctx.view, &depositor)
+                        || unified_freeze && iou.individually_frozen(ctx.view, &amm_account)
+                    {
+                        return Err(TransactionResult::TecFrozen);
+                    }
+                }
+            }
+        }
+
+        let lp_currency_bytes = helpers::currency_to_bytes(lp_currency);
+        let lp_line_exists = ctx.view.exists(&keylet::trust_line(
+            &depositor,
+            &amm_account,
+            &lp_currency_bytes,
+        ));
+        let xrp_liquid = |owner_adj| {
+            helpers::get_balance(&account).saturating_sub(
+                ctx.view
+                    .fees()
+                    .account_reserve(helpers::get_owner_count(&account) + owner_adj),
+            )
+        };
+        let amounts = [ctx.tx.get("Amount"), ctx.tx.get("Amount2")];
+        for (pool_asset, amount) in pool.into_iter().zip(amounts) {
+            let (asset, amount) = if is_lp_token {
+                (pool_asset.clone(), None)
+            } else if let Some(amount) = amount {
+                let asset = amm_helpers::asset_spec_from_amount(amount)
+                    .ok_or(TransactionResult::TemBadAmount)?;
+                (asset, Some(amount))
+            } else {
+                continue;
+            };
+            let iou = AmmIou::read(ctx.view, &asset)?;
+            if let Some(iou) = &iou {
+                iou.require_auth(ctx.view, &depositor)?;
+                if !unified_freeze
+                    && (iou.globally_frozen()
+                        || iou.individually_frozen(ctx.view, &amm_account)
+                        || iou.individually_frozen(ctx.view, &depositor))
+                {
+                    return Err(TransactionResult::TecFrozen);
+                }
+            }
+            if let Some(amount) = amount {
+                if let Some(iou) = iou {
+                    if depositor != iou.issuer {
+                        let holding = amm_helpers::iou_holding_number(
+                            ctx.view,
+                            &depositor,
+                            &iou.issuer,
+                            &iou.currency,
+                        );
+                        if holding
+                            .sub(&Number::from_iou(&amm_helpers::parse_iou_value(
+                                amount["value"].as_str().unwrap_or("0"),
+                            )))
+                            .negative()
+                        {
+                            return Err(TransactionResult::TecUnfundedAmm);
+                        }
+                    }
+                } else if xrp_liquid(u32::from(!lp_line_exists))
+                    < amount
+                        .as_str()
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or_default()
+                {
+                    return Err(if lp_line_exists {
+                        TransactionResult::TecUnfundedAmm
+                    } else {
+                        TransactionResult::TecInsufReserveLine
+                    });
+                }
+            }
+        }
+
+        if let Some(lp) = lp {
+            if amm_helpers::asset_spec_from_amount(lp)
+                .and_then(|asset| amm_helpers::asset_to_bytes(&asset).ok())
+                != Some((lp_currency_bytes, *amm_account.as_bytes()))
+            {
+                return Err(TransactionResult::TemBadAmmTokens);
+            }
+        }
+        let lp_holding =
+            amm_helpers::iou_holding_number(ctx.view, &depositor, &amm_account, &lp_currency_bytes);
+        let lp_issue = &amm["LPTokenBalance"];
+        let lp_frozen = AmmIou::read(ctx.view, lp_issue)?.is_some_and(|iou| {
+            iou.globally_frozen() || iou.individually_frozen(ctx.view, &depositor)
+        });
+        if (lp_holding.is_zero() || lp_frozen) && xrp_liquid(1) == 0 {
+            return Err(TransactionResult::TecInsufReserveLine);
+        }
         Ok(())
     }
 
@@ -60,34 +272,20 @@ impl Transactor for AMMDepositTransactor {
         let account_id =
             decode_account_id(account_str).map_err(|_| TransactionResult::TemInvalidAccountId)?;
 
-        let amount_field = ctx.tx.get("Amount");
-        let amount2_field = ctx.tx.get("Amount2");
-        let deposit1 = amount_field
-            .and_then(amm_helpers::amount_value_drops_or_iou)
-            .unwrap_or(0);
-        let deposit2 = amount2_field
-            .and_then(amm_helpers::amount_value_drops_or_iou)
-            .unwrap_or(0);
-        let pos1 = amount_field
-            .map(amm_helpers::amount_is_positive)
-            .unwrap_or(false);
-        let pos2 = amount2_field
-            .map(amm_helpers::amount_is_positive)
-            .unwrap_or(false);
-        if !pos1 && !pos2 {
-            return Err(TransactionResult::TemBadAmount);
-        }
-
         let amm_key = amm_helpers::compute_amm_key_from_tx(ctx.tx)?;
         let mut amm = amm_helpers::read_amm(ctx.view, &amm_key)?;
-
-        // rippled AMMDeposit::preclaim runs the funding + new-line reserve checks
-        // before doApply; mirror them here (our engine consumes fee+sequence
-        // centrally just before apply, so a CLAIMED tec must surface from apply
-        // to charge them). Returns tecUNFUNDED_AMM / tecINSUF_RESERVE_LINE with
-        // no deposit when the depositor cannot fund the amounts or the new
-        // LP-token trust line.
-        self.check_deposit_funding(ctx, &account_id, &amm)?;
+        let amount_field = ctx.tx.get("Amount");
+        let amount2_field = ctx.tx.get("Amount2");
+        let flags = helpers::get_u32_field(ctx.tx, "Flags").unwrap_or_default();
+        if flags & TF_LP_TOKEN != 0 {
+            return self.two_asset_deposit(ctx, &account_id, &amm_key, &mut amm);
+        }
+        let deposit1 = amount_field
+            .and_then(amm_helpers::amount_value_drops_or_iou)
+            .unwrap_or_default();
+        let deposit2 = amount2_field
+            .and_then(amm_helpers::amount_value_drops_or_iou)
+            .unwrap_or_default();
 
         // Single-asset XRP deposit on the real (rippled) AMM model: the pool
         // balance is the AMM account's own XRP balance, LP tokens are minted by
@@ -115,9 +313,8 @@ impl Transactor for AMMDepositTransactor {
 
         // Two-asset (proportional) deposit on the real AMM model: both Amount
         // and Amount2 present, each an XRP or IOU leg.
-        if let (Some(a1), Some(a2)) = (amount_field, amount2_field) {
-            let (a1, a2) = (a1.clone(), a2.clone());
-            return self.two_asset_deposit(ctx, &account_id, &amm_key, &mut amm, &a1, &a2);
+        if amount_field.is_some() && amount2_field.is_some() {
+            return self.two_asset_deposit(ctx, &account_id, &amm_key, &mut amm);
         }
 
         // Fallback (unreachable for valid deposits): legacy approximate model.
@@ -162,127 +359,6 @@ impl Transactor for AMMDepositTransactor {
 }
 
 impl AMMDepositTransactor {
-    /// rippled `AMMDeposit::preclaim` funding + reserve checks, run from apply so
-    /// a CLAIMED tec charges fee+sequence (the engine consumes those centrally
-    /// just before apply, after preclaim, so a preclaim-style tec must surface
-    /// here). For each present Amount/Amount2: an XRP leg must be covered by the
-    /// depositor's spendable XRP — balance minus `accountReserve`, with one extra
-    /// owned object counted when no LP-token line exists yet — else
-    /// tecINSUF_RESERVE_LINE (no line) or tecUNFUNDED_AMM (line already present);
-    /// an IOU leg must be covered by the depositor's holding of that asset (or the
-    /// depositor is its issuer), else tecUNFUNDED_AMM. Finally, when the depositor
-    /// holds no LP yet, the deposit creates a new LP-token trust line, so the
-    /// spendable XRP for `OwnerCount + 1` must be strictly positive, else
-    /// tecINSUF_RESERVE_LINE. Mirrors AMMDeposit.cpp's `balance` lambda and the
-    /// trailing `ammLPHolds == 0` reserve guard.
-    fn check_deposit_funding(
-        &self,
-        ctx: &mut ApplyContext<'_>,
-        depositor: &rxrpl_primitives::AccountId,
-        amm: &serde_json::Value,
-    ) -> Result<(), TransactionResult> {
-        use rxrpl_amount::number::Number;
-
-        let acct_key = keylet::account(depositor);
-        let acct_bytes = ctx
-            .view
-            .read(&acct_key)
-            .ok_or(TransactionResult::TerNoAccount)?;
-        let account: serde_json::Value =
-            serde_json::from_slice(&acct_bytes).map_err(|_| TransactionResult::TefInternal)?;
-        // rippled's preclaim runs before the fee is paid (mPriorBalance); the
-        // engine already consumed it centrally, so add it back.
-        let prior_balance = helpers::get_balance(&account).saturating_add(helpers::get_fee(ctx.tx));
-        let owner_count = helpers::get_owner_count(&account);
-
-        let amm_account = decode_account_id(
-            amm["Account"]
-                .as_str()
-                .ok_or(TransactionResult::TefInternal)?,
-        )
-        .map_err(|_| TransactionResult::TefInternal)?;
-        let lp_cur_bytes: [u8; 20] = amm
-            .get("LPTokenBalance")
-            .and_then(|b| b.get("currency"))
-            .and_then(|v| v.as_str())
-            .and_then(|c| hex::decode(c).ok())
-            .and_then(|b| b.try_into().ok())
-            .ok_or(TransactionResult::TefInternal)?;
-        // rippled distinguishes two predicates: `!sle` (the LP-token line is
-        // absent) gates the reserve adjustment in the per-leg `balance` check,
-        // while `ammLPHolds == 0` (the depositor holds zero LP — true when the
-        // line is absent OR present with a zero balance) gates the trailing
-        // new-line reserve guard.
-        let lp_line = ctx
-            .view
-            .read(&keylet::trust_line(depositor, &amm_account, &lp_cur_bytes));
-        let lp_line_exists = lp_line.is_some();
-        let amm_lp_holds_zero = match &lp_line {
-            None => true,
-            Some(bytes) => serde_json::from_slice::<serde_json::Value>(bytes)
-                .ok()
-                .and_then(|line| {
-                    line["Balance"]["value"]
-                        .as_str()
-                        .map(|v| amm_helpers::parse_iou_value(v.trim_start_matches('-')).is_zero())
-                })
-                .unwrap_or(true),
-        };
-
-        // xrpLiquid(ownerCountAdj): spendable XRP after the reserve, clamped at 0.
-        let xrp_liquid = |owner_adj: u32| -> i128 {
-            let reserve = ctx.fees.account_reserve(owner_count + owner_adj) as i128;
-            (prior_balance as i128 - reserve).max(0)
-        };
-
-        // rippled `balance(deposit)` for each present leg.
-        for field in ["Amount", "Amount2"] {
-            let Some(amount) = ctx.tx.get(field) else {
-                continue;
-            };
-            if let Some(s) = amount.as_str() {
-                // XRP leg.
-                let deposit = s.parse::<u64>().unwrap_or(0) as i128;
-                let owner_adj = u32::from(!lp_line_exists);
-                if xrp_liquid(owner_adj) < deposit {
-                    return Err(if lp_line_exists {
-                        TransactionResult::TecUnfundedAmm
-                    } else {
-                        TransactionResult::TecInsufReserveLine
-                    });
-                }
-                continue;
-            }
-            // IOU leg.
-            let issuer = decode_account_id(
-                amount["issuer"]
-                    .as_str()
-                    .ok_or(TransactionResult::TemBadIssuer)?,
-            )
-            .map_err(|_| TransactionResult::TemInvalidAccountId)?;
-            // The depositor as the asset's issuer always has the funds.
-            if depositor.as_bytes() == issuer.as_bytes() {
-                continue;
-            }
-            let currency =
-                helpers::currency_to_bytes(amount["currency"].as_str().unwrap_or_default());
-            let holding = amm_helpers::iou_holding_number(ctx.view, depositor, &issuer, &currency);
-            let deposit = Number::from_iou(&amm_helpers::parse_iou_value(
-                amount["value"].as_str().unwrap_or("0"),
-            ));
-            // holding < deposit -> underfunded.
-            if holding.sub(&deposit).negative() {
-                return Err(TransactionResult::TecUnfundedAmm);
-            }
-        }
-
-        // New LP-token trust line reserve (rippled: ammLPHolds == 0).
-        if amm_lp_holds_zero && xrp_liquid(1) <= 0 {
-            return Err(TransactionResult::TecInsufReserveLine);
-        }
-        Ok(())
-    }
-
     /// rippled `AMMDeposit::deposit`'s post-fee `checkBalance`, run on the
     /// *re-derived* deposit amount of one leg before it is sent to the pool.
     /// Unlike the preclaim check (pre-fee, requested amounts), this runs after
@@ -301,6 +377,9 @@ impl AMMDepositTransactor {
         leg: &DepositLeg,
         dep: &rxrpl_amount::number::Number,
     ) -> Result<(), TransactionResult> {
+        if dep.is_zero() || dep.negative() {
+            return Err(TransactionResult::TemBadAmount);
+        }
         match leg {
             DepositLeg::Xrp => {
                 let deposit_drops = dep.to_xrp_drops() as i128;
@@ -357,7 +436,7 @@ impl AMMDepositTransactor {
             .to_string();
         let amm_account =
             decode_account_id(&amm_account_str).map_err(|_| TransactionResult::TefInternal)?;
-        let tfee = deposit_trading_fee(amm, depositor, ctx.view.parent_close_time());
+        let tfee = amm_trading_fee(amm, depositor, ctx.view.parent_close_time());
         let lpt = amm
             .get("LPTokenBalance")
             .ok_or(TransactionResult::TefInternal)?;
@@ -469,7 +548,7 @@ impl AMMDepositTransactor {
                 .ok_or(TransactionResult::TefInternal)?,
         )
         .map_err(|_| TransactionResult::TefInternal)?;
-        let tfee = deposit_trading_fee(amm, depositor, ctx.view.parent_close_time());
+        let tfee = amm_trading_fee(amm, depositor, ctx.view.parent_close_time());
         let lpt = amm
             .get("LPTokenBalance")
             .ok_or(TransactionResult::TefInternal)?;
@@ -587,66 +666,99 @@ impl AMMDepositTransactor {
         Ok(TransactionResult::TesSuccess)
     }
 
-    /// Two-asset proportional deposit (`equalDepositLimit`): both Amount and
-    /// Amount2 present, each an XRP or IOU leg. Deposits asset1 in full and the
-    /// proportional asset2; if asset2 is the binding limit, deposits asset2 in
-    /// full and the proportional asset1.
+    /// Two-asset proportional deposit by LP tokens or per-asset limits.
     fn two_asset_deposit(
         &self,
         ctx: &mut ApplyContext<'_>,
         depositor: &rxrpl_primitives::AccountId,
         amm_key: &rxrpl_primitives::Hash256,
         amm: &mut serde_json::Value,
-        amount1_field: &serde_json::Value,
-        amount2_field: &serde_json::Value,
     ) -> Result<TransactionResult, TransactionResult> {
-        use rxrpl_amount::number::Number;
+        use rxrpl_amount::IOUAmount;
+        use rxrpl_amount::number::{RoundModeGuard, RoundingMode};
 
-        let amm_account = decode_account_id(
-            amm["Account"]
-                .as_str()
-                .ok_or(TransactionResult::TefInternal)?,
-        )
-        .map_err(|_| TransactionResult::TefInternal)?;
-        let lpt = amm
-            .get("LPTokenBalance")
-            .ok_or(TransactionResult::TefInternal)?;
-        let lp_currency_hex = lpt["currency"]
-            .as_str()
-            .ok_or(TransactionResult::TefInternal)?
-            .to_string();
-        let total_lp = amm_helpers::parse_iou_value(lpt["value"].as_str().unwrap_or("0"));
+        let (amm_account, lp_currency_hex, total_lp) = deposit_amm_fields(amm)?;
+        let lp_currency_hex = lp_currency_hex.to_owned();
+        let amount1_field = ctx.tx.get("Amount");
+        let amount2_field = ctx.tx.get("Amount2");
+        let flags = helpers::get_u32_field(ctx.tx, "Flags").unwrap_or_default();
+        let fix_rounding = ctx.rules.enabled(&feature_id("fixAMMv1_3"));
 
-        let leg1 = DepositLeg::parse(amount1_field)?;
-        let leg2 = DepositLeg::parse(amount2_field)?;
-        let amount1 = leg_requested_number(amount1_field, &leg1);
-        let amount2 = leg_requested_number(amount2_field, &leg2);
-        let pool1 = leg_pool_number(ctx, &amm_account, &leg1);
-        let pool2 = leg_pool_number(ctx, &amm_account, &leg2);
+        let (leg1, leg2) = if let (Some(a1), Some(a2)) = (amount1_field, amount2_field) {
+            (DepositLeg::parse(a1)?, DepositLeg::parse(a2)?)
+        } else {
+            (
+                DepositLeg::from_asset(&amm["Asset"])?,
+                DepositLeg::from_asset(&amm["Asset2"])?,
+            )
+        };
+        let pool1 = leg_pool_number(ctx.view, &amm_account, &leg1);
+        let pool2 = leg_pool_number(ctx.view, &amm_account, &leg2);
 
         let gt = |a: &Number, b: &Number| {
-            let d = a.sub(b);
-            !d.negative() && !d.is_zero()
+            let diff = a.sub(b);
+            !diff.negative() && !diff.is_zero()
         };
-        let frac_by_tokens = |tokens: &rxrpl_amount::IOUAmount| {
-            Number::from_iou(tokens).div(&Number::from_iou(&total_lp))
-        };
-
-        // asset1 in full, asset2 proportional.
-        let frac = amount1.div(&pool1);
-        let tokens = amm_helpers::rounded_lp_tokens_deposit(&total_lp, &frac);
-        let amount2_dep = leg_rounded_asset(&leg2, &pool2, &frac_by_tokens(&tokens));
-        let (dep1, dep2, tokens) = if !gt(&amount2_dep, &amount2) {
-            (amount1, amount2_dep, tokens)
-        } else {
-            // asset2 is the binding limit: asset2 in full, asset1 proportional.
-            let frac = amount2.div(&pool2);
-            let tokens = amm_helpers::rounded_lp_tokens_deposit(&total_lp, &frac);
-            let amount1_dep = leg_rounded_asset(&leg1, &pool1, &frac_by_tokens(&tokens));
-            if gt(&amount1_dep, &amount1) {
-                return Ok(TransactionResult::TecAmmFailed);
+        let (dep1, dep2, tokens) = if flags & TF_LP_TOKEN != 0 {
+            let lp = &ctx.tx["LPTokenOut"];
+            let requested = amm_helpers::parse_iou_value(lp["value"].as_str().unwrap_or("0"));
+            let total = Number::from_iou(&total_lp);
+            let tokens = {
+                let _round = RoundModeGuard::new(RoundingMode::Downward);
+                let new_total = total.add(&Number::from_iou(&requested)).to_iou();
+                Number::from_iou(&new_total).sub(&total).to_iou()
+            };
+            if tokens <= IOUAmount::ZERO {
+                return Err(TransactionResult::TecAmmInvalidTokens);
             }
-            (amount1_dep, amount2, tokens)
+            let quote_tokens = if fix_rounding { tokens } else { requested };
+            let frac =
+                Number::from_iou(&amm_helpers::stamount_divide_iou(&quote_tokens, &total_lp));
+            let quote = |leg: &DepositLeg, pool: &Number| {
+                if fix_rounding {
+                    return leg_rounded_asset(leg, pool, &frac);
+                }
+                let amount = leg.round_nearest(&pool.mul(&frac));
+                if tokens == requested {
+                    return amount;
+                }
+                let ratio = Number::from_iou(&tokens).div(&Number::from_iou(&requested));
+                let adjusted = leg.round_nearest(&amount.mul(&ratio));
+                if !ctx.rules.enabled(&feature_id("fixAMMv1_1")) && gt(&adjusted, &amount) {
+                    amount
+                } else {
+                    adjusted
+                }
+            };
+            let dep1 = quote(&leg1, &pool1);
+            let dep2 = quote(&leg2, &pool2);
+            if amount1_field.is_some_and(|a| gt(&leg_requested_number(a, &leg1), &dep1))
+                || amount2_field.is_some_and(|a| gt(&leg_requested_number(a, &leg2), &dep2))
+            {
+                return Err(TransactionResult::TecAmmFailed);
+            }
+            (dep1, dep2, tokens)
+        } else {
+            let amount1 =
+                leg_requested_number(amount1_field.ok_or(TransactionResult::TemMalformed)?, &leg1);
+            let amount2 =
+                leg_requested_number(amount2_field.ok_or(TransactionResult::TemMalformed)?, &leg2);
+            let frac_by_tokens =
+                |tokens: &IOUAmount| Number::from_iou(tokens).div(&Number::from_iou(&total_lp));
+            let frac = amount1.div(&pool1);
+            let tokens = amm_helpers::rounded_lp_tokens_deposit(&total_lp, &frac);
+            let amount2_dep = leg_rounded_asset(&leg2, &pool2, &frac_by_tokens(&tokens));
+            if !gt(&amount2_dep, &amount2) {
+                (amount1, amount2_dep, tokens)
+            } else {
+                let frac = amount2.div(&pool2);
+                let tokens = amm_helpers::rounded_lp_tokens_deposit(&total_lp, &frac);
+                let amount1_dep = leg_rounded_asset(&leg1, &pool1, &frac_by_tokens(&tokens));
+                if gt(&amount1_dep, &amount1) {
+                    return Err(TransactionResult::TecAmmFailed);
+                }
+                (amount1_dep, amount2, tokens)
+            }
         };
 
         // Post-fee funds re-check on the derived amounts (rippled deposit()).
@@ -718,17 +830,59 @@ enum DepositLeg {
 impl DepositLeg {
     fn parse(field: &serde_json::Value) -> Result<Self, TransactionResult> {
         if field.is_string() {
-            return Ok(DepositLeg::Xrp);
+            return Ok(Self::Xrp);
         }
-        let issuer = decode_account_id(
-            field["issuer"]
-                .as_str()
-                .ok_or(TransactionResult::TemBadIssuer)?,
-        )
-        .map_err(|_| TransactionResult::TemInvalidAccountId)?;
-        let currency = helpers::currency_to_bytes(field["currency"].as_str().unwrap_or_default());
-        Ok(DepositLeg::Iou { issuer, currency })
+        Self::from_asset(field)
     }
+
+    fn from_asset(field: &serde_json::Value) -> Result<Self, TransactionResult> {
+        let (currency, issuer) = amm_helpers::asset_to_bytes(field)?;
+        if currency == [0; 20] {
+            Ok(Self::Xrp)
+        } else {
+            Ok(Self::Iou {
+                issuer: AccountId::from(issuer),
+                currency,
+            })
+        }
+    }
+
+    fn round_nearest(&self, n: &Number) -> Number {
+        match self {
+            Self::Xrp => Number::from_int(n.to_i64()),
+            Self::Iou { .. } => Number::from_iou(&n.to_iou()),
+        }
+    }
+}
+
+fn deposit_amm_fields(
+    amm: &serde_json::Value,
+) -> Result<(AccountId, &str, rxrpl_amount::IOUAmount), TransactionResult> {
+    let account = decode_account_id(
+        amm["Account"]
+            .as_str()
+            .ok_or(TransactionResult::TefInternal)?,
+    )
+    .map_err(|_| TransactionResult::TefInternal)?;
+    let lp = &amm["LPTokenBalance"];
+    let currency = lp["currency"]
+        .as_str()
+        .ok_or(TransactionResult::TefInternal)?;
+    let total = rxrpl_amount::IOUAmount::from_decimal_string(
+        lp["value"].as_str().ok_or(TransactionResult::TefInternal)?,
+    )
+    .map_err(|_| TransactionResult::TefInternal)?;
+    Ok((account, currency, total))
+}
+
+fn amount_is_zero(field: &serde_json::Value) -> bool {
+    if let Some(value) = field.as_str() {
+        return value.parse::<i64>() == Ok(0);
+    }
+    field["value"]
+        .as_str()
+        .and_then(|v| rxrpl_amount::IOUAmount::from_decimal_string(v).ok())
+        .is_some_and(|v| v.is_zero())
 }
 
 /// The requested deposit amount of a leg as a `Number` (drops for XRP, IOU
@@ -753,7 +907,7 @@ fn leg_requested_number(
 
 /// The AMM's pool balance for a leg as a `Number`.
 fn leg_pool_number(
-    ctx: &ApplyContext<'_>,
+    view: &dyn ReadView,
     amm_account: &rxrpl_primitives::AccountId,
     leg: &DepositLeg,
 ) -> rxrpl_amount::number::Number {
@@ -761,8 +915,7 @@ fn leg_pool_number(
     match leg {
         DepositLeg::Xrp => {
             let key = keylet::account(amm_account);
-            let bal = ctx
-                .view
+            let bal = view
                 .read(&key)
                 .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
                 .map(|a| helpers::get_balance(&a))
@@ -770,7 +923,7 @@ fn leg_pool_number(
             Number::from_int(bal as i64)
         }
         DepositLeg::Iou { issuer, currency } => {
-            amm_helpers::iou_holding_number(ctx.view, amm_account, issuer, currency)
+            amm_helpers::iou_holding_number(view, amm_account, issuer, currency)
         }
     }
 }
@@ -817,14 +970,17 @@ fn apply_leg(
                 .map_err(|_| TransactionResult::TefInternal)?;
         }
         DepositLeg::Iou { issuer, currency } => {
-            let dep_hold = amm_helpers::iou_holding_number(ctx.view, depositor, issuer, currency);
-            amm_helpers::set_iou_holding(
-                ctx.view,
-                depositor,
-                issuer,
-                currency,
-                &dep_hold.sub(dep),
-            )?;
+            if depositor != issuer {
+                let holding =
+                    amm_helpers::iou_holding_number(ctx.view, depositor, issuer, currency);
+                amm_helpers::set_iou_holding(
+                    ctx.view,
+                    depositor,
+                    issuer,
+                    currency,
+                    &holding.sub(dep),
+                )?;
+            }
             amm_helpers::set_iou_holding(ctx.view, amm_account, issuer, currency, &pool.add(dep))?;
         }
     }
@@ -989,7 +1145,7 @@ fn parse_signed_iou(s: &str) -> rxrpl_amount::number::Number {
 
 /// The auction discount applies to its owner and authorized accounts until
 /// the parent ledger's close time reaches the slot expiration.
-fn deposit_trading_fee(
+pub(super) fn amm_trading_fee(
     amm: &serde_json::Value,
     depositor: &AccountId,
     parent_close_time: u32,
@@ -1050,10 +1206,10 @@ mod tests {
                 "Expiration": 837013550
             }
         });
-        assert_eq!(deposit_trading_fee(&amm, &owner, 837013549), 25);
-        assert_eq!(deposit_trading_fee(&amm, &auth, 837013549), 25);
-        assert_eq!(deposit_trading_fee(&amm, &other, 837013549), 250);
-        assert_eq!(deposit_trading_fee(&amm, &owner, 837013550), 250);
+        assert_eq!(amm_trading_fee(&amm, &owner, 837013549), 25);
+        assert_eq!(amm_trading_fee(&amm, &auth, 837013549), 25);
+        assert_eq!(amm_trading_fee(&amm, &other, 837013549), 250);
+        assert_eq!(amm_trading_fee(&amm, &owner, 837013550), 250);
     }
 
     #[test]
@@ -1072,7 +1228,7 @@ mod tests {
         let _scale = rxrpl_amount::number::MantissaScaleGuard::new(
             rxrpl_amount::number::MantissaScale::Small,
         );
-        let fee = deposit_trading_fee(&amm, &depositor, 837013549);
+        let fee = amm_trading_fee(&amm, &depositor, 837013549);
         let pool = Number::from_iou(&amm_helpers::parse_iou_value("8718.055400427291"));
         let deposit = Number::from_iou(&amm_helpers::parse_iou_value("66.2467688604373"));
         let total_lp = amm_helpers::parse_iou_value("4202.003136735028");
@@ -1151,11 +1307,12 @@ mod tests {
     fn reject_zero_deposit() {
         let tx = serde_json::json!({
             "TransactionType": "AMMDeposit",
+            "Flags": TF_TWO_ASSET,
             "Account": BOB,
             "Asset": "XRP",
             "Asset2": {"currency": "USD", "issuer": BOB},
             "Amount": "0",
-            "Amount2": "1000000",
+            "Amount2": {"currency": "USD", "issuer": BOB, "value": "1"},
             "Fee": "12",
         });
         let rules = Rules::new();
@@ -1175,6 +1332,7 @@ mod tests {
     fn reject_missing_asset() {
         let tx = serde_json::json!({
             "TransactionType": "AMMDeposit",
+            "Flags": TF_TWO_ASSET,
             "Account": BOB,
             "Asset2": {"currency": "USD", "issuer": BOB},
             "Amount": "1000000",
@@ -1216,6 +1374,7 @@ mod tests {
         let rules = Rules::new();
         let tx = serde_json::json!({
             "TransactionType": "AMMDeposit",
+            "Flags": TF_TWO_ASSET,
             "Account": BOB,
             "Asset": "XRP",
             "Asset2": {"currency": "USD", "issuer": BOB},
@@ -1230,7 +1389,7 @@ mod tests {
         };
         assert_eq!(
             AMMDepositTransactor.preclaim(&ctx),
-            Err(TransactionResult::TecNoEntry)
+            Err(TransactionResult::TerNoAmm)
         );
     }
 
@@ -1239,6 +1398,7 @@ mod tests {
         // Per AMMDeposit single-asset variant, only Amount may be present.
         let tx = serde_json::json!({
             "TransactionType": "AMMDeposit",
+            "Flags": TF_SINGLE_ASSET,
             "Account": BOB,
             "Asset": "XRP",
             "Asset2": {"currency": "USD", "issuer": BOB},

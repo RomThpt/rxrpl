@@ -4,6 +4,7 @@ use rxrpl_amount::number::{Number, RoundModeGuard, RoundingMode, root2};
 use rxrpl_amount::{Amount, IOUAmount};
 use rxrpl_codec::address::classic::encode_account_id;
 use rxrpl_primitives::{AccountId, Hash256};
+use rxrpl_protocol::flags::account_root::{LSF_GLOBAL_FREEZE, LSF_REQUIRE_AUTH};
 use rxrpl_protocol::{TransactionResult, keylet};
 use serde_json::Value;
 
@@ -493,7 +494,7 @@ fn withdraw_gt(a: Amount, b: Amount) -> bool {
 }
 
 /// `ammAssetOut` (eq 8) converts the payout onto the asset's grid.
-fn amm_asset_out_single(
+pub(crate) fn amm_asset_out_single(
     pool: Amount,
     total_lp: &IOUAmount,
     tokens: &IOUAmount,
@@ -858,6 +859,88 @@ pub fn asset_to_bytes(asset: &Value) -> Result<([u8; 20], [u8; 20]), Transaction
     } else {
         Err(TransactionResult::TemMalformed)
     }
+}
+
+/// IOU authorization and freeze checks used by AMM preclaim.
+pub(crate) struct AmmIou {
+    pub issuer: AccountId,
+    pub currency: [u8; 20],
+    issuer_flags: u32,
+}
+
+impl AmmIou {
+    pub(crate) fn read(
+        view: &dyn ReadView,
+        asset: &Value,
+    ) -> Result<Option<Self>, TransactionResult> {
+        let (currency, issuer) = asset_to_bytes(asset)?;
+        if currency == [0; 20] {
+            return Ok(None);
+        }
+        let issuer = AccountId::from(issuer);
+        Ok(Some(Self {
+            issuer,
+            currency,
+            issuer_flags: amm_entry_flags(view, &keylet::account(&issuer)).unwrap_or_default(),
+        }))
+    }
+
+    fn line_flags(&self, view: &dyn ReadView, holder: &AccountId) -> Option<u32> {
+        if *holder == self.issuer {
+            return None;
+        }
+        amm_entry_flags(
+            view,
+            &keylet::trust_line(holder, &self.issuer, &self.currency),
+        )
+    }
+
+    pub(crate) fn require_auth(
+        &self,
+        view: &dyn ReadView,
+        holder: &AccountId,
+    ) -> Result<(), TransactionResult> {
+        const LSF_LOW_AUTH: u32 = 0x0004_0000;
+        if *holder == self.issuer || self.issuer_flags & LSF_REQUIRE_AUTH == 0 {
+            return Ok(());
+        }
+        let flags = self
+            .line_flags(view, holder)
+            .ok_or(TransactionResult::TecNoLine)?;
+        let auth = LSF_LOW_AUTH << u32::from(self.issuer > *holder);
+        if flags & auth == 0 {
+            return Err(TransactionResult::TecNoAuth);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn globally_frozen(&self) -> bool {
+        self.issuer_flags & LSF_GLOBAL_FREEZE != 0
+    }
+
+    pub(crate) fn individually_frozen(&self, view: &dyn ReadView, holder: &AccountId) -> bool {
+        const LSF_LOW_FREEZE: u32 = 0x0040_0000;
+        let freeze = LSF_LOW_FREEZE << u32::from(self.issuer > *holder);
+        self.line_flags(view, holder)
+            .is_some_and(|flags| flags & freeze != 0)
+    }
+
+    pub(crate) fn deeply_frozen(&self, view: &dyn ReadView, holder: &AccountId) -> bool {
+        const LSF_DEEP_FREEZE: u32 = 0x0600_0000;
+        self.line_flags(view, holder)
+            .is_some_and(|flags| flags & LSF_DEEP_FREEZE != 0)
+    }
+
+    pub(crate) fn frozen_balance(&self, view: &dyn ReadView, holder: &AccountId) -> bool {
+        self.globally_frozen()
+            || self.individually_frozen(view, holder)
+            || self.deeply_frozen(view, holder)
+    }
+}
+
+fn amm_entry_flags(view: &dyn ReadView, key: &Hash256) -> Option<u32> {
+    let entry: Value = serde_json::from_slice(&view.read(key)?).ok()?;
+    Some(crate::helpers::get_flags(&entry))
 }
 
 /// Compute the AMM keylet from the Asset and Asset2 fields of a transaction.

@@ -3,9 +3,11 @@ use rxrpl_amount::{Amount, IOUAmount};
 use rxrpl_codec::address::classic::decode_account_id;
 use rxrpl_protocol::{TransactionResult, keylet};
 
-use crate::amm_helpers;
+use super::amm_deposit::amm_trading_fee;
+use crate::amm_helpers::{self, AmmIou};
 use crate::helpers;
 use crate::transactor::{ApplyContext, PreclaimContext, PreflightContext, Transactor};
+use crate::view::read_view::ReadView;
 
 pub struct AMMWithdrawTransactor;
 
@@ -75,7 +77,15 @@ impl Transactor for AMMWithdrawTransactor {
         helpers::read_account_by_address(ctx.view, account_str)?;
 
         let amm_key = amm_helpers::compute_amm_key_from_tx(ctx.tx)?;
-        let amm = amm_helpers::read_amm(ctx.view, &amm_key)?;
+        let amm = amm_helpers::read_amm(ctx.view, &amm_key).map_err(|err| match err {
+            TransactionResult::TecNoEntry => TransactionResult::TerNoAmm,
+            other => other,
+        })?;
+        if amm["LPTokenBalance"].is_object() {
+            let holder = decode_account_id(account_str)
+                .map_err(|_| TransactionResult::TemInvalidAccountId)?;
+            return self.preclaim_withdraw(ctx, &holder, &AmmContext::read(&amm)?);
+        }
 
         let total_lp = amm_helpers::get_pool_field(&amm, "LPTokenBalance");
         let lp_in = helpers::get_u64_str_field(ctx.tx, "LPTokenIn").unwrap_or(0);
@@ -83,44 +93,11 @@ impl Transactor for AMMWithdrawTransactor {
             return Err(TransactionResult::TecUnfunded);
         }
 
-        // Withdraw-all flags drain the caller's entire LP position: the caller
-        // must hold an LPToken trust line with the AMM (real model). The legacy
-        // stub had no per-account LP ledger entry and gated on the AMM Creator;
-        // here we verify the real trust line exists when the AMM entry carries
-        // its LPToken issue.
         let flags = helpers::get_u32_field(ctx.tx, "Flags").unwrap_or(0);
-        if flags & (TF_WITHDRAW_ALL | TF_ONE_ASSET_WITHDRAW_ALL) != 0 {
-            let lpt = amm.get("LPTokenBalance");
-            let real = lpt
-                .and_then(|l| l.get("currency"))
-                .and_then(|v| v.as_str())
-                .zip(amm.get("Account").and_then(|v| v.as_str()));
-            match real {
-                Some((cur_hex, amm_acct_str)) => {
-                    let account_id = decode_account_id(account_str)
-                        .map_err(|_| TransactionResult::TemInvalidAccountId)?;
-                    let amm_account = decode_account_id(amm_acct_str)
-                        .map_err(|_| TransactionResult::TefInternal)?;
-                    let cur_bytes: [u8; 20] = hex::decode(cur_hex)
-                        .ok()
-                        .and_then(|b| b.try_into().ok())
-                        .ok_or(TransactionResult::TefInternal)?;
-                    let tl_key = keylet::trust_line(&account_id, &amm_account, &cur_bytes);
-                    if !ctx.view.exists(&tl_key) {
-                        return Err(TransactionResult::TecUnfunded);
-                    }
-                }
-                None => {
-                    // Legacy stub fallback.
-                    let creator = amm
-                        .get("Creator")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or_default();
-                    if creator != account_str {
-                        return Err(TransactionResult::TecUnfunded);
-                    }
-                }
-            }
+        if flags & (TF_WITHDRAW_ALL | TF_ONE_ASSET_WITHDRAW_ALL) != 0
+            && amm["Creator"] != account_str
+        {
+            return Err(TransactionResult::TecUnfunded);
         }
 
         Ok(())
@@ -142,40 +119,29 @@ impl Transactor for AMMWithdrawTransactor {
         let amount_is_xrp = amount_field.map(|v| v.is_string()).unwrap_or(false);
         let has_lp_in = ctx.tx.get("LPTokenIn").is_some();
 
-        // Single-asset XRP withdraw (tfSingleAsset / tfOneAssetWithdrawAll).
+        if tx_flags & (TF_ONE_ASSET_LP_TOKEN | TF_ONE_ASSET_WITHDRAW_ALL) != 0 {
+            let amount = amount_field.ok_or(TransactionResult::TemMalformed)?;
+            return self.single_withdraw_tokens(ctx, &account_id, &amm_key, &mut amm, amount);
+        }
+
+        // Single-asset XRP withdraw (tfSingleAsset).
         if amount_is_xrp && amount2_field.is_none() && !has_lp_in {
-            if tx_flags & TF_ONE_ASSET_WITHDRAW_ALL != 0 {
-                return self.single_xrp_withdraw_all(ctx, &account_id, &amm_key, &mut amm);
-            }
             let withdraw = amount_field
                 .and_then(amm_helpers::amount_value_drops_or_iou)
                 .unwrap_or(0);
             return self.single_xrp_withdraw(ctx, &account_id, &amm_key, &mut amm, withdraw);
         }
 
-        // Single-asset IOU withdraw (tfSingleAsset / tfOneAssetWithdrawAll IOU).
+        // Single-asset IOU withdraw (tfSingleAsset).
         if let Some(amount) = amount_field {
             if amount.is_object() && amount2_field.is_none() && !has_lp_in {
-                let withdraw_all = tx_flags & TF_ONE_ASSET_WITHDRAW_ALL != 0;
-                let amount = amount.clone();
-                return self.single_iou_withdraw(
-                    ctx,
-                    &account_id,
-                    &amm_key,
-                    &mut amm,
-                    &amount,
-                    withdraw_all,
-                );
+                return self.single_iou_withdraw(ctx, &account_id, &amm_key, &mut amm, amount);
             }
         }
 
         // tfLPToken / tfWithdrawAll: proportional withdraw by LP tokens.
         // tfOneAssetLPToken: single-asset payout for a given LPTokenIn.
         if has_lp_in || tx_flags & TF_WITHDRAW_ALL != 0 {
-            if tx_flags & TF_ONE_ASSET_LP_TOKEN != 0 {
-                let amount = amount_field.cloned().unwrap_or(serde_json::Value::Null);
-                return self.single_withdraw_tokens(ctx, &account_id, &amm_key, &mut amm, &amount);
-            }
             return self.equal_withdraw_tokens(ctx, &account_id, &amm_key, &mut amm);
         }
 
@@ -295,6 +261,89 @@ impl Transactor for AMMWithdrawTransactor {
 }
 
 impl AMMWithdrawTransactor {
+    fn preclaim_withdraw(
+        &self,
+        ctx: &PreclaimContext<'_>,
+        holder: &rxrpl_primitives::AccountId,
+        amm: &AmmContext,
+    ) -> Result<(), TransactionResult> {
+        let _scale = amm_helpers::amm_number_scale_guard(ctx.rules);
+        if amm.total_lp.is_zero() {
+            return Err(TransactionResult::TecAmmEmpty);
+        }
+        let check_asset = |asset: &serde_json::Value| {
+            if let Some(iou) = AmmIou::read(ctx.view, asset)? {
+                iou.require_auth(ctx.view, holder)?;
+                let unified_freeze = ctx.rules.enabled(&feature_id("fixCleanup3_3_0"));
+                if unified_freeze && *holder == iou.issuer {
+                    return Ok(());
+                }
+                if iou.globally_frozen()
+                    || iou.individually_frozen(ctx.view, &amm.account)
+                    || if unified_freeze {
+                        iou.deeply_frozen(ctx.view, holder)
+                    } else {
+                        iou.individually_frozen(ctx.view, holder)
+                    }
+                {
+                    return Err(TransactionResult::TecFrozen);
+                }
+            }
+            Ok(())
+        };
+        for field in ["Amount", "Amount2"] {
+            if let Some(amount) = ctx.tx.get(field) {
+                let leg = WithdrawLeg::parse(amount)?;
+                let asset = amm_helpers::asset_spec_from_amount(amount)
+                    .ok_or(TransactionResult::TemBadAmount)?;
+                let issue = amm_helpers::asset_to_bytes(&asset)?;
+                if ![&amm.asset1, &amm.asset2]
+                    .into_iter()
+                    .any(|pool_asset| amm_helpers::asset_to_bytes(pool_asset) == Ok(issue))
+                {
+                    return Err(TransactionResult::TemBadAmmTokens);
+                }
+                let pool = leg.pool_number(ctx.view, &amm.account);
+                if gt(&leg.requested_number(amount), &pool) {
+                    return Err(TransactionResult::TecAmmBalance);
+                }
+                check_asset(&asset)?;
+            }
+        }
+
+        let currency = helpers::currency_to_bytes(&amm.lp_currency_hex);
+        let lp_issue = serde_json::json!({
+            "currency": amm.lp_currency_hex,
+            "issuer": rxrpl_codec::address::classic::encode_account_id(&amm.account),
+        });
+        let holder_lp = lp_holding(ctx.view, holder, amm, &lp_issue)?;
+        if holder_lp <= IOUAmount::ZERO {
+            return Err(TransactionResult::TecAmmBalance);
+        }
+        let expected = (currency, *amm.account.as_bytes());
+        for field in ["LPTokenIn", "EPrice"] {
+            if let Some(amount) = ctx.tx.get(field) {
+                if amm_helpers::asset_spec_from_amount(amount)
+                    .and_then(|asset| amm_helpers::asset_to_bytes(&asset).ok())
+                    != Some(expected)
+                {
+                    return Err(TransactionResult::TemBadAmmTokens);
+                }
+                if field == "LPTokenIn"
+                    && lp_token_in_number(ctx.tx).is_some_and(|tokens| tokens > holder_lp)
+                {
+                    return Err(TransactionResult::TecAmmInvalidTokens);
+                }
+            }
+        }
+        let flags = helpers::get_u32_field(ctx.tx, "Flags").unwrap_or_default();
+        if flags & (rxrpl_protocol::flags::amm_withdraw::TF_LP_TOKEN | TF_WITHDRAW_ALL) != 0 {
+            check_asset(&amm.asset1)?;
+            check_asset(&amm.asset2)?;
+        }
+        Ok(())
+    }
+
     /// Single-asset XRP withdraw on the real AMM model (byte-exact path).
     fn single_xrp_withdraw(
         &self,
@@ -373,156 +422,7 @@ impl AMMWithdrawTransactor {
 
     /// tfOneAssetWithdrawAll: redeem the holder's entire LP balance into XRP,
     /// deleting their LPToken trust line.
-    fn single_xrp_withdraw_all(
-        &self,
-        ctx: &mut ApplyContext<'_>,
-        holder: &rxrpl_primitives::AccountId,
-        amm_key: &rxrpl_primitives::Hash256,
-        amm: &mut serde_json::Value,
-    ) -> Result<TransactionResult, TransactionResult> {
-        use rxrpl_amount::number::Number;
-
-        let amm_account_str = amm["Account"]
-            .as_str()
-            .ok_or(TransactionResult::TefInternal)?
-            .to_string();
-        let amm_account =
-            decode_account_id(&amm_account_str).map_err(|_| TransactionResult::TefInternal)?;
-        let tfee = amm["TradingFee"].as_u64().unwrap_or(0) as u16;
-        let lpt = amm
-            .get("LPTokenBalance")
-            .ok_or(TransactionResult::TefInternal)?;
-        let lp_currency_hex = lpt["currency"]
-            .as_str()
-            .ok_or(TransactionResult::TefInternal)?
-            .to_string();
-        let total_lp = amm_helpers::parse_iou_value(lpt["value"].as_str().unwrap_or("0"));
-
-        let amm_acct_key = keylet::account(&amm_account);
-        let amm_acct_bytes = ctx
-            .view
-            .read(&amm_acct_key)
-            .ok_or(TransactionResult::TerNoAccount)?;
-        let mut amm_acct: serde_json::Value =
-            serde_json::from_slice(&amm_acct_bytes).map_err(|_| TransactionResult::TefInternal)?;
-        let pool = helpers::get_balance(&amm_acct);
-
-        // The holder's entire LP balance (magnitude of the trust-line balance).
-        let cur_bytes: [u8; 20] = hex::decode(&lp_currency_hex)
-            .ok()
-            .and_then(|b| b.try_into().ok())
-            .ok_or(TransactionResult::TefInternal)?;
-        let tl_key = keylet::trust_line(holder, &amm_account, &cur_bytes);
-        let line_bytes = ctx
-            .view
-            .read(&tl_key)
-            .ok_or(TransactionResult::TecNoEntry)?;
-        let line: serde_json::Value =
-            serde_json::from_slice(&line_bytes).map_err(|_| TransactionResult::TefInternal)?;
-        let holder_lp = amm_helpers::parse_iou_value(
-            line["Balance"]["value"]
-                .as_str()
-                .unwrap_or("0")
-                .trim_start_matches('-'),
-        );
-
-        // XRP paid out for burning the holder's entire LP.
-        let amount_out = amm_helpers::amm_asset_out_single_xrp(pool, &total_lp, &holder_lp, tfee);
-
-        // tfOneAssetWithdrawAll: sfAmount is a minimum payout; rippled
-        // `singleWithdrawTokens` returns tecAMM_FAILED (no effect) when the full
-        // LP position redeems for fewer drops than requested.
-        let requested = ctx
-            .tx
-            .get("Amount")
-            .and_then(amm_helpers::amount_value_drops_or_iou)
-            .unwrap_or(0);
-        if requested > amount_out {
-            return Ok(TransactionResult::TecAmmFailed);
-        }
-
-        // rippled `withdraw()` (AMMWithdraw.cpp): a single-asset withdraw whose
-        // payout takes the entire XRP side of the pool — `amountWithdrawActual ==
-        // curBalance` with `amount2WithdrawActual == none`, or it redeems the
-        // pool's whole LP supply (`lpTokensWithdrawActual == lpTokensAMMBalance`)
-        // — would strand the other asset, so rippled rejects it with
-        // tecAMM_BALANCE (the `curBalance` / `lptBalance` guards). This fires
-        // when the withdrawer holds 100% of the LP: `ammAssetOut` with
-        // `tokens == totalLP` re-derives `frac == 1`, so `amount_out == pool`.
-        // Return before any mutation so only fee + sequence are charged.
-        if amount_out >= pool {
-            return Ok(TransactionResult::TecAmmBalance);
-        }
-
-        // AMM.LPTokenBalance -= holder LP.
-        let new_total = Number::from_iou(&total_lp)
-            .sub(&Number::from_iou(&holder_lp))
-            .to_iou();
-        amm["LPTokenBalance"]["value"] = serde_json::Value::String(new_total.to_decimal_string());
-        let amm_data = serde_json::to_vec(&*amm).map_err(|_| TransactionResult::TefInternal)?;
-        ctx.view
-            .update(*amm_key, amm_data)
-            .map_err(|_| TransactionResult::TefInternal)?;
-
-        // AMM account XRP -= amount_out.
-        helpers::set_balance(&mut amm_acct, pool.saturating_sub(amount_out));
-        let amm_acct_data =
-            serde_json::to_vec(&amm_acct).map_err(|_| TransactionResult::TefInternal)?;
-        ctx.view
-            .update(amm_acct_key, amm_acct_data)
-            .map_err(|_| TransactionResult::TefInternal)?;
-
-        // Delete the holder's LPToken trust line: first stage its drained value
-        // so DeletedNode metadata records Balance=0 and the released reserve,
-        // then unlink it from both owner directories and erase it.
-        stage_drained_lp_line(
-            ctx,
-            &tl_key,
-            &line,
-            holder.as_bytes() < amm_account.as_bytes(),
-        )?;
-        let node_of = |field: &str| -> u64 {
-            line.get(field)
-                .and_then(|v| v.as_str())
-                .and_then(|s| u64::from_str_radix(s, 16).ok())
-                .unwrap_or(0)
-        };
-        let low_node = node_of("LowNode");
-        let high_node = node_of("HighNode");
-        let (low_acct, low_page, high_acct, high_page) =
-            if holder.as_bytes() < amm_account.as_bytes() {
-                (holder, low_node, &amm_account, high_node)
-            } else {
-                (&amm_account, low_node, holder, high_node)
-            };
-        crate::owner_dir::remove_from_owner_dir_page(ctx.view, low_acct, low_page, &tl_key)?;
-        crate::owner_dir::remove_from_owner_dir_page(ctx.view, high_acct, high_page, &tl_key)?;
-        ctx.view
-            .erase(&tl_key)
-            .map_err(|_| TransactionResult::TefInternal)?;
-
-        // Holder: XRP += amount_out, drop the LP-line reserve, bump sequence.
-        let acct_key = keylet::account(holder);
-        let acct_bytes = ctx
-            .view
-            .read(&acct_key)
-            .ok_or(TransactionResult::TerNoAccount)?;
-        let mut account: serde_json::Value =
-            serde_json::from_slice(&acct_bytes).map_err(|_| TransactionResult::TefInternal)?;
-        let bal = helpers::get_balance(&account);
-        helpers::set_balance(&mut account, bal + amount_out);
-        helpers::adjust_owner_count(&mut account, -1);
-        let acct_data = serde_json::to_vec(&account).map_err(|_| TransactionResult::TefInternal)?;
-        ctx.view
-            .update(acct_key, acct_data)
-            .map_err(|_| TransactionResult::TefInternal)?;
-
-        Ok(TransactionResult::TesSuccess)
-    }
-
-    /// Single-asset IOU withdraw (`singleWithdraw` / `singleWithdrawTokens` when
-    /// `withdraw_all`): the pool is the AMM's IOU trust-line holding; the payout
-    /// moves from the AMM's trust line to the holder's.
+    /// Single-asset IOU withdrawal by requested asset amount.
     fn single_iou_withdraw(
         &self,
         ctx: &mut ApplyContext<'_>,
@@ -530,48 +430,27 @@ impl AMMWithdrawTransactor {
         amm_key: &rxrpl_primitives::Hash256,
         amm: &mut serde_json::Value,
         amount: &serde_json::Value,
-        withdraw_all: bool,
     ) -> Result<TransactionResult, TransactionResult> {
         use rxrpl_amount::number::Number;
 
         let ctx_amm = AmmContext::read(amm)?;
         let leg = WithdrawLeg::parse(amount)?;
-        let pool = leg.pool_number(ctx, &ctx_amm.account);
+        let pool = leg.pool_number(ctx.view, &ctx_amm.account);
         let requested = leg.requested_number(amount);
-
-        let (tokens, payout) = if withdraw_all {
-            let tokens = holder_lp_balance(ctx, holder, &ctx_amm)?;
-            let asset_out = leg.asset_out(&pool, &ctx_amm, &tokens);
-            // tfOneAssetWithdrawAll: rippled `singleWithdrawTokens` treats sfAmount
-            // as a minimum and fails with tecAMM_FAILED (no effect) when redeeming
-            // the full LP position yields less than it.
-            if gt(&requested, &asset_out) {
-                return Ok(TransactionResult::TecAmmFailed);
-            }
-            // Redeeming the entire IOU side would strand the other pool asset.
-            if !gt(&pool, &asset_out) {
-                return Ok(TransactionResult::TecAmmBalance);
-            }
-            (tokens, asset_out)
-        } else {
-            let (tokens, payout) = ctx_amm.single_withdraw_amounts(
-                ctx,
-                holder,
-                Amount::Iou(pool.to_iou()),
-                Amount::Iou(requested.to_iou()),
-            )?;
-            let payout = payout.iou().ok_or(TransactionResult::TefInternal)?;
-            (tokens, Number::from_iou(&payout))
-        };
-
+        let (tokens, payout) = ctx_amm.single_withdraw_amounts(
+            ctx,
+            holder,
+            Amount::Iou(pool.to_iou()),
+            Amount::Iou(requested.to_iou()),
+        )?;
+        let payout = Number::from_iou(&payout.iou().ok_or(TransactionResult::TefInternal)?);
         self.burn_and_update_amm(ctx, amm_key, amm, &ctx_amm, &tokens)?;
         leg.pay_out(ctx, holder, &ctx_amm.account, &pool, &payout, &mut 0)?;
         self.finish_withdraw(ctx, holder, &ctx_amm, &tokens, 0)?;
         Ok(TransactionResult::TesSuccess)
     }
 
-    /// `singleWithdrawTokens` (tfOneAssetLPToken): given LPTokenIn, the
-    /// single-asset payout is `ammAssetOut(tokens)`.
+    /// Redeem explicit LP tokens or the holder's entire position for one asset.
     fn single_withdraw_tokens(
         &self,
         ctx: &mut ApplyContext<'_>,
@@ -580,16 +459,70 @@ impl AMMWithdrawTransactor {
         amm: &mut serde_json::Value,
         amount: &serde_json::Value,
     ) -> Result<TransactionResult, TransactionResult> {
-        let ctx_amm = AmmContext::read(amm)?;
+        let mut ctx_amm = AmmContext::read(amm)?;
+        ctx_amm.tfee = amm_trading_fee(amm, holder, ctx.view.parent_close_time());
         let leg = WithdrawLeg::parse(amount)?;
-        let pool = leg.pool_number(ctx, &ctx_amm.account);
+        let pool = leg.pool_number(ctx.view, &ctx_amm.account);
+        let ignore_freeze = ctx.rules.enabled(&feature_id("fixCleanup3_3_0"))
+            && [&ctx_amm.asset1, &ctx_amm.asset2].into_iter().any(|a| {
+                amm_helpers::asset_to_bytes(a).is_ok_and(|(_, issuer)| &issuer == holder.as_bytes())
+            });
+        let iou = amm_helpers::asset_spec_from_amount(amount)
+            .map(|asset| AmmIou::read(ctx.view, &asset))
+            .transpose()?
+            .flatten();
+        let pool = if !ignore_freeze
+            && iou.is_some_and(|iou| iou.frozen_balance(ctx.view, &ctx_amm.account))
+        {
+            rxrpl_amount::number::Number::from_int(0)
+        } else {
+            pool
+        };
+        let holder_lp = holder_lp_balance(ctx, holder, &ctx_amm)?;
+        let flags = helpers::get_u32_field(ctx.tx, "Flags").unwrap_or_default();
+        let withdraw_all = flags & TF_ONE_ASSET_WITHDRAW_ALL != 0;
+        let fix_rounding = ctx.rules.enabled(&feature_id("fixAMMv1_3"));
+        let requested_tokens = if withdraw_all {
+            holder_lp
+        } else {
+            lp_token_in_number(ctx.tx).ok_or(TransactionResult::TemBadAmmTokens)?
+        };
+        let quote_tokens = if fix_rounding && !withdraw_all {
+            amm_helpers::adjust_lp_tokens_withdraw(&ctx_amm.total_lp, &requested_tokens)
+        } else {
+            requested_tokens
+        };
+        if fix_rounding && quote_tokens.is_zero() {
+            return Err(TransactionResult::TecAmmInvalidTokens);
+        }
+        let quoted = leg.asset_out(&pool, &ctx_amm, &quote_tokens, fix_rounding);
+        if gt(&leg.requested_number(amount), &quoted) {
+            return Err(TransactionResult::TecAmmFailed);
+        }
 
-        let lp_in = lp_token_in_number(ctx.tx).unwrap_or(rxrpl_amount::IOUAmount::ZERO);
-        let tokens = amm_helpers::adjust_lp_tokens_withdraw(&ctx_amm.total_lp, &lp_in);
+        let tokens = if fix_rounding || withdraw_all {
+            quote_tokens
+        } else {
+            amm_helpers::adjust_lp_tokens_withdraw(&ctx_amm.total_lp, &quote_tokens)
+        };
+        if tokens <= IOUAmount::ZERO || tokens > holder_lp {
+            return Err(TransactionResult::TecAmmInvalidTokens);
+        }
+        let fix_last_lp = ctx.rules.enabled(&feature_id("fixAMMv1_1"));
+        if fix_last_lp && tokens > ctx_amm.total_lp {
+            return Err(TransactionResult::TecInternalError);
+        }
+        let payout = if fix_last_lp && tokens != quote_tokens {
+            leg.asset_out(&pool, &ctx_amm, &tokens, fix_rounding)
+        } else {
+            quoted
+        };
+        if tokens == ctx_amm.total_lp || !gt(&pool, &payout) {
+            return Err(TransactionResult::TecAmmBalance);
+        }
 
+        check_withdraw_reserves(ctx, holder, [(&leg, &payout)])?;
         let mut xrp_out = 0u64;
-        let payout = leg.asset_out(&pool, &ctx_amm, &tokens);
-
         self.burn_and_update_amm(ctx, amm_key, amm, &ctx_amm, &tokens)?;
         leg.pay_out(ctx, holder, &ctx_amm.account, &pool, &payout, &mut xrp_out)?;
         self.finish_withdraw(ctx, holder, &ctx_amm, &tokens, xrp_out)?;
@@ -613,8 +546,8 @@ impl AMMWithdrawTransactor {
 
         let leg1 = WithdrawLeg::parse(&ctx_amm.asset1)?;
         let leg2 = WithdrawLeg::parse(&ctx_amm.asset2)?;
-        let pool1 = leg1.pool_number(ctx, &ctx_amm.account);
-        let pool2 = leg2.pool_number(ctx, &ctx_amm.account);
+        let pool1 = leg1.pool_number(ctx.view, &ctx_amm.account);
+        let pool2 = leg2.pool_number(ctx.view, &ctx_amm.account);
 
         let lp_in = if withdraw_all {
             holder_lp_balance(ctx, holder, &ctx_amm)?
@@ -707,8 +640,8 @@ impl AMMWithdrawTransactor {
         let leg2 = WithdrawLeg::parse(amount2_field)?;
         let amount1 = leg1.requested_number(amount1_field);
         let amount2 = leg2.requested_number(amount2_field);
-        let pool1 = leg1.pool_number(ctx, &ctx_amm.account);
-        let pool2 = leg2.pool_number(ctx, &ctx_amm.account);
+        let pool1 = leg1.pool_number(ctx.view, &ctx_amm.account);
+        let pool2 = leg2.pool_number(ctx.view, &ctx_amm.account);
         let total = &ctx_amm.total_lp;
 
         // asset1 in full, asset2 proportional.
@@ -906,10 +839,10 @@ enum WithdrawLeg {
 /// `withdraw()` checks each new receiver trust line in payout order. The first
 /// line can use the two-owner bootstrap allowance; a later line may need a
 /// reserve even when neither line existed before the transaction.
-fn check_withdraw_reserves(
+fn check_withdraw_reserves<const N: usize>(
     ctx: &ApplyContext<'_>,
     holder: &rxrpl_primitives::AccountId,
-    legs: [(&WithdrawLeg, &rxrpl_amount::number::Number); 2],
+    legs: [(&WithdrawLeg, &rxrpl_amount::number::Number); N],
 ) -> Result<(), TransactionResult> {
     if !ctx.rules.enabled(&feature_id("fixAMMv1_2")) {
         return Ok(());
@@ -1074,15 +1007,14 @@ impl WithdrawLeg {
 
     fn pool_number(
         &self,
-        ctx: &ApplyContext<'_>,
+        view: &dyn ReadView,
         amm_account: &rxrpl_primitives::AccountId,
     ) -> rxrpl_amount::number::Number {
         use rxrpl_amount::number::Number;
         match self {
             WithdrawLeg::Xrp => {
                 let key = keylet::account(amm_account);
-                let bal = ctx
-                    .view
+                let bal = view
                     .read(&key)
                     .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
                     .map(|a| helpers::get_balance(&a))
@@ -1090,7 +1022,7 @@ impl WithdrawLeg {
                 Number::from_int(bal as i64)
             }
             WithdrawLeg::Iou { issuer, currency } => {
-                amm_helpers::iou_holding_number(ctx.view, amm_account, issuer, currency)
+                amm_helpers::iou_holding_number(view, amm_account, issuer, currency)
             }
         }
     }
@@ -1118,22 +1050,23 @@ impl WithdrawLeg {
         &self,
         pool: &rxrpl_amount::number::Number,
         ctx_amm: &AmmContext,
-        tokens: &rxrpl_amount::IOUAmount,
+        tokens: &IOUAmount,
+        round: bool,
     ) -> rxrpl_amount::number::Number {
         use rxrpl_amount::number::Number;
-        match self {
-            WithdrawLeg::Xrp => {
-                let drops = amm_helpers::amm_asset_out_single_xrp(
-                    pool.to_xrp_drops(),
-                    &ctx_amm.total_lp,
-                    tokens,
-                    ctx_amm.tfee,
-                );
-                Number::from_int(drops as i64)
-            }
-            WithdrawLeg::Iou { .. } => {
-                amm_helpers::amm_asset_out_single_iou(pool, &ctx_amm.total_lp, tokens, ctx_amm.tfee)
-            }
+        let amount = match self {
+            Self::Xrp => Amount::Xrp(pool.to_xrp_drops() as i64),
+            Self::Iou { .. } => Amount::Iou(pool.to_iou()),
+        };
+        match amm_helpers::amm_asset_out_single(
+            amount,
+            &ctx_amm.total_lp,
+            tokens,
+            ctx_amm.tfee,
+            round,
+        ) {
+            Amount::Xrp(drops) => Number::from_int(drops),
+            Amount::Iou(value) => Number::from_iou(&value),
         }
     }
 
@@ -1210,6 +1143,21 @@ fn holder_lp_balance(
             .unwrap_or("0")
             .trim_start_matches('-'),
     ))
+}
+
+fn lp_holding(
+    view: &dyn ReadView,
+    holder: &rxrpl_primitives::AccountId,
+    amm: &AmmContext,
+    issue: &serde_json::Value,
+) -> Result<IOUAmount, TransactionResult> {
+    if AmmIou::read(view, issue)?
+        .is_some_and(|iou| iou.globally_frozen() || iou.individually_frozen(view, holder))
+    {
+        return Ok(IOUAmount::ZERO);
+    }
+    let currency = helpers::currency_to_bytes(&amm.lp_currency_hex);
+    Ok(amm_helpers::iou_holding_number(view, holder, &amm.account, &currency).to_iou())
 }
 
 fn lp_line_key(

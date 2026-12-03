@@ -1,5 +1,7 @@
 pub mod account_delete;
 pub mod account_set;
+#[cfg(test)]
+mod amm_480_tests;
 pub mod amm_bid;
 pub mod amm_clawback;
 pub mod amm_create;
