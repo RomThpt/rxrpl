@@ -204,7 +204,14 @@ pub fn rules_for_ledger(ledger: &Ledger) -> Rules {
     // clearly post-retirement amendment is active.
     let single_asset_vault = rxrpl_amendment::feature::feature_id("SingleAssetVault");
     if enabled.contains(&single_asset_vault) {
-        for retired in ["SortedDirectories", "fixUniversalNumber"] {
+        for retired in [
+            "SortedDirectories",
+            "fixUniversalNumber",
+            "DeletableAccounts",
+            "DepositAuth",
+            "NonFungibleTokensV1_1",
+            "fixNFTokenRemint",
+        ] {
             let feature = rxrpl_amendment::feature::feature_id(retired);
             if !enabled.contains(&feature) {
                 enabled.push(feature);
@@ -4481,7 +4488,7 @@ does not apply to this tx type (e.g. a pure delete/modify)."
     }
 
     #[test]
-    fn rules_for_modern_ledger_restore_retired_number_rules() {
+    fn rules_for_modern_ledger_restore_retired_rules() {
         use rxrpl_amendment::feature::feature_id;
         let mut ledger = Ledger::genesis();
         let modern = feature_id("SingleAssetVault");
@@ -4499,6 +4506,10 @@ does not apply to this tx type (e.g. a pure delete/modify)."
         let rules = rules_for_ledger(&ledger);
         assert!(rules.enabled(&feature_id("SortedDirectories")));
         assert!(rules.enabled(&feature_id("fixUniversalNumber")));
+        assert!(rules.enabled(&feature_id("DeletableAccounts")));
+        assert!(rules.enabled(&feature_id("DepositAuth")));
+        assert!(rules.enabled(&feature_id("NonFungibleTokensV1_1")));
+        assert!(rules.enabled(&feature_id("fixNFTokenRemint")));
     }
 
     #[test]
