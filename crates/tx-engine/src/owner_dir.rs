@@ -24,7 +24,7 @@ fn u64_hex(n: u64) -> String {
     format!("{n:016X}")
 }
 
-fn read_u64_field(obj: &Value, field: &str) -> u64 {
+pub(crate) fn read_u64_field(obj: &Value, field: &str) -> u64 {
     obj.get(field)
         .and_then(|v| v.as_str())
         .and_then(|s| u64::from_str_radix(s, 16).ok())
