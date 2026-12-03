@@ -276,6 +276,19 @@ pub enum Commands {
         /// Write the last faithful ledger state as a resumable XSCP checkpoint.
         #[arg(long)]
         output_state: Option<PathBuf>,
+        /// Resume after divergences using oracle state fetched by a shell command.
+        #[arg(long, value_name = "COMMAND", conflicts_with = "output_state")]
+        resync_cmd: Option<String>,
+        /// Keep canonical multi-pass replay, including salt recovery, and skip the direct oracle-order fallback.
+        #[arg(long)]
+        canonical_only: bool,
+        /// Disable inference of canonical salt bits from historical transaction order.
+        ///
+        /// Live ledger builds know the salt from the accepted consensus transaction set.
+        /// Historical ledgers omit unapplied transactions, so the hash of the recorded
+        /// set can differ. Replay normally infers the relevant bits from the recorded order.
+        #[arg(long)]
+        no_salt_recovery: bool,
         /// Omit transaction metadata from ledgers whose hashes all match.
         #[arg(long)]
         compact: bool,

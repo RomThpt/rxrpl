@@ -59,7 +59,7 @@ fn sort_key(set_hash: Hash256, txid: Hash256, blob: &[u8]) -> SortKey {
 /// `SeqProxy::operator<` orders by type first (Seq before Ticket), then by
 /// value. A blob that fails to decode, or a pseudo-transaction with the zero
 /// account and no sequence, sorts deterministically by `(zero, false, 0, txid)`.
-fn decode_account_and_seq(blob: &[u8]) -> ([u8; 20], bool, u32) {
+pub(crate) fn decode_account_and_seq(blob: &[u8]) -> ([u8; 20], bool, u32) {
     let json = match rxrpl_codec::binary::decode(blob) {
         Ok(v) => v,
         Err(_) => return ([0u8; 20], false, 0),

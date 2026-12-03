@@ -247,17 +247,24 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             start,
             end,
             output_state,
+            resync_cmd,
+            canonical_only,
+            no_salt_recovery,
             compact,
         } => {
-            return cmd_replay_segment(
-                &state,
-                &ledgers,
+            let checkpoint = resolve_replay_range(checkpoint, start, end)?;
+            return cmd_replay_segment(ReplaySegmentOptions {
+                state: &state,
+                ledgers: &ledgers,
                 checkpoint,
                 start,
                 end,
-                output_state.as_deref(),
+                output_state: output_state.as_deref(),
+                resync_cmd: resync_cmd.as_deref(),
+                canonical_only,
+                no_salt_recovery,
                 compact,
-            );
+            });
         }
 
         _ => {}
@@ -569,39 +576,56 @@ async fn cmd_metrics(url: &str, export: MetricsExport) -> Result<(), Box<dyn std
     Ok(())
 }
 
-fn cmd_replay_segment(
-    state: &std::path::Path,
-    ledgers: &[PathBuf],
-    checkpoint: Option<u64>,
+struct ReplaySegmentOptions<'a> {
+    state: &'a std::path::Path,
+    ledgers: &'a [PathBuf],
+    checkpoint: u64,
     start: u64,
     end: u64,
-    output_state: Option<&std::path::Path>,
+    output_state: Option<&'a std::path::Path>,
+    resync_cmd: Option<&'a str>,
+    canonical_only: bool,
+    no_salt_recovery: bool,
     compact: bool,
+}
+
+fn cmd_replay_segment(
+    ReplaySegmentOptions {
+        state,
+        ledgers,
+        checkpoint,
+        start,
+        end,
+        output_state,
+        resync_cmd,
+        canonical_only,
+        no_salt_recovery,
+        compact,
+    }: ReplaySegmentOptions<'_>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let checkpoint = resolve_replay_range(checkpoint, start, end)
-        .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+    use rxrpl_node::replay_worker::{ReplayOptions, replay_segment_from_file};
+
     let ledger_blobs: Vec<Vec<u8>> = ledgers
         .iter()
         .map(std::fs::read)
         .collect::<Result<_, _>>()?;
     let refs: Vec<&[u8]> = ledger_blobs.iter().map(Vec::as_slice).collect();
-    let (summary, resume_ledger) = rxrpl_node::replay_worker::replay_segment_with_state_file(
-        state,
-        &refs,
-        checkpoint,
-        start,
-        end,
-        |r| {
-            let line = replay_ledger_json(&r, compact);
-            println!(
-                "{}",
-                serde_json::to_string(&line).map_err(|e| e.to_string())?
-            );
-            Ok(())
-        },
-    )
-    .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
-    if let Some(path) = output_state {
+    let emit = |r| {
+        let line = replay_ledger_json(&r, compact);
+        println!(
+            "{}",
+            serde_json::to_string(&line).map_err(|e| e.to_string())?
+        );
+        Ok(())
+    };
+    let options = ReplayOptions {
+        canonical_only,
+        no_salt_recovery,
+        resync_cmd,
+    };
+    let (summary, resume_ledger) =
+        replay_segment_from_file(state, &refs, checkpoint, start, end, options, emit)?;
+    if let (Some(path), Some(resume_ledger)) = (output_state, resume_ledger) {
         let tmp_path = PathBuf::from(format!("{}.tmp", path.display()));
         let file = std::fs::File::create(&tmp_path)?;
         let mut writer = std::io::BufWriter::with_capacity(1 << 20, file);
@@ -622,7 +646,7 @@ fn cmd_replay_segment(
             "wrote replay checkpoint"
         );
     }
-    let final_line = serde_json::json!({
+    let mut final_line = serde_json::json!({
         "summary": {
             "checkpoint": summary.checkpoint,
             "start": summary.start,
@@ -635,9 +659,16 @@ fn cmd_replay_segment(
             "ledger_hash_mismatches": summary.ledger_hash_mismatches,
             "drops_mismatches": summary.drops_mismatches,
             "observed_order_replays": summary.observed_order_replays,
+            "salt_recovered": summary.salt_recovered,
             "stopped_early": summary.stopped_early,
         }
     });
+    if resync_cmd.is_some() {
+        final_line["summary"]["resynced"] = Value::from(summary.resynced);
+    }
+    if canonical_only {
+        final_line["summary"]["canonical_only"] = Value::Bool(true);
+    }
     println!("{}", serde_json::to_string(&final_line)?);
     Ok(())
 }
@@ -663,7 +694,7 @@ fn replay_ledger_json(r: &rxrpl_node::replay_worker::LedgerReport, compact: bool
             }
         })
         .collect();
-    serde_json::json!({
+    let mut line = serde_json::json!({
         "seq": r.seq,
         "observed_order_replay": r.observed_order_replay,
         "account_hash_match": r.account_hash_match,
@@ -681,7 +712,16 @@ fn replay_ledger_json(r: &rxrpl_node::replay_worker::LedgerReport, compact: bool
         "computed_drops": r.computed_drops,
         "expected_drops": r.expected_drops,
         "txs": txs,
-    })
+    });
+    if r.salt_recovered {
+        line["salt_recovered"] = Value::Bool(true);
+    }
+    match &r.resync {
+        Some(Ok(())) => line["resynced"] = Value::Bool(true),
+        Some(Err(error)) => line["resync_error"] = Value::from(error.as_str()),
+        None => {}
+    }
+    line
 }
 
 fn cmd_config_validate(path: Option<&PathBuf>) -> Result<(), Box<dyn std::error::Error>> {
@@ -708,6 +748,7 @@ mod tests {
         LedgerReport {
             seq: 42,
             observed_order_replay: false,
+            salt_recovered: false,
             account_hash_match: true,
             tx_hash_match: true,
             ledger_hash_match: true,
@@ -726,6 +767,7 @@ mod tests {
                 txid: rxrpl::Hash256::ZERO,
                 meta_blob: vec![0xAB, 0xCD],
             }],
+            resync: None,
         }
     }
 
@@ -777,6 +819,21 @@ mod tests {
     }
 
     #[test]
+    fn replay_rows_mark_only_successful_salt_recovery() {
+        let mut recovered = report();
+        assert!(
+            replay_ledger_json(&recovered, true)
+                .get("salt_recovered")
+                .is_none()
+        );
+        recovered.salt_recovered = true;
+        let row = replay_ledger_json(&recovered, true);
+        assert_eq!(row["salt_recovered"], true);
+        assert_eq!(row["observed_order_replay"], false);
+        assert!(row["txs"][0].get("meta").is_none());
+    }
+
+    #[test]
     fn compact_flag_is_scoped_to_replay_segment() {
         let args = [
             "rxrpl",
@@ -806,5 +863,57 @@ mod tests {
             .unwrap()
             .to_string();
         assert!(help.contains("--compact"));
+    }
+
+    #[test]
+    fn survey_reports_repair_separately_from_replay_results() {
+        let mut divergent = report();
+        divergent.account_hash_match = false;
+        let legacy = replay_ledger_json(&divergent, true);
+        assert!(legacy.get("resynced").is_none());
+        assert!(legacy.get("resync_error").is_none());
+        assert_eq!(legacy["txs"][0]["meta"], "ABCD");
+
+        divergent.resync = Some(Ok(()));
+        let mut repaired = replay_ledger_json(&divergent, true);
+        assert_eq!(
+            repaired.as_object_mut().unwrap().remove("resynced"),
+            Some(Value::Bool(true))
+        );
+        assert_eq!(repaired, legacy);
+
+        divergent.resync = Some(Err("missing key".into()));
+        let mut failed = replay_ledger_json(&divergent, true);
+        assert_eq!(
+            failed.as_object_mut().unwrap().remove("resync_error"),
+            Some(Value::from("missing key"))
+        );
+        assert_eq!(failed, legacy);
+    }
+
+    #[test]
+    fn resync_command_conflicts_with_output_state() {
+        let mut args = vec![
+            "rxrpl",
+            "replay-segment",
+            "--state",
+            "state.pack",
+            "--ledgers",
+            "ledger.pack",
+            "--start",
+            "2",
+            "--end",
+            "2",
+            "--resync-cmd",
+            "sh helper.sh",
+        ];
+        assert!(matches!(
+            Cli::try_parse_from(&args).unwrap().command,
+            Commands::ReplaySegment { resync_cmd: Some(command), .. } if command == "sh helper.sh"
+        ));
+        args.extend(["--output-state", "out.pack"]);
+        let error = Cli::try_parse_from(args).err().unwrap();
+        assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
+        assert!(error.to_string().contains("--output-state"));
     }
 }
