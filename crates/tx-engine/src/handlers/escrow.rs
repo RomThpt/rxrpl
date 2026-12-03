@@ -398,7 +398,14 @@ impl IouAmount {
             return Err(TransactionResult::TecNoLineInsuf);
         }
 
-        self.create_line_with_balance(ctx.view, &self.issuer, receiver, key, IOUAmount::ZERO)
+        Self::create_line_with_balance(
+            ctx.view,
+            &self.issuer,
+            receiver,
+            key,
+            &self.currency,
+            IOUAmount::ZERO,
+        )
     }
 
     pub(super) fn send_no_fee(
@@ -413,16 +420,17 @@ impl IouAmount {
             let number_switchover = ctx.rules.enabled(&feature_id("fixUniversalNumber"));
             self.direct_send(ctx.view, sender, receiver, amount, number_switchover)
         } else {
-            self.create_line_with_balance(ctx.view, sender, receiver, &key, amount)
+            Self::create_line_with_balance(ctx.view, sender, receiver, &key, &self.currency, amount)
         }
     }
 
-    fn create_line_with_balance(
-        &self,
+    /// Create and fund the receiver's line as in directSendNoFeeIOU.
+    pub(super) fn create_line_with_balance(
         view: &mut dyn ApplyView,
         sender: &AccountId,
         receiver: &AccountId,
         key: &Hash256,
+        currency: &[u8; 20],
         amount: IOUAmount,
     ) -> Result<(), TransactionResult> {
         let (low, high) = if receiver < sender {
@@ -460,7 +468,7 @@ impl IouAmount {
         if high_flags & LSF_DEFAULT_RIPPLE == 0 {
             flags |= HIGH_NO_RIPPLE;
         }
-        let currency = hex::encode_upper(self.currency);
+        let currency = hex::encode_upper(currency);
         let line = json!({
             "LedgerEntryType": "RippleState",
             "Flags": flags,
