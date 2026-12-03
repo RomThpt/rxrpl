@@ -493,7 +493,12 @@ impl TxEngine {
         // applies no other effect. Only ter/tem/tef/tel (not is_claimed) are
         // left out entirely and pay nothing. `preclaim` returns Err, so
         // `is_claimed()` here means exactly `tec`.
-        let preclaim_tec = match transactor.preclaim(&preclaim_ctx) {
+        let preclaim = if tap_retry {
+            transactor.preclaim_retriable(&preclaim_ctx)
+        } else {
+            transactor.preclaim(&preclaim_ctx)
+        };
+        let preclaim_tec = match preclaim {
             Ok(()) => None,
             // Under tapRETRY a preclaim tec is deferred, not claimed: return it
             // before any sandbox/fee mutation so the ledger is untouched.

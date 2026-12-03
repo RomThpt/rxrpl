@@ -64,6 +64,11 @@ pub trait Transactor: Send + Sync {
     /// succeed (account exists, sufficient balance, etc.).
     fn preclaim(&self, ctx: &PreclaimContext<'_>) -> Result<(), TransactionResult>;
 
+    /// Validate during a retry pass, when some failures use a retry code.
+    fn preclaim_retriable(&self, ctx: &PreclaimContext<'_>) -> Result<(), TransactionResult> {
+        self.preclaim(ctx)
+    }
+
     /// Calculate the base fee for this transaction type.
     ///
     /// Most transactions use the default base fee. Override for
