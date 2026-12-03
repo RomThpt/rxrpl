@@ -22,12 +22,12 @@ fn offer_expired(offer: &Value, parent_close_time: u32) -> bool {
         .is_some_and(|expiration| expiration <= u64::from(parent_close_time))
 }
 
-fn read_state(view: &dyn ReadView, key: &Hash256) -> Option<Value> {
+pub(super) fn read_state(view: &dyn ReadView, key: &Hash256) -> Option<Value> {
     view.read(key)
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
 }
 
-fn owns_token(view: &dyn ReadView, owner: &AccountId, token: &str) -> bool {
+pub(super) fn owns_token(view: &dyn ReadView, owner: &AccountId, token: &str) -> bool {
     token
         .parse::<Hash256>()
         .ok()
@@ -42,7 +42,7 @@ fn owns_token(view: &dyn ReadView, owner: &AccountId, token: &str) -> bool {
         })
 }
 
-fn parse_amount(value: &Value) -> Result<Amount, TransactionResult> {
+pub(super) fn parse_amount(value: &Value) -> Result<Amount, TransactionResult> {
     let mut value = value.clone();
     if let Some(issuer) = value["issuer"]
         .as_str()
@@ -106,7 +106,11 @@ fn check_broker_price(
 
 const DEEP_FREEZE_FLAGS: u32 = 0x0200_0000 | 0x0400_0000;
 
-fn iou_is_frozen(issuer: Option<&Value>, line: Option<&Value>, issuer_is_low: bool) -> bool {
+pub(super) fn iou_is_frozen(
+    issuer: Option<&Value>,
+    line: Option<&Value>,
+    issuer_is_low: bool,
+) -> bool {
     let freeze_flag = if issuer_is_low {
         0x0040_0000
     } else {
@@ -135,7 +139,7 @@ fn lp_assets_are_frozen(view: &dyn ReadView, amm: &Value, holder: &AccountId) ->
     })
 }
 
-fn check_iou_receiver(
+pub(super) fn check_iou_receiver(
     ctx: &PreclaimContext<'_>,
     holder: &AccountId,
     issue: &IssuedAmount,
@@ -350,7 +354,7 @@ impl NFTokenAcceptOfferTransactor {
         }
     }
 
-    fn iou_funds(
+    pub(super) fn iou_funds(
         view: &dyn ReadView,
         rules: &rxrpl_amendment::Rules,
         holder: &AccountId,

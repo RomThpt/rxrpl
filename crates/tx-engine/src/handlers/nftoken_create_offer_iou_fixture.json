@@ -1,0 +1,770 @@
+{
+  "105513444": {
+    "txid": "013079EADDB23F04B30142C7B22E9F72C0902E378B83E50B1E595E0C76717B82",
+    "tx": {
+      "TransactionType": "NFTokenCreateOffer",
+      "Sequence": 94323973,
+      "Expiration": 837649111,
+      "LastLedgerSequence": 105513462,
+      "NFTokenID": "00080BB86C429EE66CE731CAA492445DFF564F9CB8A46A30B9F5EC1405A8487A",
+      "Amount": {
+        "value": "40810000",
+        "currency": "46555A5A59000000000000000000000000000000",
+        "issuer": "rhCAT4hRdi2Y9puNdkpMzxrdKa5wkppR62"
+      },
+      "Fee": "12",
+      "SigningPubKey": "0310F3A42F03DFDD45533425B58525044E0BB9DB3CCD40A3F3E45832BE98D0DE6D",
+      "TxnSignature": "3045022100B7240BB6F4EBAA1765EC3264A56686E410986B1C1E103221D37020A7E4180454022065538C5403E69425CDACEE215AB64936F178965FE23C10D633616A9DE83811CC",
+      "Account": "rcBrDtfWkzmYr6fnvAjy3mPga6vELDEPR",
+      "Owner": "rKiyyM8JhPazHRAaixEv4b3ZLGP8nJJtLu",
+      "Destination": "rpngSWPYANziQCEhQQw6mg6SHCCGBmXP7x"
+    },
+    "oracle_meta": {
+      "TransactionIndex": 25,
+      "AffectedNodes": [
+        {
+          "ModifiedNode": {
+            "LedgerEntryType": "DirectoryNode",
+            "PreviousTxnLgrSeq": 105513124,
+            "PreviousTxnID": "714FB10EACCAA340AC0B93FBB91F6BA7308414CD06550A527DEB249E839C658C",
+            "LedgerIndex": "06DF028B97E6CF6C1896A98654CC98EEAD24F4179EAC52B704BB8BE9A0E41965",
+            "FinalFields": {
+              "Flags": 1,
+              "RootIndex": "06DF028B97E6CF6C1896A98654CC98EEAD24F4179EAC52B704BB8BE9A0E41965",
+              "NFTokenID": "00080BB86C429EE66CE731CAA492445DFF564F9CB8A46A30B9F5EC1405A8487A"
+            }
+          }
+        },
+        {
+          "CreatedNode": {
+            "LedgerEntryType": "NFTokenOffer",
+            "LedgerIndex": "A5BCA2F4119699029051F877441E1DFBBFEA3088F968FED814297764F191025C",
+            "NewFields": {
+              "Expiration": 837649111,
+              "OwnerNode": "000000000000002B",
+              "NFTokenID": "00080BB86C429EE66CE731CAA492445DFF564F9CB8A46A30B9F5EC1405A8487A",
+              "Amount": {
+                "value": "40810000",
+                "currency": "46555A5A59000000000000000000000000000000",
+                "issuer": "rhCAT4hRdi2Y9puNdkpMzxrdKa5wkppR62"
+              },
+              "Owner": "rcBrDtfWkzmYr6fnvAjy3mPga6vELDEPR",
+              "Destination": "rpngSWPYANziQCEhQQw6mg6SHCCGBmXP7x"
+            }
+          }
+        },
+        {
+          "ModifiedNode": {
+            "LedgerEntryType": "DirectoryNode",
+            "PreviousTxnLgrSeq": 105496410,
+            "PreviousTxnID": "5835429C10711FAA43957B072432CC56D534DC649AD963F7D2BFADA44354214D",
+            "LedgerIndex": "A9A0F32F9998C6DEB91CF6A9DD25CBD92CD38C87666960BACF0A8309A9FCB345",
+            "FinalFields": {
+              "Flags": 0,
+              "IndexPrevious": "000000000000002A",
+              "RootIndex": "CD5F18A63B8EC4D6C38C9876CCCDB24C96CB40B09D9AF53485C56528A92899B0",
+              "Owner": "rcBrDtfWkzmYr6fnvAjy3mPga6vELDEPR"
+            }
+          }
+        },
+        {
+          "ModifiedNode": {
+            "LedgerEntryType": "AccountRoot",
+            "PreviousTxnLgrSeq": 105497657,
+            "PreviousTxnID": "89111B75BD70B9DB74E709872F698AA0A344590E24DFBD1004DEBB1FD7A119CF",
+            "LedgerIndex": "AA7EDD0EC2CBB8498A7549C5D20F5F5523A486262DC6B0424E898253E71039EE"
+          }
+        },
+        {
+          "ModifiedNode": {
+            "LedgerEntryType": "AccountRoot",
+            "PreviousTxnLgrSeq": 105508666,
+            "PreviousTxnID": "8D1740C5EF05C9E5956AE174D7978777D1426853B0C76C651F4AF8E67A75103F",
+            "LedgerIndex": "DC89C718DB81A66E89F92DA28273BD210BB8F9BAD77B489EEDE0D0B097BCF8C9",
+            "PreviousFields": {
+              "Sequence": 94323973,
+              "OwnerCount": 160,
+              "Balance": "33506582"
+            },
+            "FinalFields": {
+              "Flags": 0,
+              "Sequence": 94323974,
+              "OwnerCount": 161,
+              "Balance": "33506570",
+              "Account": "rcBrDtfWkzmYr6fnvAjy3mPga6vELDEPR"
+            }
+          }
+        }
+      ],
+      "TransactionResult": "tesSUCCESS"
+    },
+    "parent_close_time": 837044320
+  },
+  "105513722": {
+    "txid": "B91C3024F2A114CA12AB3B8627E02142F27F3946AB7D296FAED223CABF88E727",
+    "tx": {
+      "TransactionType": "NFTokenCreateOffer",
+      "Sequence": 94323974,
+      "Expiration": 837650183,
+      "LastLedgerSequence": 105513740,
+      "NFTokenID": "00080BB86C429EE66CE731CAA492445DFF564F9CB8A46A300B9F784205A846A8",
+      "Amount": {
+        "value": "42500000",
+        "currency": "46555A5A59000000000000000000000000000000",
+        "issuer": "rhCAT4hRdi2Y9puNdkpMzxrdKa5wkppR62"
+      },
+      "Fee": "12",
+      "SigningPubKey": "0310F3A42F03DFDD45533425B58525044E0BB9DB3CCD40A3F3E45832BE98D0DE6D",
+      "TxnSignature": "3045022100CA90E596C055123F1527A9FB2086A438ACE79B74BE5EA64B6C0D36ED7C240E0B02206C93BAB30899805D922E668DFAD05AF023656D95EFF09CC34622D235F7548FFD",
+      "Account": "rcBrDtfWkzmYr6fnvAjy3mPga6vELDEPR",
+      "Owner": "rfPruSWpN7vHF22HDXRkmQoMSnXHBNzqoL",
+      "Destination": "rpngSWPYANziQCEhQQw6mg6SHCCGBmXP7x"
+    },
+    "oracle_meta": {
+      "TransactionIndex": 35,
+      "AffectedNodes": [
+        {
+          "CreatedNode": {
+            "LedgerEntryType": "NFTokenOffer",
+            "LedgerIndex": "182C7037C46321FE99043957E0B615A6D56FBD28FA2E39E70A51ED6BCB0D6803",
+            "NewFields": {
+              "Expiration": 837650183,
+              "OwnerNode": "000000000000002B",
+              "NFTokenID": "00080BB86C429EE66CE731CAA492445DFF564F9CB8A46A300B9F784205A846A8",
+              "Amount": {
+                "value": "42500000",
+                "currency": "46555A5A59000000000000000000000000000000",
+                "issuer": "rhCAT4hRdi2Y9puNdkpMzxrdKa5wkppR62"
+              },
+              "Owner": "rcBrDtfWkzmYr6fnvAjy3mPga6vELDEPR",
+              "Destination": "rpngSWPYANziQCEhQQw6mg6SHCCGBmXP7x"
+            }
+          }
+        },
+        {
+          "ModifiedNode": {
+            "LedgerEntryType": "DirectoryNode",
+            "PreviousTxnLgrSeq": 105513444,
+            "PreviousTxnID": "013079EADDB23F04B30142C7B22E9F72C0902E378B83E50B1E595E0C76717B82",
+            "LedgerIndex": "A9A0F32F9998C6DEB91CF6A9DD25CBD92CD38C87666960BACF0A8309A9FCB345",
+            "FinalFields": {
+              "Flags": 0,
+              "IndexPrevious": "000000000000002A",
+              "RootIndex": "CD5F18A63B8EC4D6C38C9876CCCDB24C96CB40B09D9AF53485C56528A92899B0",
+              "Owner": "rcBrDtfWkzmYr6fnvAjy3mPga6vELDEPR"
+            }
+          }
+        },
+        {
+          "ModifiedNode": {
+            "LedgerEntryType": "AccountRoot",
+            "PreviousTxnLgrSeq": 105513444,
+            "PreviousTxnID": "013079EADDB23F04B30142C7B22E9F72C0902E378B83E50B1E595E0C76717B82",
+            "LedgerIndex": "AA7EDD0EC2CBB8498A7549C5D20F5F5523A486262DC6B0424E898253E71039EE"
+          }
+        },
+        {
+          "ModifiedNode": {
+            "LedgerEntryType": "AccountRoot",
+            "PreviousTxnLgrSeq": 105513444,
+            "PreviousTxnID": "013079EADDB23F04B30142C7B22E9F72C0902E378B83E50B1E595E0C76717B82",
+            "LedgerIndex": "DC89C718DB81A66E89F92DA28273BD210BB8F9BAD77B489EEDE0D0B097BCF8C9",
+            "PreviousFields": {
+              "Sequence": 94323974,
+              "OwnerCount": 161,
+              "Balance": "33506570"
+            },
+            "FinalFields": {
+              "Flags": 0,
+              "Sequence": 94323975,
+              "OwnerCount": 162,
+              "Balance": "33506558",
+              "Account": "rcBrDtfWkzmYr6fnvAjy3mPga6vELDEPR"
+            }
+          }
+        },
+        {
+          "ModifiedNode": {
+            "LedgerEntryType": "DirectoryNode",
+            "PreviousTxnLgrSeq": 105511422,
+            "PreviousTxnID": "1C24B29BD9F8C1C8E95D16B80A86B716CB7CC8685FB37CCB407DC16542FFE981",
+            "LedgerIndex": "E93A281C98EB6D894190B04FB8DA61AA7D61BAB4EF7A1C82CABBAF2DEFCF7CA2",
+            "FinalFields": {
+              "Flags": 1,
+              "RootIndex": "E93A281C98EB6D894190B04FB8DA61AA7D61BAB4EF7A1C82CABBAF2DEFCF7CA2",
+              "NFTokenID": "00080BB86C429EE66CE731CAA492445DFF564F9CB8A46A300B9F784205A846A8"
+            }
+          }
+        }
+      ],
+      "TransactionResult": "tesSUCCESS"
+    },
+    "parent_close_time": 837045390
+  },
+  "105513844": {
+    "txid": "43B29A848C9D31DB3AFA703E6D37A3C6C077BC5EFA2D555DF79052587EF553BC",
+    "tx": {
+      "TransactionType": "NFTokenCreateOffer",
+      "Sequence": 94323977,
+      "Expiration": 837650650,
+      "LastLedgerSequence": 105513862,
+      "NFTokenID": "00080BB86C429EE66CE731CAA492445DFF564F9CB8A46A30A975D84005A848A6",
+      "Amount": {
+        "value": "45000000",
+        "currency": "46555A5A59000000000000000000000000000000",
+        "issuer": "rhCAT4hRdi2Y9puNdkpMzxrdKa5wkppR62"
+      },
+      "Fee": "12",
+      "SigningPubKey": "0310F3A42F03DFDD45533425B58525044E0BB9DB3CCD40A3F3E45832BE98D0DE6D",
+      "TxnSignature": "304402206906B5E91E9CA4F6C4AFE3BA8F7358F17126072EA075C08EB384F86C4761CF2B0220066668617A0407AB13EA08383AB547B76817FE9396FCB23EAF06BF2301A289C8",
+      "Account": "rcBrDtfWkzmYr6fnvAjy3mPga6vELDEPR",
+      "Owner": "rwDv3B7YM6rg82LerxEHdVZRzUr6avGcsD",
+      "Destination": "rpngSWPYANziQCEhQQw6mg6SHCCGBmXP7x"
+    },
+    "oracle_meta": {
+      "TransactionIndex": 0,
+      "AffectedNodes": [
+        {
+          "ModifiedNode": {
+            "LedgerEntryType": "DirectoryNode",
+            "PreviousTxnLgrSeq": 105513743,
+            "PreviousTxnID": "A2302C0E7E923AA62DF3CCD33410B20B7DB2B04F43A1AD02394C09DA52F6DD91",
+            "LedgerIndex": "A9A0F32F9998C6DEB91CF6A9DD25CBD92CD38C87666960BACF0A8309A9FCB345",
+            "FinalFields": {
+              "Flags": 0,
+              "IndexPrevious": "000000000000002A",
+              "RootIndex": "CD5F18A63B8EC4D6C38C9876CCCDB24C96CB40B09D9AF53485C56528A92899B0",
+              "Owner": "rcBrDtfWkzmYr6fnvAjy3mPga6vELDEPR"
+            }
+          }
+        },
+        {
+          "ModifiedNode": {
+            "LedgerEntryType": "AccountRoot",
+            "PreviousTxnLgrSeq": 105513743,
+            "PreviousTxnID": "A2302C0E7E923AA62DF3CCD33410B20B7DB2B04F43A1AD02394C09DA52F6DD91",
+            "LedgerIndex": "AA7EDD0EC2CBB8498A7549C5D20F5F5523A486262DC6B0424E898253E71039EE"
+          }
+        },
+        {
+          "CreatedNode": {
+            "LedgerEntryType": "NFTokenOffer",
+            "LedgerIndex": "B51A5309EC2F60B2272711BCF635CAA8E092D0DE01BA99482DD7E672EE7EC4E5",
+            "NewFields": {
+              "Expiration": 837650650,
+              "OwnerNode": "000000000000002B",
+              "NFTokenID": "00080BB86C429EE66CE731CAA492445DFF564F9CB8A46A30A975D84005A848A6",
+              "Amount": {
+                "value": "45000000",
+                "currency": "46555A5A59000000000000000000000000000000",
+                "issuer": "rhCAT4hRdi2Y9puNdkpMzxrdKa5wkppR62"
+              },
+              "Owner": "rcBrDtfWkzmYr6fnvAjy3mPga6vELDEPR",
+              "Destination": "rpngSWPYANziQCEhQQw6mg6SHCCGBmXP7x"
+            }
+          }
+        },
+        {
+          "ModifiedNode": {
+            "LedgerEntryType": "AccountRoot",
+            "PreviousTxnLgrSeq": 105513743,
+            "PreviousTxnID": "A2302C0E7E923AA62DF3CCD33410B20B7DB2B04F43A1AD02394C09DA52F6DD91",
+            "LedgerIndex": "DC89C718DB81A66E89F92DA28273BD210BB8F9BAD77B489EEDE0D0B097BCF8C9",
+            "PreviousFields": {
+              "Sequence": 94323977,
+              "OwnerCount": 160,
+              "Balance": "33506534"
+            },
+            "FinalFields": {
+              "Flags": 0,
+              "Sequence": 94323978,
+              "OwnerCount": 161,
+              "Balance": "33506522",
+              "Account": "rcBrDtfWkzmYr6fnvAjy3mPga6vELDEPR"
+            }
+          }
+        },
+        {
+          "ModifiedNode": {
+            "LedgerEntryType": "DirectoryNode",
+            "PreviousTxnLgrSeq": 105508083,
+            "PreviousTxnID": "98023DABFDF514E366EFE4EC32EE50D18AB9ABC52181B05E3D6234E480623EA8",
+            "LedgerIndex": "FABB508EE635A3B984605271BBAEF9842A620DB3EBED23A57540A4E4C6B29DD1",
+            "FinalFields": {
+              "Flags": 1,
+              "RootIndex": "FABB508EE635A3B984605271BBAEF9842A620DB3EBED23A57540A4E4C6B29DD1",
+              "NFTokenID": "00080BB86C429EE66CE731CAA492445DFF564F9CB8A46A30A975D84005A848A6"
+            }
+          }
+        }
+      ],
+      "TransactionResult": "tesSUCCESS"
+    },
+    "parent_close_time": 837045860
+  },
+  "105514072": {
+    "txid": "2CFC579E6028F456A2B5CDE9673859F79EDC2F47144760A16E9066053E3C0195",
+    "tx": {
+      "TransactionType": "NFTokenCreateOffer",
+      "Flags": 1,
+      "SourceTag": 2606160021,
+      "Sequence": 76817278,
+      "LastLedgerSequence": 105514090,
+      "NFTokenID": "00191B58D1AE1BC312BEF9C68233FB0C8CF6A338F7C227BEF5777D64049438E9",
+      "Amount": {
+        "value": "10",
+        "currency": "4252495800000000000000000000000000000000",
+        "issuer": "rLfgoBriX5ZaMP32mtc7RUZJcjnisKh2Px"
+      },
+      "Fee": "10",
+      "SigningPubKey": "0229DFC5E5E48481E18FD590BB13215A8AE5BFF48378D208EEF3DE040061F95D16",
+      "TxnSignature": "3045022100BC7B1EE9FB63BA1CB7114739BBB746AE9223451A00B3F01131E2D18FBFF6612702207B5694C499B04A47DE85FDE3930F28927D147D802B80B29E5F740E9AFF299223",
+      "Account": "rLfgoMintj3KBcs4s2XKtquvDwEte2kYfJ",
+      "Destination": "rHU8nu9zSnCpkL3gShG4aGawHzaRVfmKwQ",
+      "Memos": [
+        {
+          "Memo": {
+            "MemoType": "696E69746961746F72",
+            "MemoData": "6261636B656E64",
+            "MemoFormat": "746578742F706C61696E"
+          }
+        },
+        {
+          "Memo": {
+            "MemoType": "706C6174666F726D",
+            "MemoData": "646973636F72642D6163746976697479",
+            "MemoFormat": "746578742F706C61696E"
+          }
+        },
+        {
+          "Memo": {
+            "MemoType": "616374696F6E",
+            "MemoData": "6372656174652D6F66666572",
+            "MemoFormat": "746578742F706C61696E"
+          }
+        }
+      ]
+    },
+    "oracle_meta": {
+      "TransactionIndex": 35,
+      "AffectedNodes": [
+        {
+          "ModifiedNode": {
+            "LedgerEntryType": "AccountRoot",
+            "PreviousTxnLgrSeq": 105514070,
+            "PreviousTxnID": "0454A943B3C90EF300CD2C8BE288D1168282B096CECB9BFD9A9DB16EB1C2DE7C",
+            "LedgerIndex": "ABA6AB20AC3371293497432D5FF3BE0113D3346993E36110E0105B6BFA670931",
+            "PreviousFields": {
+              "Sequence": 76817278,
+              "Balance": "111399424"
+            },
+            "FinalFields": {
+              "Flags": 1048576,
+              "Sequence": 76817279,
+              "OwnerCount": 3,
+              "MintedNFTokens": 5606,
+              "BurnedNFTokens": 2057,
+              "FirstNFTokenSequence": 76817157,
+              "Balance": "111399414",
+              "Account": "rLfgoMintj3KBcs4s2XKtquvDwEte2kYfJ",
+              "RegularKey": "rUi3o9XGQqVrXQtQftGx5CrJsbQ4ezu2PP",
+              "NFTokenMinter": "rJAFQ2d6mUTgHHtLogPx5BB5NRT97ASFDy"
+            }
+          }
+        }
+      ],
+      "TransactionResult": "tecNO_LINE"
+    },
+    "parent_close_time": 837046740
+  },
+  "105514725": {
+    "txid": "E88FFDE18D60944B8CA11528B0C6B3953FC44BACB7640DE0BD89BDFA78C09E2F",
+    "tx": {
+      "TransactionType": "NFTokenCreateOffer",
+      "Flags": 1,
+      "SourceTag": 2606160021,
+      "Sequence": 76817285,
+      "LastLedgerSequence": 105514743,
+      "NFTokenID": "00191B58D1AE1BC312BEF9C68233FB0C8CF6A338F7C227BE3A28E867049438EC",
+      "Amount": {
+        "value": "10",
+        "currency": "4252495800000000000000000000000000000000",
+        "issuer": "rLfgoBriX5ZaMP32mtc7RUZJcjnisKh2Px"
+      },
+      "Fee": "10",
+      "SigningPubKey": "0229DFC5E5E48481E18FD590BB13215A8AE5BFF48378D208EEF3DE040061F95D16",
+      "TxnSignature": "3045022100D8231960A4DCC9F5274D3638C2F268D2ED689764479E809CA1B68AFD17814C960220500581AA1D67EEE9E40A5AF9AF5C3D4EA52446584FCDD9C53327CBDD7F32B8FC",
+      "Account": "rLfgoMintj3KBcs4s2XKtquvDwEte2kYfJ",
+      "Destination": "rHU8nu9zSnCpkL3gShG4aGawHzaRVfmKwQ",
+      "Memos": [
+        {
+          "Memo": {
+            "MemoType": "696E69746961746F72",
+            "MemoData": "6261636B656E64",
+            "MemoFormat": "746578742F706C61696E"
+          }
+        },
+        {
+          "Memo": {
+            "MemoType": "706C6174666F726D",
+            "MemoData": "646973636F72642D6163746976697479",
+            "MemoFormat": "746578742F706C61696E"
+          }
+        },
+        {
+          "Memo": {
+            "MemoType": "616374696F6E",
+            "MemoData": "6372656174652D6F66666572",
+            "MemoFormat": "746578742F706C61696E"
+          }
+        }
+      ]
+    },
+    "oracle_meta": {
+      "TransactionIndex": 37,
+      "AffectedNodes": [
+        {
+          "ModifiedNode": {
+            "LedgerEntryType": "AccountRoot",
+            "PreviousTxnLgrSeq": 105514723,
+            "PreviousTxnID": "9DFF9BE9185D33C4063AF517F9B81E7BC893AB8627CB4DC035F8C39F98C101D6",
+            "LedgerIndex": "ABA6AB20AC3371293497432D5FF3BE0113D3346993E36110E0105B6BFA670931",
+            "PreviousFields": {
+              "Sequence": 76817285,
+              "Balance": "111399354"
+            },
+            "FinalFields": {
+              "Flags": 1048576,
+              "Sequence": 76817286,
+              "OwnerCount": 3,
+              "MintedNFTokens": 5609,
+              "BurnedNFTokens": 2059,
+              "FirstNFTokenSequence": 76817157,
+              "Balance": "111399344",
+              "Account": "rLfgoMintj3KBcs4s2XKtquvDwEte2kYfJ",
+              "RegularKey": "rUi3o9XGQqVrXQtQftGx5CrJsbQ4ezu2PP",
+              "NFTokenMinter": "rJAFQ2d6mUTgHHtLogPx5BB5NRT97ASFDy"
+            }
+          }
+        }
+      ],
+      "TransactionResult": "tecNO_LINE"
+    },
+    "parent_close_time": 837049260
+  },
+  "105514983": {
+    "txid": "44C1BBF4181851B6B46E7D7B8EE2C1B6751CE8B214B5306090B1A7B87789EC81",
+    "tx": {
+      "TransactionType": "NFTokenCreateOffer",
+      "Sequence": 94323985,
+      "Expiration": 837655039,
+      "LastLedgerSequence": 105515001,
+      "NFTokenID": "00080BB86C429EE66CE731CAA492445DFF564F9CB8A46A30B9F5EC1405A8487A",
+      "Amount": {
+        "value": "40530000",
+        "currency": "46555A5A59000000000000000000000000000000",
+        "issuer": "rhCAT4hRdi2Y9puNdkpMzxrdKa5wkppR62"
+      },
+      "Fee": "12",
+      "SigningPubKey": "0310F3A42F03DFDD45533425B58525044E0BB9DB3CCD40A3F3E45832BE98D0DE6D",
+      "TxnSignature": "3045022100C89B1638A570A8F51BC6B54142B837C082CD42C0AD628E91ADF322AB7B73DEB102207EC688024AD11100EBF38A960A90FE7B88927333563636399ACFFE0B31EDA2C2",
+      "Account": "rcBrDtfWkzmYr6fnvAjy3mPga6vELDEPR",
+      "Owner": "rKiyyM8JhPazHRAaixEv4b3ZLGP8nJJtLu",
+      "Destination": "rpngSWPYANziQCEhQQw6mg6SHCCGBmXP7x"
+    },
+    "oracle_meta": {
+      "TransactionIndex": 64,
+      "AffectedNodes": [
+        {
+          "ModifiedNode": {
+            "LedgerEntryType": "AccountRoot",
+            "PreviousTxnLgrSeq": 105514322,
+            "PreviousTxnID": "D341F10E7AEC7CACBA7261A249C0286438F77694C4D886541470E119960195D8",
+            "LedgerIndex": "DC89C718DB81A66E89F92DA28273BD210BB8F9BAD77B489EEDE0D0B097BCF8C9",
+            "PreviousFields": {
+              "Sequence": 94323985,
+              "Balance": "33506438"
+            },
+            "FinalFields": {
+              "Flags": 0,
+              "Sequence": 94323986,
+              "OwnerCount": 162,
+              "Balance": "33506426",
+              "Account": "rcBrDtfWkzmYr6fnvAjy3mPga6vELDEPR"
+            }
+          }
+        }
+      ],
+      "TransactionResult": "tecINSUFFICIENT_RESERVE"
+    },
+    "parent_close_time": 837050251
+  },
+  "105515006": {
+    "txid": "9AA87F4C88466F3B9B3092E2CD9EECA13DD5C5BC9737CCE35F29FC83BFF70BCF",
+    "tx": {
+      "TransactionType": "NFTokenCreateOffer",
+      "Sequence": 94323986,
+      "Expiration": 837655136,
+      "LastLedgerSequence": 105515024,
+      "NFTokenID": "00080BB86C429EE66CE731CAA492445DFF564F9CB8A46A30B9F5EC1405A8487A",
+      "Amount": {
+        "value": "40550000",
+        "currency": "46555A5A59000000000000000000000000000000",
+        "issuer": "rhCAT4hRdi2Y9puNdkpMzxrdKa5wkppR62"
+      },
+      "Fee": "12",
+      "SigningPubKey": "0310F3A42F03DFDD45533425B58525044E0BB9DB3CCD40A3F3E45832BE98D0DE6D",
+      "TxnSignature": "3045022100A4E1AF49437A8925F5F54EEAC1EEF9D1583977231FE91135B4966C59C97D7DCA02201BB909FB111867BE1BE4A94528C5AA10F60C547641236F52FF92E1A2E15B0F84",
+      "Account": "rcBrDtfWkzmYr6fnvAjy3mPga6vELDEPR",
+      "Owner": "rKiyyM8JhPazHRAaixEv4b3ZLGP8nJJtLu",
+      "Destination": "rpngSWPYANziQCEhQQw6mg6SHCCGBmXP7x"
+    },
+    "oracle_meta": {
+      "TransactionIndex": 93,
+      "AffectedNodes": [
+        {
+          "ModifiedNode": {
+            "LedgerEntryType": "AccountRoot",
+            "PreviousTxnLgrSeq": 105514983,
+            "PreviousTxnID": "44C1BBF4181851B6B46E7D7B8EE2C1B6751CE8B214B5306090B1A7B87789EC81",
+            "LedgerIndex": "DC89C718DB81A66E89F92DA28273BD210BB8F9BAD77B489EEDE0D0B097BCF8C9",
+            "PreviousFields": {
+              "Sequence": 94323986,
+              "Balance": "33506426"
+            },
+            "FinalFields": {
+              "Flags": 0,
+              "Sequence": 94323987,
+              "OwnerCount": 162,
+              "Balance": "33506414",
+              "Account": "rcBrDtfWkzmYr6fnvAjy3mPga6vELDEPR"
+            }
+          }
+        }
+      ],
+      "TransactionResult": "tecINSUFFICIENT_RESERVE"
+    },
+    "parent_close_time": 837050341
+  },
+  "105515010": {
+    "txid": "ABA4D5EBA039896CAFC0373FD187B4F7BFCCB09DCC24493BF6BCB0242C89CD16",
+    "tx": {
+      "TransactionType": "NFTokenCreateOffer",
+      "Sequence": 61812934,
+      "LastLedgerSequence": 105515028,
+      "NFTokenID": "000801ACDBF219DD81C5F3D255A4A860819CBE6EF25F018249F7FD36064997EB",
+      "Amount": {
+        "value": "499.50000999",
+        "currency": "VGB",
+        "issuer": "rhcyBrowwApgNonehKBj8Po5z4gTyRknaU"
+      },
+      "Fee": "12",
+      "SigningPubKey": "03E0439CDECC8F4D8BA7EDBBED6BFCEC6C818D8EA1745A38253494631B983DB7C9",
+      "TxnSignature": "304402203FCFECB6F920EE74CC1C9A3AB2153E9A03C059F3E9BD0B44EDAD65D2B304115C02202C7565DAD4EB7F436F4E899941E8B5772F45AD175050BE975AF348E17FC81492",
+      "Account": "r4Y535XjQ6AD4jsPSRwoG9YuzaWNea3ZxV",
+      "Owner": "rMsyrVBn8H8WJrvjPDy4g6FJXsp73iqvQB",
+      "Memos": [
+        {
+          "Memo": {
+            "MemoType": "41757468656E7469636174696F6E",
+            "MemoData": "417070726F76652052656769737465726564205472616E73666572"
+          }
+        },
+        {
+          "Memo": {
+            "MemoType": "526566",
+            "MemoData": "6964783A303B6C656E3A32"
+          }
+        }
+      ]
+    },
+    "oracle_meta": {
+      "TransactionIndex": 69,
+      "AffectedNodes": [
+        {
+          "ModifiedNode": {
+            "LedgerEntryType": "AccountRoot",
+            "PreviousTxnLgrSeq": 92535091,
+            "PreviousTxnID": "A776C956919B7A07DE09C442AF430C7CB9D7D7D407569677A5F61DBB4C2A5282",
+            "LedgerIndex": "F7D0D1C82749C22D21946257B5A5D08EE7331AB514ECE1DB887FB55791F796FA",
+            "PreviousFields": {
+              "Sequence": 61812934,
+              "Balance": "7199989"
+            },
+            "FinalFields": {
+              "Flags": 0,
+              "Sequence": 61812935,
+              "OwnerCount": 31,
+              "Balance": "7199977",
+              "MessageKey": "02000000000000000000000000DB09FA557CF60ED404A25332366517E644FBC6ED",
+              "Account": "r4Y535XjQ6AD4jsPSRwoG9YuzaWNea3ZxV"
+            }
+          }
+        }
+      ],
+      "TransactionResult": "tecINSUFFICIENT_RESERVE"
+    },
+    "parent_close_time": 837050360
+  },
+  "105515025": {
+    "txid": "49AA5731C0DA2C2A235DAA1418BBF0D1A5A44DEB2D6A7F137465F5B6D3B895C3",
+    "tx": {
+      "TransactionType": "NFTokenCreateOffer",
+      "Sequence": 94323989,
+      "Expiration": 837655210,
+      "LastLedgerSequence": 105515043,
+      "NFTokenID": "00080BB86C429EE66CE731CAA492445DFF564F9CB8A46A30B9F5EC1405A8487A",
+      "Amount": {
+        "value": "40550000",
+        "currency": "46555A5A59000000000000000000000000000000",
+        "issuer": "rhCAT4hRdi2Y9puNdkpMzxrdKa5wkppR62"
+      },
+      "Fee": "12",
+      "SigningPubKey": "0310F3A42F03DFDD45533425B58525044E0BB9DB3CCD40A3F3E45832BE98D0DE6D",
+      "TxnSignature": "3045022100E684D0C69305513480130705A51BEF7977B1F05AB0C555AFD1AAF910F5ABF9FC0220732232C795B89377932C54179A3728E4114BF2EABE4F8D138337A4D8C9F4B7C1",
+      "Account": "rcBrDtfWkzmYr6fnvAjy3mPga6vELDEPR",
+      "Owner": "rKiyyM8JhPazHRAaixEv4b3ZLGP8nJJtLu",
+      "Destination": "rpngSWPYANziQCEhQQw6mg6SHCCGBmXP7x"
+    },
+    "oracle_meta": {
+      "TransactionIndex": 8,
+      "AffectedNodes": [
+        {
+          "ModifiedNode": {
+            "LedgerEntryType": "DirectoryNode",
+            "PreviousTxnLgrSeq": 105513739,
+            "PreviousTxnID": "C16168478332B9B2A7234DAC6459F6E665DD8D68A44CE1BB467172D1CAC0C9CA",
+            "LedgerIndex": "06DF028B97E6CF6C1896A98654CC98EEAD24F4179EAC52B704BB8BE9A0E41965",
+            "FinalFields": {
+              "Flags": 1,
+              "RootIndex": "06DF028B97E6CF6C1896A98654CC98EEAD24F4179EAC52B704BB8BE9A0E41965",
+              "NFTokenID": "00080BB86C429EE66CE731CAA492445DFF564F9CB8A46A30B9F5EC1405A8487A"
+            }
+          }
+        },
+        {
+          "ModifiedNode": {
+            "LedgerEntryType": "DirectoryNode",
+            "PreviousTxnLgrSeq": 105514322,
+            "PreviousTxnID": "D341F10E7AEC7CACBA7261A249C0286438F77694C4D886541470E119960195D8",
+            "LedgerIndex": "A9A0F32F9998C6DEB91CF6A9DD25CBD92CD38C87666960BACF0A8309A9FCB345",
+            "FinalFields": {
+              "Flags": 0,
+              "IndexPrevious": "000000000000002A",
+              "RootIndex": "CD5F18A63B8EC4D6C38C9876CCCDB24C96CB40B09D9AF53485C56528A92899B0",
+              "Owner": "rcBrDtfWkzmYr6fnvAjy3mPga6vELDEPR"
+            }
+          }
+        },
+        {
+          "ModifiedNode": {
+            "LedgerEntryType": "AccountRoot",
+            "PreviousTxnLgrSeq": 105513967,
+            "PreviousTxnID": "3487210C7B6FE2452F6CDB29BDE7B3988C1080254CE16B68011362C6F9383618",
+            "LedgerIndex": "AA7EDD0EC2CBB8498A7549C5D20F5F5523A486262DC6B0424E898253E71039EE"
+          }
+        },
+        {
+          "CreatedNode": {
+            "LedgerEntryType": "NFTokenOffer",
+            "LedgerIndex": "D85C2A0C3DCB20939C073B5385EEB2733D331F9168DBA53B07BCF5850914B440",
+            "NewFields": {
+              "Expiration": 837655210,
+              "OwnerNode": "000000000000002B",
+              "NFTokenID": "00080BB86C429EE66CE731CAA492445DFF564F9CB8A46A30B9F5EC1405A8487A",
+              "Amount": {
+                "value": "40550000",
+                "currency": "46555A5A59000000000000000000000000000000",
+                "issuer": "rhCAT4hRdi2Y9puNdkpMzxrdKa5wkppR62"
+              },
+              "Owner": "rcBrDtfWkzmYr6fnvAjy3mPga6vELDEPR",
+              "Destination": "rpngSWPYANziQCEhQQw6mg6SHCCGBmXP7x"
+            }
+          }
+        },
+        {
+          "ModifiedNode": {
+            "LedgerEntryType": "AccountRoot",
+            "PreviousTxnLgrSeq": 105515020,
+            "PreviousTxnID": "3B631F39FBF7BE25E64BEE32F7C0D77DBB709415947DF0EA7A1EE5FE7F89CE9A",
+            "LedgerIndex": "DC89C718DB81A66E89F92DA28273BD210BB8F9BAD77B489EEDE0D0B097BCF8C9",
+            "PreviousFields": {
+              "Sequence": 94323989,
+              "OwnerCount": 162,
+              "Balance": "35167787"
+            },
+            "FinalFields": {
+              "Flags": 0,
+              "Sequence": 94323990,
+              "OwnerCount": 163,
+              "Balance": "35167775",
+              "Account": "rcBrDtfWkzmYr6fnvAjy3mPga6vELDEPR"
+            }
+          }
+        }
+      ],
+      "TransactionResult": "tesSUCCESS"
+    },
+    "parent_close_time": 837050420
+  },
+  "105515255": {
+    "txid": "C8C9D0C6A21A560F6E1635B7F01F393B1C5901B9841F66D262965E165B89B0F8",
+    "tx": {
+      "TransactionType": "NFTokenCreateOffer",
+      "Sequence": 61812935,
+      "LastLedgerSequence": 105515272,
+      "NFTokenID": "000800893592231C20CD57C629B3E1FEC24A9A0C8065EF8BD814209706499AA7",
+      "Amount": {
+        "value": "499.50000999",
+        "currency": "VGB",
+        "issuer": "rhcyBrowwApgNonehKBj8Po5z4gTyRknaU"
+      },
+      "Fee": "12",
+      "SigningPubKey": "03E0439CDECC8F4D8BA7EDBBED6BFCEC6C818D8EA1745A38253494631B983DB7C9",
+      "TxnSignature": "3044022052D69DEE92A2C62E13078CD4EEBE9186C3B27AC06A0FCC2EE2437529DCC93B6902201E839D1243595180759AC02E579F7CEE52034FBBE6A84012A2F88AECE5B84F73",
+      "Account": "r4Y535XjQ6AD4jsPSRwoG9YuzaWNea3ZxV",
+      "Owner": "rntE1xLTWDUWBf8pjfkgkPEEimD19XPiBv",
+      "Memos": [
+        {
+          "Memo": {
+            "MemoType": "4174746573746174696F6E",
+            "MemoData": "46696E616C697A65205363686564756C656420496E737472756374696F6E"
+          }
+        },
+        {
+          "Memo": {
+            "MemoType": "546167",
+            "MemoData": "737465703A303B6361703A32"
+          }
+        }
+      ]
+    },
+    "oracle_meta": {
+      "TransactionIndex": 161,
+      "AffectedNodes": [
+        {
+          "ModifiedNode": {
+            "LedgerEntryType": "AccountRoot",
+            "PreviousTxnLgrSeq": 105515010,
+            "PreviousTxnID": "ABA4D5EBA039896CAFC0373FD187B4F7BFCCB09DCC24493BF6BCB0242C89CD16",
+            "LedgerIndex": "F7D0D1C82749C22D21946257B5A5D08EE7331AB514ECE1DB887FB55791F796FA",
+            "PreviousFields": {
+              "Sequence": 61812935,
+              "Balance": "7199977"
+            },
+            "FinalFields": {
+              "Flags": 0,
+              "Sequence": 61812936,
+              "OwnerCount": 31,
+              "Balance": "7199965",
+              "MessageKey": "02000000000000000000000000DB09FA557CF60ED404A25332366517E644FBC6ED",
+              "Account": "r4Y535XjQ6AD4jsPSRwoG9YuzaWNea3ZxV"
+            }
+          }
+        }
+      ],
+      "TransactionResult": "tecINSUFFICIENT_RESERVE"
+    },
+    "parent_close_time": 837051310
+  }
+}
