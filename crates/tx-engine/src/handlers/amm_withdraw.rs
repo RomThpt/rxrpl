@@ -1,6 +1,8 @@
 use rxrpl_amendment::feature::feature_id;
+use rxrpl_amount::number::Number;
 use rxrpl_amount::{Amount, IOUAmount};
 use rxrpl_codec::address::classic::decode_account_id;
+use rxrpl_primitives::{AccountId, Hash256};
 use rxrpl_protocol::{TransactionResult, keylet};
 
 use super::amm_deposit::amm_trading_fee;
@@ -111,6 +113,9 @@ impl Transactor for AMMWithdrawTransactor {
 
         let amm_key = amm_helpers::compute_amm_key_from_tx(ctx.tx)?;
         let mut amm = amm_helpers::read_amm(ctx.view, &amm_key)?;
+        if amm["LPTokenBalance"].is_object() && ctx.rules.enabled(&feature_id("fixAMMv1_1")) {
+            reconcile_sole_lp_balance(ctx, &account_id, &amm_key, &mut amm)?;
+        }
 
         // Byte-exact paths on the real AMM model.
         let tx_flags = helpers::get_u32_field(ctx.tx, "Flags").unwrap_or(0);
@@ -556,8 +561,7 @@ impl AMMWithdrawTransactor {
 
         // Withdrawing all tokens in the pool drains both balances exactly.
         let total = &ctx_amm.total_lp;
-        let drains_all = !gt(&Number::from_iou(total), &Number::from_iou(&lp_in))
-            && !gt(&Number::from_iou(&lp_in), &Number::from_iou(total));
+        let drains_all = lp_in == *total;
 
         let (tokens, payout1, payout2) = if drains_all {
             (lp_in, pool1, pool2)
@@ -584,8 +588,8 @@ impl AMMWithdrawTransactor {
         };
 
         let mut xrp_out = 0u64;
-        // deleteAMMAccountIfEmpty erases the original AMM SLE without first
-        // writing a zero LPTokenBalance. Its DeletedNode keeps the old value.
+        // deleteAMMAccountIfEmpty erases the AMM SLE without first writing a
+        // zero LPTokenBalance. Its DeletedNode keeps the reconciled value.
         if !drains_all {
             self.burn_and_update_amm(ctx, amm_key, amm, &ctx_amm, &tokens)?;
         }
@@ -761,6 +765,107 @@ impl AMMWithdrawTransactor {
             .map_err(|_| TransactionResult::TefInternal)?;
         Ok(())
     }
+}
+
+/// rippled's verifyAndAdjustLPTokenBalance, before any withdrawal is priced.
+fn reconcile_sole_lp_balance(
+    ctx: &mut ApplyContext<'_>,
+    holder: &AccountId,
+    amm_key: &Hash256,
+    amm: &mut serde_json::Value,
+) -> Result<(), TransactionResult> {
+    let pool = AmmContext::read(amm)?;
+    let held = lp_holding(ctx.view, holder, &pool, &amm["LPTokenBalance"])?;
+    if !is_only_liquidity_provider(ctx.view, &pool, holder)? {
+        return Ok(());
+    }
+
+    if held != pool.total_lp {
+        let min = Number::from_iou(&held.min(pool.total_lp));
+        let max = Number::from_iou(&held.max(pool.total_lp));
+        // STAmount subtraction rounds to an IOU before Number division.
+        let difference = Number::from_iou(&max.sub(&min).to_iou());
+        if !gt(&Number::new(false, 1, -3), &difference.div(&max)) {
+            return Err(TransactionResult::TecAmmInvalidTokens);
+        }
+    }
+
+    // Keep the reconciled balance in the SLE even if the withdrawal later
+    // deletes it, so the DeletedNode records the value used for pricing.
+    amm["LPTokenBalance"]["value"] = held.to_decimal_string().into();
+    let data = serde_json::to_vec(amm).map_err(|_| TransactionResult::TefInternal)?;
+    ctx.view
+        .update(*amm_key, data)
+        .map_err(|_| TransactionResult::TefInternal)
+}
+
+fn is_only_liquidity_provider(
+    view: &dyn ReadView,
+    amm: &AmmContext,
+    holder: &AccountId,
+) -> Result<bool, TransactionResult> {
+    let internal = TransactionResult::TecInternalError;
+    let root = keylet::owner_dir(&amm.account);
+    let lp_issue = (
+        helpers::currency_to_bytes(&amm.lp_currency_hex),
+        *amm.account.as_bytes(),
+    );
+    let mut page = 0;
+    let mut has_amm = false;
+    let mut lp_lines = 0;
+    let mut iou_lines = 0;
+    let mut mpt_objects = 0;
+
+    for _ in 0..10 {
+        let data = view.read(&keylet::dir_node(&root, page)).ok_or(internal)?;
+        let directory: serde_json::Value = serde_json::from_slice(&data).map_err(|_| internal)?;
+        if directory["LedgerEntryType"] != "DirectoryNode" {
+            return Err(internal);
+        }
+        for index in directory["Indexes"].as_array().ok_or(internal)? {
+            let key = index
+                .as_str()
+                .and_then(|s| s.parse().ok())
+                .ok_or(internal)?;
+            let data = view.read(&key).ok_or(internal)?;
+            let entry: serde_json::Value = serde_json::from_slice(&data).map_err(|_| internal)?;
+            match entry["LedgerEntryType"].as_str() {
+                Some("AMM") if !has_amm => has_amm = true,
+                Some("MPToken") => mpt_objects += 1,
+                Some("RippleState") => {
+                    let low =
+                        amm_helpers::asset_to_bytes(&entry["LowLimit"]).map_err(|_| internal)?;
+                    let high =
+                        amm_helpers::asset_to_bytes(&entry["HighLimit"]).map_err(|_| internal)?;
+                    if low == lp_issue || high == lp_issue {
+                        if &low.1 != holder.as_bytes() && &high.1 != holder.as_bytes() {
+                            return Ok(false);
+                        }
+                        lp_lines += 1;
+                        if lp_lines > 1 {
+                            return Err(internal);
+                        }
+                    } else {
+                        iou_lines += 1;
+                        if iou_lines > 2 {
+                            return Err(internal);
+                        }
+                    }
+                }
+                _ => return Err(internal),
+            }
+        }
+
+        page = crate::owner_dir::read_u64_field(&directory, "IndexNext");
+        if page == 0 {
+            return if lp_lines == 1 && (1..=2).contains(&(iou_lines + mpt_objects)) {
+                Ok(true)
+            } else {
+                Err(internal)
+            };
+        }
+    }
+    Err(internal)
 }
 
 /// AMM fields read once for a withdraw variant.
@@ -1385,7 +1490,7 @@ fn asset_is_xrp(asset: Option<&serde_json::Value>) -> bool {
 
 #[cfg(test)]
 #[path = "amm_withdraw_replay_tests.rs"]
-mod replay_tests;
+pub(in crate::handlers) mod replay_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1432,6 +1537,7 @@ mod tests {
                 .put_state(key, rxrpl_codec::binary::encode(&sle).unwrap())
                 .unwrap();
         }
+        replay_tests::seed_other_lp(&mut ledger, tx, "1");
 
         let checkpoint: Value =
             serde_json::from_str(include_str!("offer_105504216_fixture.json")).unwrap();
