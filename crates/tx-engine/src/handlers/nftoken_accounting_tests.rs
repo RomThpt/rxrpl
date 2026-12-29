@@ -10,6 +10,41 @@ use serde_json::{Value, json};
 
 use crate::{FeeSettings, TransactorRegistry, TxEngine, handlers};
 
+#[test]
+fn burn_accept_and_cancel_only_allow_universal_flags() {
+    use super::{
+        nftoken_accept_offer::NFTokenAcceptOfferTransactor, nftoken_burn::NFTokenBurnTransactor,
+        nftoken_cancel_offer::NFTokenCancelOfferTransactor,
+    };
+    use crate::transactor::{PreflightContext, Transactor};
+    let rules = Rules::new();
+    let fees = FeeSettings::default();
+    let id = "AB".repeat(32);
+    let cases: [(&dyn Transactor, Value); 3] = [
+        (&NFTokenBurnTransactor, json!({"NFTokenID":id})),
+        (
+            &NFTokenAcceptOfferTransactor,
+            json!({"NFTokenSellOffer":id}),
+        ),
+        (&NFTokenCancelOfferTransactor, json!({"NFTokenOffers":[id]})),
+    ];
+    for (handler, mut tx) in cases {
+        for (flags, expected) in [
+            (0xC000_0000u32, Ok(())),
+            (0x8000, Err(TransactionResult::TemInvalidFlag)),
+            (1, Err(TransactionResult::TemInvalidFlag)),
+        ] {
+            tx["Flags"] = flags.into();
+            let ctx = PreflightContext {
+                tx: &tx,
+                rules: &rules,
+                fees: &fees,
+            };
+            assert_eq!(handler.preflight(&ctx), expected, "{tx}");
+        }
+    }
+}
+
 const OTHER_DIRECTORY_ENTRY: &str =
     "ABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABAB";
 

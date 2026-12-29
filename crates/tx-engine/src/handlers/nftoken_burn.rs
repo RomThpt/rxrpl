@@ -122,6 +122,7 @@ pub struct NFTokenBurnTransactor;
 
 impl Transactor for NFTokenBurnTransactor {
     fn preflight(&self, ctx: &PreflightContext<'_>) -> Result<(), TransactionResult> {
+        crate::nftoken::check_flags(ctx.tx, 0)?;
         let id =
             helpers::get_str_field(ctx.tx, "NFTokenID").ok_or(TransactionResult::TemMalformed)?;
         if id.len() != 64 || !id.chars().all(|c| c.is_ascii_hexdigit()) {

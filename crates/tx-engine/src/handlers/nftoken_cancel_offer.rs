@@ -11,6 +11,7 @@ pub struct NFTokenCancelOfferTransactor;
 
 impl Transactor for NFTokenCancelOfferTransactor {
     fn preflight(&self, ctx: &PreflightContext<'_>) -> Result<(), TransactionResult> {
+        crate::nftoken::check_flags(ctx.tx, 0)?;
         let offers = helpers::get_array_field(ctx.tx, "NFTokenOffers")
             .ok_or(TransactionResult::TemMalformed)?;
 

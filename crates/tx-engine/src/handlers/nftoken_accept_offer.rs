@@ -184,6 +184,7 @@ pub struct NFTokenAcceptOfferTransactor;
 
 impl Transactor for NFTokenAcceptOfferTransactor {
     fn preflight(&self, ctx: &PreflightContext<'_>) -> Result<(), TransactionResult> {
+        crate::nftoken::check_flags(ctx.tx, 0)?;
         let has_sell = helpers::get_str_field(ctx.tx, "NFTokenSellOffer").is_some();
         let has_buy = helpers::get_str_field(ctx.tx, "NFTokenBuyOffer").is_some();
 

@@ -32,10 +32,7 @@ pub struct NFTokenCreateOfferTransactor;
 impl Transactor for NFTokenCreateOfferTransactor {
     fn preflight(&self, ctx: &PreflightContext<'_>) -> Result<(), TransactionResult> {
         let flags = helpers::get_u32_field(ctx.tx, "Flags").unwrap_or(0);
-        const UNIVERSAL_FLAGS: u32 = 0xC000_0000;
-        if flags & !(UNIVERSAL_FLAGS | TF_SELL_NFTOKEN) != 0 {
-            return Err(TransactionResult::TemInvalidFlag);
-        }
+        crate::nftoken::check_flags(ctx.tx, TF_SELL_NFTOKEN)?;
         let is_sell = flags & TF_SELL_NFTOKEN != 0;
         let nft = token_id(ctx.tx)?;
         let amount = &ctx.tx["Amount"];
