@@ -77,12 +77,23 @@ impl Transactor for NFTokenMintTransactor {
             if fee > 50000 {
                 return Err(TransactionResult::TemBadNFTokenTransfer);
             }
+            if fee > 0
+                && helpers::get_u32_field(ctx.tx, "Flags").unwrap_or(0) & TF_TRANSFERABLE == 0
+            {
+                return Err(TransactionResult::TemMalformed);
+            }
+        }
+
+        if let Some(issuer) = helpers::get_str_field(ctx.tx, "Issuer") {
+            if issuer == helpers::get_account(ctx.tx)? {
+                return Err(TransactionResult::TemMalformed);
+            }
         }
 
         // URI is a serialized Blob represented as hex in transaction JSON.
         // The protocol limit applies to the decoded bytes, not hex characters.
         if let Some(uri) = helpers::get_str_field(ctx.tx, "URI") {
-            if blob_byte_len(uri) > 256 {
+            if uri.is_empty() || blob_byte_len(uri) > 256 {
                 return Err(TransactionResult::TemMalformed);
             }
         }
@@ -582,6 +593,7 @@ mod tests {
             "Account": MINTER,
             "NFTokenTaxon": 0,
             "TransferFee": 5000,
+            "Flags": TF_TRANSFERABLE,
             "Fee": "12",
             "Sequence": 1,
         });
@@ -595,6 +607,38 @@ mod tests {
 
         let result = NFTokenMintTransactor.apply(&mut ctx).unwrap();
         assert_eq!(result, TransactionResult::TesSuccess);
+    }
+
+    #[test]
+    fn reject_invalid_mint_fields_before_claiming_fees() {
+        let fees = FeeSettings::default();
+        let rules = Rules::new();
+        let check = |mut tx: Value| {
+            tx["Account"] = json!(MINTER);
+            tx["NFTokenTaxon"] = json!(0);
+            NFTokenMintTransactor.preflight(&PreflightContext {
+                tx: &tx,
+                rules: &rules,
+                fees: &fees,
+            })
+        };
+        for fields in [
+            json!({"TransferFee": 50000}),
+            json!({"TransferFee": 1, "Flags": TF_BURNABLE}),
+            json!({"Issuer": MINTER}),
+            json!({"URI": ""}),
+        ] {
+            assert_eq!(check(fields), Err(TransactionResult::TemMalformed));
+        }
+        assert_eq!(check(json!({"TransferFee": 0})), Ok(()));
+        assert_eq!(
+            check(json!({"Flags": TF_TRANSFERABLE, "TransferFee": 50000})),
+            Ok(())
+        );
+        assert_eq!(
+            check(json!({"Issuer": "rPT1Sjq2YGrBMTttX4GZHjKu9dyfzbpAYe", "URI": "00"})),
+            Ok(())
+        );
     }
 
     #[test]
