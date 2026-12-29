@@ -19,6 +19,23 @@ use crate::view::ledger_view::LedgerView;
 use crate::view::read_view::ReadView;
 use crate::view::sandbox::{Sandbox, SandboxChanges};
 
+fn check_nft_amendment(tx_type: &TransactionType, rules: &Rules) -> Result<(), TransactionResult> {
+    // xrpld Rules::enabled treats V1_1 as enabling the original NFT feature.
+    if matches!(
+        tx_type,
+        TransactionType::NFTokenMint
+            | TransactionType::NFTokenBurn
+            | TransactionType::NFTokenCreateOffer
+            | TransactionType::NFTokenAcceptOffer
+            | TransactionType::NFTokenCancelOffer
+    ) && !rules.enabled(&feature_id("NonFungibleTokensV1_1"))
+        && !rules.enabled(&feature_id("NonFungibleTokensV1"))
+    {
+        return Err(TransactionResult::TemDisabled);
+    }
+    Ok(())
+}
+
 /// Reapply eligible offer deletions from the discarded child sandbox.
 fn retain_permanent_offer_deletions(
     tx: &Value,
@@ -253,6 +270,9 @@ impl TxEngine {
         let is_pseudo = Self::is_pseudo_transaction(&tx_type);
 
         // 2. Preflight (stateless)
+        if let Err(result) = check_nft_amendment(&tx_type, rules) {
+            return Ok(result);
+        }
         // Check the native amount before a handler can report a different
         // error or a failed unsigned conversion can turn a negative fee into zero.
         if !is_pseudo && let Some(fee) = tx.get("Fee") {
@@ -839,6 +859,7 @@ impl TxEngine {
                 .ok_or(TransactionResult::TemMalformed)?;
 
             // Preflight
+            check_nft_amendment(&inner_type, rules)?;
             let preflight_ctx = crate::transactor::PreflightContext {
                 tx: inner_tx,
                 rules,
@@ -1184,6 +1205,40 @@ mod tests {
             obj["Balance"].as_str().unwrap().parse::<u64>().unwrap(),
             1_000_000 - 10
         );
+    }
+
+    #[test]
+    fn original_nft_transactions_require_v1_or_v1_1_before_fee_checks() {
+        let fees = FeeSettings::default();
+        let mut ledger = Ledger::genesis();
+        for name in [
+            "NFTokenMint",
+            "NFTokenBurn",
+            "NFTokenCreateOffer",
+            "NFTokenAcceptOffer",
+            "NFTokenCancelOffer",
+        ] {
+            let engine = test_engine_with(
+                TransactionType::from_name(name).unwrap(),
+                FailPreflightTransactor,
+            );
+            let mut tx = make_tx(name);
+            tx["Fee"] = "-1".into();
+            let disabled = Rules::from_enabled([feature_id("DynamicNFT")]);
+            assert_eq!(
+                engine.apply(&tx, &mut ledger, &disabled, &fees).unwrap(),
+                TransactionResult::TemDisabled
+            );
+            tx["Fee"] = "10".into();
+            for amendment in ["NonFungibleTokensV1", "NonFungibleTokensV1_1"] {
+                let rules = Rules::from_enabled([feature_id(amendment)]);
+                assert_eq!(
+                    engine.apply(&tx, &mut ledger, &rules, &fees).unwrap(),
+                    TransactionResult::TemMalformed
+                );
+            }
+        }
+        assert_eq!(ledger.tx_count(), 0);
     }
 
     #[test]

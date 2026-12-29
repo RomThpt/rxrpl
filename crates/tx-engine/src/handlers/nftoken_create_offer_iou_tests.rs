@@ -187,6 +187,7 @@ fn assert_observed_offer(sequence: u32) {
     }
     let rules = Rules::from_enabled(
         [
+            "NonFungibleTokensV1_1",
             "NFTokenMintOffer",
             "SortedDirectories",
             "fixEnforceNFTokenTrustlineV2",

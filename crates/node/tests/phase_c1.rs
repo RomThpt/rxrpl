@@ -67,11 +67,24 @@ fn setup_funded_pair() -> (Ledger, String, String) {
     (ledger, genesis_addr, dest_addr)
 }
 
+fn setup_nft_pair() -> (Ledger, String, String) {
+    let (mut ledger, issuer, buyer) = setup_funded_pair();
+    let amendments = serde_json::json!({
+        "LedgerEntryType": "Amendments",
+        "Amendments": [rxrpl_amendment::feature_id("NonFungibleTokensV1_1")],
+        "Flags": 0,
+    });
+    let bytes =
+        rxrpl_ledger::sle_codec::encode_sle(&serde_json::to_vec(&amendments).unwrap()).unwrap();
+    ledger.put_state(keylet::amendments(), bytes).unwrap();
+    (ledger, issuer, buyer)
+}
+
 // -- NFToken lifecycle: mint -> create sell offer -> accept offer -> verify -> burn --
 
 #[test]
 fn nftoken_full_lifecycle() {
-    let (mut ledger, genesis_addr, dest_addr) = setup_funded_pair();
+    let (mut ledger, genesis_addr, dest_addr) = setup_nft_pair();
     let engine = make_engine();
     let fees = FeeSettings::default();
 
@@ -166,7 +179,7 @@ fn nftoken_full_lifecycle() {
 
 #[test]
 fn nftoken_cancel_offer_lifecycle() {
-    let (mut ledger, genesis_addr, _dest_addr) = setup_funded_pair();
+    let (mut ledger, genesis_addr, _dest_addr) = setup_nft_pair();
     let engine = make_engine();
     let fees = FeeSettings::default();
 

@@ -200,6 +200,7 @@ fn check_reconstructed_transaction(fixture: &str) {
     }
     let rules = Rules::from_enabled(
         [
+            "NonFungibleTokensV1_1",
             "fixEnforceNFTokenTrustline",
             "fixEnforceNFTokenTrustlineV2",
             "fixFrozenLPTokenTransfer",
@@ -291,6 +292,7 @@ fn ledger_105507901_defers_buyer_reserve_failure_and_claims_only_fee_and_sequenc
 
     let rules = Rules::from_enabled(
         [
+            "NonFungibleTokensV1_1",
             "fixCleanup3_1_3",
             "fixNFTokenNegOffer",
             "fixNFTokenPageLinks",

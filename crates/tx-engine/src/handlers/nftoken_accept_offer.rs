@@ -1157,9 +1157,12 @@ mod tests {
             let before_count = before_seller["OwnerCount"].as_u64().unwrap();
             let engine = accept_offer_engine();
             let rules = if cleanup_enabled {
-                Rules::from_enabled([feature_id("fixCleanup3_1_3")])
+                Rules::from_enabled([
+                    feature_id("NonFungibleTokensV1_1"),
+                    feature_id("fixCleanup3_1_3"),
+                ])
             } else {
-                Rules::new()
+                Rules::from_enabled([feature_id("NonFungibleTokensV1_1")])
             };
             let tx = serde_json::json!({
                 "TransactionType": "NFTokenAcceptOffer",
@@ -1276,6 +1279,7 @@ mod tests {
             .unwrap();
 
         let rules = Rules::from_enabled([
+            feature_id("NonFungibleTokensV1_1"),
             feature_id("fixNFTokenNegOffer"),
             feature_id("fixNonFungibleTokensV1_2"),
             feature_id("fixEnforceNFTokenTrustlineV2"),
@@ -1532,7 +1536,10 @@ mod tests {
     #[test]
     fn brokered_expiration_cleans_up_only_expired_offers() {
         let fees = FeeSettings::default();
-        let rules = Rules::from_enabled([feature_id("fixCleanup3_1_3")]);
+        let rules = Rules::from_enabled([
+            feature_id("NonFungibleTokensV1_1"),
+            feature_id("fixCleanup3_1_3"),
+        ]);
         let engine = accept_offer_engine();
         let buyer = decode_account_id(BUYER).unwrap();
         let seller = decode_account_id(SELLER).unwrap();
@@ -1769,6 +1776,7 @@ mod tests {
         let price = |value: &str| serde_json::json!({"currency": "USD", "issuer": CURRENCY_ISSUER, "value": value});
         let fees = FeeSettings::default();
         let rules = Rules::from_enabled([
+            feature_id("NonFungibleTokensV1_1"),
             feature_id("fixNFTokenReserve"),
             feature_id("fixNonFungibleTokensV1_2"),
             feature_id("fixUniversalNumber"),
@@ -1879,9 +1887,12 @@ mod tests {
             let (mut ledger, token, _) = setup_with_sell_offer();
             let enabled = v1_2.then(|| feature_id("fixNonFungibleTokensV1_2"));
             let rules = Rules::from_enabled(
-                [feature_id("fixUniversalNumber")]
-                    .into_iter()
-                    .chain(enabled),
+                [
+                    feature_id("NonFungibleTokensV1_1"),
+                    feature_id("fixUniversalNumber"),
+                ]
+                .into_iter()
+                .chain(enabled),
             );
             let view = LedgerView::with_fees(&ledger, fees.clone());
             let mut sandbox = Sandbox::new(&view);
@@ -1949,7 +1960,10 @@ mod tests {
             ledger
                 .put_state(buyer_key, serde_json::to_vec(&account).unwrap())
                 .unwrap();
-            let rules = Rules::from_enabled(reserve_fix.then(|| feature_id("fixNFTokenReserve")));
+            let rules = Rules::from_enabled(
+                std::iter::once(feature_id("NonFungibleTokensV1_1"))
+                    .chain(reserve_fix.then(|| feature_id("fixNFTokenReserve"))),
+            );
             let tx = serde_json::json!({
                 "TransactionType": "NFTokenAcceptOffer", "Account": BUYER,
                 "NFTokenSellOffer": offer_id, "Fee": fee.to_string(), "Sequence": 1,
@@ -1976,7 +1990,10 @@ mod tests {
     #[test]
     fn existing_page_requires_reserve_only_when_it_splits() {
         let fees = FeeSettings::default();
-        let rules = Rules::from_enabled([feature_id("fixNFTokenReserve")]);
+        let rules = Rules::from_enabled([
+            feature_id("NonFungibleTokensV1_1"),
+            feature_id("fixNFTokenReserve"),
+        ]);
         let buyer = decode_account_id(BUYER).unwrap();
         let buyer_key = keylet::account(&buyer);
         let page_key = keylet::nftoken_page_max(&buyer);
@@ -2027,6 +2044,7 @@ mod tests {
         const BROKER: &str = "rUmW5Fbkijqthy89ppb6mXHmy2tPJfK5wS";
         let fees = FeeSettings::default();
         let rules = Rules::from_enabled([
+            feature_id("NonFungibleTokensV1_1"),
             feature_id("fixNFTokenReserve"),
             feature_id("fixNonFungibleTokensV1_2"),
         ]);
