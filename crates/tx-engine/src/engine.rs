@@ -253,6 +253,14 @@ impl TxEngine {
         let is_pseudo = Self::is_pseudo_transaction(&tx_type);
 
         // 2. Preflight (stateless)
+        // Check the native amount before a handler can report a different
+        // error or a failed unsigned conversion can turn a negative fee into zero.
+        if !is_pseudo && let Some(fee) = tx.get("Fee") {
+            let drops = fee.as_str().and_then(|s| s.parse::<u64>().ok());
+            if drops.is_none_or(|n| n > rxrpl_ledger::header::INITIAL_XRP_DROPS) {
+                return Ok(TransactionResult::TemBadFee);
+            }
+        }
         let preflight_ctx = PreflightContext { tx, rules, fees };
         if let Err(result) = transactor.preflight(&preflight_ctx) {
             return Ok(result);
@@ -1188,6 +1196,37 @@ mod tests {
 
         let result = engine.apply(&tx, &mut ledger, &rules, &fees).unwrap();
         assert_eq!(result, TransactionResult::TesSuccess);
+    }
+
+    #[test]
+    fn native_fee_bounds_precede_handler_preflight() {
+        let engine = test_engine_with(TransactionType::AccountSet, FailPreflightTransactor);
+        let mut tx = make_tx("AccountSet");
+        let source = tx["Account"].as_str().unwrap();
+        let mut ledger = setup_ledger_with_account(source, 1_000_000);
+        let key = keylet::account(&decode_account_id(source).unwrap());
+        let before = ledger.get_state(&key).unwrap().to_vec();
+        let rules = Rules::new();
+        let fees = FeeSettings::default();
+        for fee in [
+            serde_json::json!("-10"),
+            serde_json::json!("100000000000000001"),
+            serde_json::json!({"currency":"USD","issuer":source,"value":"1"}),
+        ] {
+            tx["Fee"] = fee;
+            assert_eq!(
+                engine.apply(&tx, &mut ledger, &rules, &fees).unwrap(),
+                TransactionResult::TemBadFee
+            );
+            assert_eq!(ledger.get_state(&key).unwrap(), before);
+        }
+        for fee in ["0", "100000000000000000"] {
+            tx["Fee"] = fee.into();
+            assert_eq!(
+                engine.apply(&tx, &mut ledger, &rules, &fees).unwrap(),
+                TransactionResult::TemMalformed
+            );
+        }
     }
 
     #[test]
