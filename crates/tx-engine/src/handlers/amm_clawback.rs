@@ -1,3 +1,4 @@
+use rxrpl_amendment::feature_id;
 use rxrpl_codec::address::classic::decode_account_id;
 use rxrpl_protocol::{TransactionResult, keylet};
 
@@ -7,8 +8,18 @@ use crate::transactor::{ApplyContext, PreclaimContext, PreflightContext, Transac
 
 pub struct AMMClawbackTransactor;
 
+const TF_CLAW_TWO_ASSETS: u32 = 1;
+
 impl Transactor for AMMClawbackTransactor {
     fn preflight(&self, ctx: &PreflightContext<'_>) -> Result<(), TransactionResult> {
+        if !ctx.rules.enabled(&feature_id("AMMClawback")) {
+            return Err(TransactionResult::TemDisabled);
+        }
+        const UNIVERSAL_FLAGS: u32 = 0xc000_0000;
+        let flags = helpers::get_flags(ctx.tx);
+        if flags & !(UNIVERSAL_FLAGS | TF_CLAW_TWO_ASSETS) != 0 {
+            return Err(TransactionResult::TemInvalidFlag);
+        }
         let asset = ctx.tx.get("Asset").ok_or(TransactionResult::TemMalformed)?;
         let asset2 = ctx
             .tx
@@ -32,14 +43,20 @@ impl Transactor for AMMClawbackTransactor {
             return Err(TransactionResult::TemMalformed);
         }
 
-        // Amount is OPTIONAL: when absent the issuer claws back the holder's
-        // entire AMM position. When present it must be a well-formed amount
-        // (XRP drops string or IOU object), strictly positive, and its
-        // currency/issuer must match the `Asset` field.
-        if let Some(amount_field) = ctx.tx.get("Amount") {
-            let amount = amm_helpers::amount_value_drops_or_iou(amount_field)
-                .ok_or(TransactionResult::TemBadAmount)?;
-            if amount == 0 {
+        let issuer = helpers::get_str_field(asset, "issuer");
+        if flags & TF_CLAW_TWO_ASSETS != 0
+            && (asset_is_xrp(asset2) || issuer != helpers::get_str_field(asset2, "issuer"))
+        {
+            return Err(TransactionResult::TemInvalidFlag);
+        }
+        if issuer != Some(account_str) {
+            return Err(TransactionResult::TemMalformed);
+        }
+
+        // A specified amount is denominated in Asset, including its issuer.
+        if let Some(amount) = ctx.tx.get("Amount") {
+            if amm_helpers::assets_differ(asset, amount) || !amm_helpers::amount_is_positive(amount)
+            {
                 return Err(TransactionResult::TemBadAmount);
             }
         }
@@ -618,7 +635,7 @@ mod tests {
             "Amount": "0",
             "Fee": "12",
         });
-        let rules = Rules::new();
+        let rules = Rules::from_enabled([feature_id("AMMClawback")]);
         let fees = FeeSettings::default();
         let ctx = PreflightContext {
             tx: &tx,
@@ -643,7 +660,7 @@ mod tests {
             "Holder": BOB,
             "Fee": "12",
         });
-        let rules = Rules::new();
+        let rules = Rules::from_enabled([feature_id("AMMClawback")]);
         let fees = FeeSettings::default();
         let ctx = PreflightContext {
             tx: &tx,
@@ -785,7 +802,7 @@ mod tests {
             "Amount": "100",
             "Fee": "12",
         });
-        let rules = Rules::new();
+        let rules = Rules::from_enabled([feature_id("AMMClawback")]);
         let fees = FeeSettings::default();
         let ctx = PreflightContext {
             tx: &tx,
@@ -807,7 +824,7 @@ mod tests {
             "Amount": "1000000",
             "Fee": "12",
         });
-        let rules = Rules::new();
+        let rules = Rules::from_enabled([feature_id("AMMClawback")]);
         let fees = FeeSettings::default();
         let ctx = PreflightContext {
             tx: &tx,
@@ -818,5 +835,52 @@ mod tests {
             AMMClawbackTransactor.preflight(&ctx),
             Err(TransactionResult::TemMalformed)
         );
+    }
+
+    #[test]
+    fn clawback_fields_match_the_issuing_account() {
+        use serde_json::json;
+        let fees = FeeSettings::default();
+        let enabled = Rules::from_enabled([feature_id("AMMClawback")]);
+        let check = |tx: &serde_json::Value, rules: &Rules| {
+            AMMClawbackTransactor.preflight(&PreflightContext {
+                tx,
+                rules,
+                fees: &fees,
+            })
+        };
+        let mut tx = json!({
+            "Account": ALICE, "Holder": BOB,
+            "Asset": {"currency":"USD", "issuer":ALICE},
+            "Asset2": {"currency":"EUR", "issuer":ALICE},
+            "Flags": 0xc0000001u32
+        });
+        assert_eq!(
+            check(&tx, &Rules::new()),
+            Err(TransactionResult::TemDisabled)
+        );
+        assert_eq!(check(&tx, &enabled), Ok(()));
+        tx["Asset2"]["issuer"] = json!(BOB);
+        assert_eq!(check(&tx, &enabled), Err(TransactionResult::TemInvalidFlag));
+        tx["Flags"] = json!(2);
+        assert_eq!(check(&tx, &enabled), Err(TransactionResult::TemInvalidFlag));
+        tx["Flags"] = json!(0);
+        tx["Asset"]["issuer"] = json!(BOB);
+        assert_eq!(check(&tx, &enabled), Err(TransactionResult::TemMalformed));
+        tx["Asset"]["issuer"] = json!(ALICE);
+        tx["Holder"] = json!(ALICE);
+        assert_eq!(check(&tx, &enabled), Err(TransactionResult::TemMalformed));
+        tx["Holder"] = json!(BOB);
+        for (currency, issuer, value) in [
+            ("USD", ALICE, "-1"),
+            ("USD", ALICE, "0"),
+            ("EUR", ALICE, "1"),
+            ("USD", BOB, "1"),
+        ] {
+            tx["Amount"] = json!({"currency":currency, "issuer":issuer, "value":value});
+            assert_eq!(check(&tx, &enabled), Err(TransactionResult::TemBadAmount));
+        }
+        tx["Amount"] = json!({"currency":"USD", "issuer":ALICE, "value":"0.001"});
+        assert_eq!(check(&tx, &enabled), Ok(()));
     }
 }
