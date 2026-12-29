@@ -58,6 +58,36 @@ fn detects_account_divergence_and_invalid_inputs() {
 }
 
 #[test]
+fn full_gate_requires_complete_coverage_of_asserted_scenarios() {
+    let mut counts = BTreeMap::from([("no_transactions".into(), 130usize)]);
+    assert_eq!(summary(&counts, false)["ok"], false);
+    counts.insert("passed".into(), 1);
+    assert_eq!(summary(&counts, false)["ok"], true);
+    assert_eq!(summary(&counts, true)["ok"], false);
+    counts.insert("passed".into(), CORPUS_SIZE - 130);
+    let report = summary(&counts, true);
+    assert_eq!(report["executable"], 1388);
+    assert_eq!(report["ok"], true);
+    counts.insert("passed".into(), CORPUS_SIZE - 131);
+    for failure in ["invalid", "unsupported", "blocked", "panic", "diverged"] {
+        counts.insert(failure.into(), 1);
+        assert_eq!(summary(&counts, true)["ok"], false);
+        counts.remove(failure);
+    }
+}
+
+#[test]
+fn setup_without_environment_is_separate_unless_a_transaction_needs_it() {
+    let mut data = json!({"steps":[{"op":"close","ledger_seq":3}]});
+    assert_eq!(execute(&data)["status"], "no_transactions");
+    data["steps"]
+        .as_array_mut()
+        .unwrap()
+        .push(fixture()["steps"][0].clone());
+    assert_eq!(execute(&data)["status"], "invalid");
+}
+
+#[test]
 fn dependency_provides_ledger_but_never_counts_as_an_assertion() {
     let dir = tempfile::tempdir().unwrap();
     let engine = TxEngine::new(registry());
