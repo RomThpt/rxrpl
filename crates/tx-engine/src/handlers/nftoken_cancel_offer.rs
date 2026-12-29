@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use rxrpl_codec::address::classic::decode_account_id;
 use rxrpl_primitives::Hash256;
 use rxrpl_protocol::{TransactionResult, keylet};
@@ -9,20 +11,26 @@ use crate::transactor::{ApplyContext, PreclaimContext, PreflightContext, Transac
 
 pub struct NFTokenCancelOfferTransactor;
 
+const MAX_TOKEN_OFFER_CANCEL_COUNT: usize = 500;
+
 impl Transactor for NFTokenCancelOfferTransactor {
     fn preflight(&self, ctx: &PreflightContext<'_>) -> Result<(), TransactionResult> {
         crate::nftoken::check_flags(ctx.tx, 0)?;
         let offers = helpers::get_array_field(ctx.tx, "NFTokenOffers")
             .ok_or(TransactionResult::TemMalformed)?;
 
-        if offers.is_empty() {
+        if !(1..=MAX_TOKEN_OFFER_CANCEL_COUNT).contains(&offers.len()) {
             return Err(TransactionResult::TemMalformed);
         }
 
-        // Each element must be a 64-char hex string
+        let mut seen = HashSet::with_capacity(offers.len());
         for offer in offers {
-            let s = offer.as_str().ok_or(TransactionResult::TemMalformed)?;
-            if s.len() != 64 || !s.chars().all(|c| c.is_ascii_hexdigit()) {
+            let id = offer
+                .as_str()
+                .filter(|s| s.len() == 2 * Hash256::LEN)
+                .and_then(|s| s.parse::<Hash256>().ok())
+                .ok_or(TransactionResult::TemMalformed)?;
+            if !seen.insert(id) {
                 return Err(TransactionResult::TemMalformed);
             }
         }
@@ -421,12 +429,11 @@ mod tests {
         assert!(sandbox.read(&offer_key).is_some());
     }
 
-    #[test]
-    fn reject_empty_offers_array() {
+    fn preflight_list(offers: Vec<String>) -> Result<(), TransactionResult> {
         let tx = serde_json::json!({
             "TransactionType": "NFTokenCancelOffer",
             "Account": ACCOUNT,
-            "NFTokenOffers": [],
+            "NFTokenOffers": offers,
             "Fee": "12",
         });
         let rules = Rules::new();
@@ -436,9 +443,35 @@ mod tests {
             rules: &rules,
             fees: &fees,
         };
-        assert_eq!(
-            NFTokenCancelOfferTransactor.preflight(&ctx),
-            Err(TransactionResult::TemMalformed)
-        );
+        NFTokenCancelOfferTransactor.preflight(&ctx)
+    }
+
+    #[test]
+    fn reject_empty_offers_array() {
+        assert_eq!(preflight_list(vec![]), Err(TransactionResult::TemMalformed));
+    }
+
+    #[test]
+    fn enforce_cancel_count_before_looking_up_offers() {
+        let mut ids: Vec<_> = (1..=500).map(|i| format!("{i:064X}")).collect();
+        assert_eq!(preflight_list(ids.clone()), Ok(()));
+        ids.push(format!("{:064X}", 501));
+        assert_eq!(preflight_list(ids), Err(TransactionResult::TemMalformed));
+    }
+
+    #[test]
+    fn reject_non_adjacent_duplicate_binary_ids() {
+        let ids = vec!["ab".repeat(32), "cd".repeat(32), "AB".repeat(32)];
+        assert_eq!(preflight_list(ids), Err(TransactionResult::TemMalformed));
+    }
+
+    #[test]
+    fn reject_invalid_offer_ids() {
+        for id in ["ab".repeat(31), "gh".repeat(32)] {
+            assert_eq!(
+                preflight_list(vec![id]),
+                Err(TransactionResult::TemMalformed)
+            );
+        }
     }
 }
