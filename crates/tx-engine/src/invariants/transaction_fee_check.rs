@@ -34,7 +34,10 @@ impl InvariantCheck for TransactionFeeCheck {
 
         // For BatchSubmit, inner fees are destroyed on success but not on failure.
         // Accept either outer_fee alone (batch failed) or outer_fee + inner_fees (batch succeeded).
-        if tx.get("TransactionType").and_then(|v| v.as_str()) == Some("BatchSubmit") {
+        if matches!(
+            tx.get("TransactionType").and_then(|v| v.as_str()),
+            Some("Batch" | "BatchSubmit")
+        ) {
             let mut total_with_inner = total_fee;
             if let Some(raw_txs) = tx.get("RawTransactions").and_then(|v| v.as_array()) {
                 for raw in raw_txs {
@@ -80,6 +83,26 @@ mod tests {
             deletes: HashMap::new(),
             originals: HashMap::new(),
             destroyed_drops: destroyed,
+        }
+    }
+
+    #[test]
+    fn both_batch_spellings_check_the_same_total() {
+        for name in ["Batch", "BatchSubmit"] {
+            let tx = serde_json::json!({
+                "TransactionType":name, "Fee":"12",
+                "RawTransactions":[{"RawTransaction":{"InnerTx":{"Fee":"3"}}}]
+            });
+            assert!(
+                TransactionFeeCheck
+                    .check(&empty_changes(15), 100, 85, Some(&tx))
+                    .is_ok()
+            );
+            assert!(
+                TransactionFeeCheck
+                    .check(&empty_changes(16), 100, 84, Some(&tx))
+                    .is_err()
+            );
         }
     }
 

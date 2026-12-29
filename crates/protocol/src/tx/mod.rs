@@ -225,6 +225,7 @@ pub enum TransactionKind {
     DelegateSet(DelegateSet),
     AMMClawback(AMMClawback),
     NFTokenModify(NFTokenModify),
+    #[serde(alias = "Batch")]
     BatchSubmit(BatchSubmit),
     LedgerStateFix(LedgerStateFix),
     /// Forward-compatible fallback for unknown transaction types.

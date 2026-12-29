@@ -320,7 +320,7 @@ impl TransactionType {
             "VaultDeposit" => Ok(Self::VaultDeposit),
             "VaultWithdraw" => Ok(Self::VaultWithdraw),
             "VaultClawback" => Ok(Self::VaultClawback),
-            "BatchSubmit" => Ok(Self::BatchSubmit),
+            "Batch" | "BatchSubmit" => Ok(Self::BatchSubmit),
             "LoanBrokerSet" => Ok(Self::LoanBrokerSet),
             "LoanBrokerDelete" => Ok(Self::LoanBrokerDelete),
             "LoanBrokerCoverDeposit" => Ok(Self::LoanBrokerCoverDeposit),

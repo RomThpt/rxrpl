@@ -482,6 +482,19 @@ fn batch_submit_roundtrip() {
     assert_eq!(tx.raw_transactions.len(), 1);
     let rt = tx.to_json().unwrap();
     assert_eq!(rt["TransactionType"], "BatchSubmit");
+    for name in ["Batch", "BatchSubmit"] {
+        use rxrpl_protocol::{TransactionType, tx::TransactionKind};
+        let mut input = json.clone();
+        input["TransactionType"] = name.into();
+        assert_eq!(
+            TransactionType::from_name(name).unwrap(),
+            TransactionType::BatchSubmit
+        );
+        assert!(matches!(
+            TransactionKind::from_json(&input).unwrap(),
+            TransactionKind::BatchSubmit(_)
+        ));
+    }
 }
 
 #[test]
