@@ -1954,6 +1954,51 @@ fn holder_balance(view: &dyn ReadView, holder: &str, issuer: &str, currency: &st
 }
 
 #[test]
+fn direct_issuance_uses_available_credit_in_either_line_orientation() {
+    use TransactionResult::{TecPathDry, TecPathPartial, TesSuccess};
+    use rxrpl_protocol::flags::payment::TF_PARTIAL_PAYMENT;
+    for (source, destination) in [(ALICE, ISSUER), (ISSUER, ALICE)] {
+        let mut ledger = Ledger::genesis();
+        put_account(&mut ledger, source, "100000000", None);
+        put_account(&mut ledger, destination, "100000000", None);
+        put_trust_line(&mut ledger, destination, source, "USD", 0.0);
+        let rules = Rules::new();
+        let fees = FeeSettings::default();
+        let view = LedgerView::with_fees(&ledger, fees.clone());
+        let mut sandbox = Sandbox::new(&view);
+        for (amount, flags, expected, balance) in [
+            ("500", 0, Ok(TesSuccess), 500.0),
+            ("400", 0, Ok(TesSuccess), 900.0),
+            ("101", 0, Err(TecPathPartial), 900.0),
+            ("101", TF_PARTIAL_PAYMENT, Ok(TesSuccess), 1000.0),
+            ("1", 0, Err(TecPathDry), 1000.0),
+        ] {
+            let tx = serde_json::json!({
+                "TransactionType":"Payment", "Account":source, "Destination":destination,
+                "Amount":iou("USD",destination,amount), "Fee":"10", "Flags":flags
+            });
+            let mut ctx = ApplyContext {
+                tx: &tx,
+                view: &mut sandbox,
+                rules: &rules,
+                fees: &fees,
+            };
+            assert_eq!(PaymentTransactor.apply(&mut ctx), expected, "{tx}");
+            assert_eq!(
+                holder_balance(&sandbox, destination, source, "USD"),
+                balance
+            );
+            if flags != 0 {
+                assert_eq!(
+                    sandbox.take_delivered_amount(),
+                    Some(iou("USD", destination, "100"))
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn direct_iou_payment_cannot_increase_full_destination_line() {
     let mut ledger = Ledger::genesis();
     for address in [ISSUER, ALICE, BOB] {

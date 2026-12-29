@@ -1042,11 +1042,14 @@ fn apply_iou(
     }
 
     if destination == issuer {
+        // A destination-named issue can also draw on credit granted to the
+        // sender. Flow checks the receiving limit, line authorization, quality
+        // and partial delivery for this single issuing step.
+        if !first.redeems() {
+            return crate::flow::apply(ctx);
+        }
         // This is a single direct step. After redeeming the holding, any
         // remainder must fit the peer's limit and the source payment budget.
-        if !first.redeems() {
-            return Err(TransactionResult::TecPathDry);
-        }
         if requested > budget {
             return Err(TransactionResult::TecPathPartial);
         }
