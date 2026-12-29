@@ -69,8 +69,9 @@ dependencies, checks each signed blob against its TER and recorded account
 fields, and stops each file at the first discrepancy. Steps are one-based.
 `checked` counts matching transactions in that file, excluding prerequisites.
 The final line summarizes all files. A full pass requires exactly 1,518 files
-and a passing result for every file. Empty and setup-only files cannot prove
-transaction parity and are reported separately. An unresolved LFS pointer,
+and a passing result for every executable scenario. Empty and setup-only
+files appear separately as `no_transactions`. At least one scenario must
+contain a transaction assertion. An unresolved LFS pointer,
 unsupported setup operation or failed dependency also fails the command.
 
 The runner synthesizes unsigned funding and trust operations. These can

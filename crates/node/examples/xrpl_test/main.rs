@@ -38,6 +38,23 @@ struct Fixture<'a> {
     steps: Vec<&'a RawValue>,
 }
 
+// A setup-only file may still supply state to a dependent scenario. Skip
+// standalone accounting only for a known sequence of setup operations.
+fn setup_only(steps: &[&RawValue]) -> bool {
+    #[derive(Deserialize)]
+    struct Step<'a> {
+        op: &'a str,
+    }
+    steps.iter().all(|raw| {
+        matches!(
+            serde_json::from_str::<Step<'_>>(raw.get()),
+            Ok(Step {
+                op: "env_reset" | "fund" | "close" | "enable_amendment" | "trust" | "modify_state"
+            })
+        )
+    })
+}
+
 #[derive(Debug)]
 enum Failure {
     Invalid(String),
@@ -80,7 +97,7 @@ fn replay(
     }
     let fixture: Fixture =
         serde_json::from_slice(&bytes).map_err(|e| Failure::Invalid(e.to_string()))?;
-    if fixture.steps.is_empty() {
+    if ancestors.len() == 1 && setup_only(&fixture.steps) {
         return Err(Failure::NoTransactions);
     }
     let mut env = if let Some(name) = fixture.depends_on {
@@ -160,6 +177,17 @@ fn collect(root: &Path, files: &mut Vec<PathBuf>) -> std::io::Result<()> {
 }
 
 const CORPUS_SIZE: usize = 1518;
+
+fn summary(counts: &BTreeMap<String, usize>, full: bool) -> Value {
+    let files: usize = counts.values().sum();
+    let executable = files - counts.get("no_transactions").copied().unwrap_or(0);
+    let ok = (!full || files == CORPUS_SIZE)
+        && executable > 0
+        && counts.get("passed") == Some(&executable);
+    json!({"files":files,"expected_files":full.then_some(CORPUS_SIZE),
+           "executable":executable,"counts":counts,"ok":ok})
+}
+
 fn run() -> Result<ExitCode, String> {
     let mut args = std::env::args_os().skip(1).peekable();
     let full = args.next_if(|s| s == "--full").is_some();
@@ -192,12 +220,10 @@ fn run() -> Result<ExitCode, String> {
         checked += row["checked"].as_u64().unwrap();
         println!("{row}");
     }
-    let ok = (!full || files.len() == CORPUS_SIZE) && counts.get("passed") == Some(&files.len());
-    println!(
-        "{}",
-        json!({"files":files.len(),"expected_files":full.then_some(CORPUS_SIZE),"counts":counts,"checked":checked,"ok":ok})
-    );
-    Ok(if ok {
+    let mut result = summary(&counts, full);
+    result["checked"] = json!(checked);
+    println!("{result}");
+    Ok(if result["ok"] == true {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
