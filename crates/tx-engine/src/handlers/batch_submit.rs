@@ -39,13 +39,12 @@ pub fn extract_inner_txs(tx: &Value) -> Result<Vec<&Value>, TransactionResult> {
             .and_then(|v| v.as_str())
             .ok_or(TransactionResult::TemMalformed)?;
 
-        // No nested batches
-        if inner_type == "BatchSubmit" {
+        // Reject nested batches under either spelling of type 71.
+        let kind =
+            TransactionType::from_name(inner_type).map_err(|_| TransactionResult::TemMalformed)?;
+        if kind == TransactionType::BatchSubmit {
             return Err(TransactionResult::TemMalformed);
         }
-
-        // Must be a known transaction type
-        TransactionType::from_name(inner_type).map_err(|_| TransactionResult::TemMalformed)?;
 
         inner
             .get("Account")
@@ -173,6 +172,16 @@ mod tests {
         };
         assert_eq!(
             BatchSubmitTransactor.preflight(&ctx),
+            Err(TransactionResult::TemMalformed)
+        );
+    }
+
+    #[test]
+    fn canonical_batch_cannot_be_nested() {
+        let nested =
+            json!({"TransactionType":"Batch","Account":"rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh"});
+        assert_eq!(
+            extract_inner_txs(&make_batch(vec![nested])),
             Err(TransactionResult::TemMalformed)
         );
     }

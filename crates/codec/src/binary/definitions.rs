@@ -99,6 +99,9 @@ pub static DEFINITIONS: Lazy<Definitions> = Lazy::new(|| {
     let transaction_type_names: HashMap<i32, String> = raw
         .transaction_types
         .iter()
+        // Type 71 also accepts the legacy BatchSubmit spelling on input.
+        // Only Batch goes into the reverse map, regardless of iteration order.
+        .filter(|(name, _)| name.as_str() != "BatchSubmit")
         .map(|(k, v)| (*v, k.clone()))
         .collect();
 
@@ -211,5 +214,16 @@ mod tests {
     fn transaction_types() {
         assert_eq!(get_transaction_type_code("Payment"), Some(0));
         assert_eq!(get_transaction_type_name(0), Some("Payment"));
+    }
+
+    #[test]
+    fn batch_spellings_have_one_wire_representation() {
+        use crate::binary::{decode, encode};
+        let bytes = [0x12, 0x00, 0x47];
+        for name in ["Batch", "BatchSubmit"] {
+            let tx = serde_json::json!({"TransactionType":name});
+            assert_eq!(encode(&tx).unwrap(), bytes);
+        }
+        assert_eq!(decode(&bytes).unwrap()["TransactionType"], "Batch");
     }
 }
