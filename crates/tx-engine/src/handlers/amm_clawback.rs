@@ -51,33 +51,27 @@ impl Transactor for AMMClawbackTransactor {
         let account_str = helpers::get_account(ctx.tx)?;
         let (_, account) = helpers::read_account_by_address(ctx.view, account_str)?;
 
-        // Issuer must have lsfAllowTrustLineClawback set.
-        const LSF_ALLOW_TRUST_LINE_CLAWBACK: u32 = 0x8000_0000;
+        let holder =
+            helpers::get_str_field(ctx.tx, "Holder").ok_or(TransactionResult::TemMalformed)?;
+        helpers::read_account_by_address(ctx.view, holder)?;
+
+        let amm_key = amm_helpers::compute_amm_key_from_tx(ctx.tx)?;
+        let amm = amm_helpers::read_amm(ctx.view, &amm_key).map_err(|err| match err {
+            TransactionResult::TecNoEntry => TransactionResult::TerNoAmm,
+            other => other,
+        })?;
+
+        use rxrpl_protocol::flags::account_root::{LSF_ALLOW_TRUSTLINE_CLAWBACK, LSF_NO_FREEZE};
         let flags = helpers::get_flags(&account);
-        if flags & LSF_ALLOW_TRUST_LINE_CLAWBACK == 0 {
+        if flags & LSF_ALLOW_TRUSTLINE_CLAWBACK == 0 || flags & LSF_NO_FREEZE != 0 {
             return Err(TransactionResult::TecNoPermission);
         }
 
-        // Holder account must exist.
-        let holder_str = helpers::get_str_field(ctx.tx, "Holder");
-        if let Some(h) = holder_str {
-            helpers::read_account_by_address(ctx.view, h)?;
-        }
-
-        let amm_key = amm_helpers::compute_amm_key_from_tx(ctx.tx)?;
-        let amm = amm_helpers::read_amm(ctx.view, &amm_key)?;
-
-        // Holder must actually hold LP tokens for this AMM. A non-depositor
-        // (no LP RippleState, or zero balance) can't be clawed back —
-        // matches rippled's tecAMM_BALANCE.
-        if let Some(h) = holder_str {
-            let holder_id =
-                decode_account_id(h).map_err(|_| TransactionResult::TemInvalidAccountId)?;
-            let ctx_amm = ClawbackAmm::read(&amm)?;
-            let lp = holder_lp_balance_read(ctx.view, &holder_id, &ctx_amm);
-            if lp.is_none() || lp.unwrap().is_zero() {
-                return Err(TransactionResult::TecAmmBalance);
-            }
+        let holder_id =
+            decode_account_id(holder).map_err(|_| TransactionResult::TemInvalidAccountId)?;
+        let ctx_amm = ClawbackAmm::read(&amm)?;
+        if holder_lp_balance_read(ctx.view, &holder_id, &ctx_amm).is_none_or(|lp| lp.is_zero()) {
+            return Err(TransactionResult::TecAmmBalance);
         }
 
         Ok(())
@@ -567,46 +561,6 @@ mod tests {
     const ALICE: &str = "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh";
     const BOB: &str = "rDTXLQ7ZKZVKz33zJbHjgVShjsBnqMBhmN";
 
-    fn setup_with_amm(pool1: u64, pool2: u64) -> Ledger {
-        let mut ledger = Ledger::genesis();
-        let id = decode_account_id(ALICE).unwrap();
-        let key = keylet::account(&id);
-        let account = serde_json::json!({
-            "LedgerEntryType": "AccountRoot",
-            "Account": ALICE,
-            "Balance": "100000000",
-            "Sequence": 1,
-            "OwnerCount": 1,
-            "Flags": 0,
-        });
-        ledger
-            .put_state(key, serde_json::to_vec(&account).unwrap())
-            .unwrap();
-
-        let tx_ref = serde_json::json!({
-            "Asset": "XRP",
-            "Asset2": {"currency": "USD", "issuer": BOB},
-        });
-        let amm_key = amm_helpers::compute_amm_key_from_tx(&tx_ref).unwrap();
-        let amm = serde_json::json!({
-            "LedgerEntryType": "AMM",
-            "Creator": ALICE,
-            "Asset": "XRP",
-            "Asset2": {"currency": "USD", "issuer": BOB},
-            "PoolBalance1": pool1.to_string(),
-            "PoolBalance2": pool2.to_string(),
-            "LPTokenBalance": "5000000",
-            "TradingFee": 500,
-            "VoteSlots": [],
-            "AuctionSlot": null,
-            "Flags": 0,
-        });
-        ledger
-            .put_state(amm_key, serde_json::to_vec(&amm).unwrap())
-            .unwrap();
-        ledger
-    }
-
     #[test]
     fn reject_zero_amount() {
         let tx = serde_json::json!({
@@ -654,123 +608,66 @@ mod tests {
     }
 
     #[test]
-    fn reject_nonexistent_amm() {
+    fn preclaim_checks_accounts_pool_permissions_then_lp_balance() {
+        use rxrpl_protocol::flags::account_root::{LSF_ALLOW_TRUSTLINE_CLAWBACK, LSF_NO_FREEZE};
+        use serde_json::json;
         let mut ledger = Ledger::genesis();
-        let id = decode_account_id(ALICE).unwrap();
-        let key = keylet::account(&id);
-        // 0x80000000 = lsfAllowTrustLineClawback so preclaim passes the
-        // permission check and reaches the AMM-existence check.
-        let account = serde_json::json!({
-            "LedgerEntryType": "AccountRoot",
-            "Account": ALICE,
-            "Balance": "100000000",
-            "Sequence": 1,
-            "OwnerCount": 0,
-            "Flags": 0x80000000_u32,
+        let tx = json!({
+            "TransactionType":"AMMClawback", "Account":ALICE, "Holder":BOB,
+            "Asset":{"currency":"USD", "issuer":ALICE}, "Asset2":"XRP",
+            "Sequence":1, "Fee":"12"
         });
-        ledger
-            .put_state(key, serde_json::to_vec(&account).unwrap())
-            .unwrap();
-
-        let bob_id = decode_account_id(BOB).unwrap();
-        let bob_key = keylet::account(&bob_id);
-        let bob_acct = serde_json::json!({
-            "LedgerEntryType": "AccountRoot",
-            "Account": BOB,
-            "Balance": "100000000",
-            "Sequence": 1,
-            "OwnerCount": 0,
-            "Flags": 0,
-        });
-        ledger
-            .put_state(bob_key, serde_json::to_vec(&bob_acct).unwrap())
-            .unwrap();
-
-        let fees = FeeSettings::default();
-        let view = LedgerView::with_fees(&ledger, fees.clone());
-        let rules = Rules::new();
-        let tx = serde_json::json!({
-            "TransactionType": "AMMClawback",
-            "Account": ALICE,
-            "Asset": "XRP",
-            "Asset2": {"currency": "USD", "issuer": BOB},
-            "Holder": BOB,
-            "Amount": "1000000",
-            "Fee": "12",
-        });
-        let ctx = PreclaimContext {
-            tx: &tx,
-            view: &view,
-            rules: &rules,
+        let rules = Rules::from_enabled([rxrpl_amendment::feature_id("AMMClawback")]);
+        let check = |ledger: &Ledger| {
+            AMMClawbackTransactor.preclaim(&PreclaimContext {
+                tx: &tx,
+                view: &LedgerView::new(ledger),
+                rules: &rules,
+            })
         };
-        assert_eq!(
-            AMMClawbackTransactor.preclaim(&ctx),
-            Err(TransactionResult::TecNoEntry)
-        );
-    }
-
-    #[test]
-    fn reject_non_depositor_holder() {
-        // Holder has no LP-token RippleState for this AMM => clawback must
-        // fail with tecAMM_BALANCE (matches xrpl-hive sub-test C).
-        let mut ledger = setup_with_amm(10_000_000, 5_000_000);
-        // Re-write ALICE with the clawback flag so preclaim reaches the
-        // LP-balance check.
-        let alice_id = decode_account_id(ALICE).unwrap();
-        let alice_key = keylet::account(&alice_id);
-        let alice = serde_json::json!({
-            "LedgerEntryType": "AccountRoot",
-            "Account": ALICE,
-            "Balance": "100000000",
-            "Sequence": 1,
-            "OwnerCount": 1,
-            "Flags": 0x80000000_u32,
-        });
-        ledger
-            .put_state(alice_key, serde_json::to_vec(&alice).unwrap())
-            .unwrap();
-        // BOB exists but has no LP balance for this AMM.
-        let bob_id = decode_account_id(BOB).unwrap();
-        let bob_key = keylet::account(&bob_id);
-        let bob = serde_json::json!({
-            "LedgerEntryType": "AccountRoot",
-            "Account": BOB,
-            "Balance": "100000000",
-            "Sequence": 1,
-            "OwnerCount": 0,
-            "Flags": 0,
-        });
-        ledger
-            .put_state(bob_key, serde_json::to_vec(&bob).unwrap())
-            .unwrap();
-
-        let fees = FeeSettings::default();
-        let view = LedgerView::with_fees(&ledger, fees.clone());
-        let rules = Rules::new();
-        let tx = serde_json::json!({
-            "TransactionType": "AMMClawback",
-            "Account": ALICE,
-            "Asset": {"currency": "USD", "issuer": ALICE},
-            "Asset2": "XRP",
-            "Holder": BOB,
-            "Amount": {"currency": "USD", "issuer": ALICE, "value": "10"},
-            "Fee": "12",
-        });
-        let ctx = PreclaimContext {
-            tx: &tx,
-            view: &view,
-            rules: &rules,
+        let account = |ledger: &mut Ledger, address: &str, flags: u32| {
+            let key = keylet::account(&decode_account_id(address).unwrap());
+            let root = json!({"LedgerEntryType":"AccountRoot", "Account":address,
+                "Balance":"100000000", "Sequence":1, "Flags":flags});
+            ledger
+                .put_state(key, serde_json::to_vec(&root).unwrap())
+                .unwrap();
         };
-        // Accept either TecAmmBalance (ideal) or TecNoEntry (if AMM keylet
-        // for the swapped Asset/Asset2 pair doesn't exist in setup_with_amm).
-        let result = AMMClawbackTransactor.preclaim(&ctx);
-        assert!(
-            matches!(
-                result,
-                Err(TransactionResult::TecAmmBalance) | Err(TransactionResult::TecNoEntry)
-            ),
-            "expected TecAmmBalance or TecNoEntry, got {result:?}"
+        account(&mut ledger, ALICE, 0);
+        assert_eq!(check(&ledger), Err(TransactionResult::TerNoAccount));
+        account(&mut ledger, BOB, 0);
+        assert_eq!(check(&ledger), Err(TransactionResult::TerNoAmm));
+
+        let mut registry = crate::TransactorRegistry::new();
+        registry.register(
+            rxrpl_protocol::TransactionType::AMMClawback,
+            AMMClawbackTransactor,
         );
+        let engine = crate::TxEngine::new_without_sig_check(registry);
+        let before = ledger.state_map.root_hash();
+        let result = engine
+            .apply(&tx, &mut ledger, &rules, &FeeSettings::default())
+            .unwrap();
+        assert_eq!(result, TransactionResult::TerNoAmm);
+        assert_eq!(ledger.state_map.root_hash(), before);
+        assert_eq!(ledger.tx_count(), 0);
+
+        let pool = "rPT1Sjq2YGrBMTttX4GZHjKu9dyfzbpAYe";
+        let amm = json!({"LedgerEntryType":"AMM", "Account":pool,
+            "LPTokenBalance":{"currency":"03".repeat(20),"issuer":pool,"value":"5000"}});
+        let key = amm_helpers::compute_amm_key_from_tx(&tx).unwrap();
+        ledger
+            .put_state(key, serde_json::to_vec(&amm).unwrap())
+            .unwrap();
+        assert_eq!(check(&ledger), Err(TransactionResult::TecNoPermission));
+        account(
+            &mut ledger,
+            ALICE,
+            LSF_ALLOW_TRUSTLINE_CLAWBACK | LSF_NO_FREEZE,
+        );
+        assert_eq!(check(&ledger), Err(TransactionResult::TecNoPermission));
+        account(&mut ledger, ALICE, LSF_ALLOW_TRUSTLINE_CLAWBACK);
+        assert_eq!(check(&ledger), Err(TransactionResult::TecAmmBalance));
     }
 
     #[test]
