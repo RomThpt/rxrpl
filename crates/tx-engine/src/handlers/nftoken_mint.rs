@@ -1,3 +1,4 @@
+use rxrpl_amendment::{Rules, feature_id};
 use rxrpl_codec::address::classic::decode_account_id;
 use rxrpl_protocol::{TransactionResult, keylet};
 use serde_json::Value;
@@ -12,6 +13,41 @@ fn blob_byte_len(field: &str) -> usize {
     hex::decode(field)
         .map(|bytes| bytes.len())
         .unwrap_or(field.len())
+}
+
+fn next_token_sequence(
+    issuer: &mut Value,
+    tx: &Value,
+    rules: &Rules,
+) -> Result<u32, TransactionResult> {
+    let minted = helpers::get_u32_field(issuer, "MintedNFTokens").unwrap_or(0);
+    // Before fixNFTokenRemint the issuer's mint count alone was the serial.
+    let remint = rules.enabled(&feature_id("fixNFTokenRemint"));
+    let offset = if !remint {
+        0
+    } else if let Some(first) = helpers::get_u32_field(issuer, "FirstNFTokenSequence") {
+        first
+    } else {
+        // Only a sequence-based self-mint advanced the issuer's Sequence before apply.
+        let sequence = helpers::get_sequence(issuer);
+        if tx.get("Issuer").is_some() || tx.get("TicketSequence").is_some() {
+            sequence
+        } else {
+            sequence.wrapping_sub(1)
+        }
+    };
+
+    // rippled requires both the serial and its successor to fit in a UInt32.
+    // This also guarantees that the mint counter can be incremented.
+    let serial = offset
+        .checked_add(minted)
+        .filter(|&serial| serial < u32::MAX)
+        .ok_or(TransactionResult::TecMaxSequenceReached)?;
+    if remint && issuer.get("FirstNFTokenSequence").is_none() {
+        issuer["FirstNFTokenSequence"] = Value::from(offset);
+    }
+    issuer["MintedNFTokens"] = Value::from(minted + 1);
+    Ok(serial)
 }
 
 impl Transactor for NFTokenMintTransactor {
@@ -63,39 +99,7 @@ impl Transactor for NFTokenMintTransactor {
         let mut issuer_acct: Value =
             serde_json::from_slice(&issuer_bytes).map_err(|_| TransactionResult::TefInternal)?;
 
-        // The token sequence is FirstNFTokenSequence + MintedNFTokens. On the
-        // first ever mint rippled (NFTokenMint::doApply) stamps
-        // FirstNFTokenSequence with the *issuer's account Sequence* — NOT the
-        // ledger index. Because the engine consumed the sender's Sequence/Ticket
-        // centrally before doApply (mirroring rippled's pre-increment), the
-        // issuer's Sequence is already advanced for a sequence-based self-mint,
-        // so we subtract one; for a ticketed mint (Sequence untouched) or an
-        // authorized-minter mint (sfIssuer present, the issuer's Sequence is left
-        // alone) we use the Sequence as-is. Getting this wrong also corrupts the
-        // minted NFTokenID, whose low bytes encode this token sequence.
-        let first_seq = match issuer_acct
-            .get("FirstNFTokenSequence")
-            .and_then(|v| v.as_u64())
-        {
-            Some(s) => s as u32,
-            None => {
-                let acct_seq = helpers::get_sequence(&issuer_acct);
-                let has_issuer = ctx.tx.get("Issuer").is_some();
-                let is_ticket = ctx.tx.get("TicketSequence").is_some();
-                let s = if has_issuer || is_ticket {
-                    acct_seq
-                } else {
-                    acct_seq.saturating_sub(1)
-                };
-                issuer_acct["FirstNFTokenSequence"] = Value::from(s);
-                s
-            }
-        };
-        let minted = issuer_acct
-            .get("MintedNFTokens")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0) as u32;
-        let token_seq = first_seq.wrapping_add(minted);
+        let token_seq = next_token_sequence(&mut issuer_acct, ctx.tx, ctx.rules)?;
 
         let flags = helpers::get_u32_field(ctx.tx, "Flags").unwrap_or(0) as u16;
         let transfer_fee = helpers::get_u32_field(ctx.tx, "TransferFee").unwrap_or(0) as u16;
@@ -119,7 +123,6 @@ impl Transactor for NFTokenMintTransactor {
 
         // The issuer's mint count rises; persist before touching the minter so a
         // self-mint (minter == issuer) sees the updated count.
-        issuer_acct["MintedNFTokens"] = Value::from(minted + 1);
         let issuer_data =
             serde_json::to_vec(&issuer_acct).map_err(|_| TransactionResult::TefInternal)?;
         ctx.view
@@ -278,8 +281,8 @@ mod tests {
     use crate::view::ledger_view::LedgerView;
     use crate::view::read_view::ReadView;
     use crate::view::sandbox::Sandbox;
-    use rxrpl_amendment::Rules;
     use rxrpl_ledger::Ledger;
+    use serde_json::json;
 
     const MINTER: &str = "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh";
 
@@ -307,7 +310,7 @@ mod tests {
         let fees = FeeSettings::default();
         let view = LedgerView::with_fees(&ledger, fees.clone());
         let mut sandbox = Sandbox::new(&view);
-        let rules = Rules::new();
+        let rules = Rules::from_enabled([feature_id("fixNFTokenRemint")]);
         let tx = serde_json::json!({
             "TransactionType": "NFTokenMint",
             "Account": MINTER,
@@ -353,6 +356,92 @@ mod tests {
         assert_eq!(acct["Sequence"].as_u64().unwrap(), 2);
         assert_eq!(acct["FirstNFTokenSequence"].as_u64().unwrap(), 1);
         assert_eq!(acct["MintedNFTokens"].as_u64().unwrap(), 1);
+    }
+
+    #[test]
+    fn mint_serials_match_brokered_offer_fixtures() {
+        // rippled 2.6.2 Brokered_sale_to_self, NFTokenBaseUtil and NFTokenAllFeatures.
+        let issuer_hex = "AE123A8556F3CF91154711376AFB0F894F832B3D";
+        for (rules, first, suffix) in [
+            (Rules::new(), None, "0000099B00000000"),
+            (
+                Rules::from_enabled([feature_id("fixNFTokenRemint")]),
+                Some(4u32),
+                "5B974D9F00000004",
+            ),
+        ] {
+            let mut issuer = json!({"Sequence": 5});
+            let serial = next_token_sequence(&mut issuer, &json!({"Sequence": 4}), &rules).unwrap();
+            assert_eq!(
+                nftoken::generate_nftoken_id(8, 0, issuer_hex, 0, serial),
+                format!("00080000{issuer_hex}{suffix}")
+            );
+            assert_eq!(issuer["MintedNFTokens"], 1);
+            assert_eq!(
+                issuer.get("FirstNFTokenSequence").cloned(),
+                first.map(Value::from)
+            );
+
+            issuer["Sequence"] = json!(12);
+            assert_eq!(
+                next_token_sequence(&mut issuer, &json!({"Sequence": 11}), &rules),
+                Ok(serial + 1)
+            );
+            assert_eq!(issuer["MintedNFTokens"], 2);
+            assert_eq!(
+                issuer.get("FirstNFTokenSequence").cloned(),
+                first.map(Value::from)
+            );
+        }
+    }
+
+    #[test]
+    fn ticket_and_authorized_minter_use_unadvanced_issuer_sequence() {
+        let rules = Rules::from_enabled([feature_id("fixNFTokenRemint")]);
+        for tx in [
+            json!({"Sequence": 0, "TicketSequence": 3}),
+            json!({"Sequence": 2, "Issuer": MINTER}),
+        ] {
+            let mut issuer = json!({"Sequence": 9});
+            assert_eq!(next_token_sequence(&mut issuer, &tx, &rules), Ok(9));
+            assert_eq!(issuer["FirstNFTokenSequence"], 9);
+        }
+    }
+
+    #[test]
+    fn mint_rejects_exhausted_counter_or_serial_without_changing_issuer() {
+        let remint = Rules::from_enabled([feature_id("fixNFTokenRemint")]);
+        let tx = json!({"Sequence": 4});
+        for (rules, mut issuer) in [
+            (Rules::new(), json!({"MintedNFTokens": u32::MAX - 1})),
+            (
+                remint.clone(),
+                json!({"FirstNFTokenSequence": u32::MAX - 1}),
+            ),
+        ] {
+            assert_eq!(
+                next_token_sequence(&mut issuer, &tx, &rules),
+                Ok(u32::MAX - 1)
+            );
+            let before = issuer.clone();
+            assert_eq!(
+                next_token_sequence(&mut issuer, &tx, &rules),
+                Err(TransactionResult::TecMaxSequenceReached)
+            );
+            assert_eq!(issuer, before);
+        }
+
+        for mut issuer in [
+            json!({"Sequence": 5, "MintedNFTokens": u32::MAX}),
+            json!({"FirstNFTokenSequence": u32::MAX - 1, "MintedNFTokens": 2}),
+        ] {
+            let before = issuer.clone();
+            assert_eq!(
+                next_token_sequence(&mut issuer, &tx, &remint),
+                Err(TransactionResult::TecMaxSequenceReached)
+            );
+            assert_eq!(issuer, before);
+        }
     }
 
     #[test]
