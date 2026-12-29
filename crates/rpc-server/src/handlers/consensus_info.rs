@@ -21,11 +21,11 @@ pub async fn consensus_info(
         0
     };
 
-    let validated_seq = if let Some(ref closed) = ctx.closed_ledgers {
+    let validated = if let Some(ref closed) = ctx.closed_ledgers {
         let closed = closed.read().await;
-        closed.back().map(|l| l.header.sequence).unwrap_or(0)
+        ctx.validated_tip(closed.back())
     } else {
-        0
+        ctx.validated_tip(None)
     };
 
     // Active proposer when a validator_identity is configured (then the
@@ -36,7 +36,7 @@ pub async fn consensus_info(
 
     let proposers = ctx.last_close().map(|lc| lc.proposers).unwrap_or(0);
 
-    Ok(serde_json::json!({
+    let mut result = serde_json::json!({
         "info": {
             "consensus": consensus_state,
             "ledger_seq": ledger_seq,
@@ -44,7 +44,11 @@ pub async fn consensus_info(
                 "proposers": proposers,
             },
             "proposing": proposing,
-            "validated_ledger": validated_seq,
+            "validated_ledger": validated.map_or(0, |tip| tip.seq),
         }
-    }))
+    });
+    if let Some(network_id) = ctx.network_id {
+        result["info"]["network_id"] = network_id.into();
+    }
+    Ok(result)
 }

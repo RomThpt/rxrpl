@@ -48,6 +48,38 @@ impl<'a> std::ops::Deref for LedgerRef<'a> {
     }
 }
 
+/// Read the requested close under the history lock. Header-only requests
+/// can extract their result without cloning the ledger's state.
+pub(super) async fn with_closed_ledger<T>(
+    ctx: &ServerContext,
+    validated: bool,
+    read: impl FnOnce(&Ledger) -> T,
+) -> Result<T, RpcServerError> {
+    let require_quorum = validated && ctx.uses_network_validation();
+    let closed = ctx.closed_ledgers.as_ref().ok_or_else(|| {
+        if require_quorum {
+            RpcServerError::LedgerNotFound
+        } else {
+            RpcServerError::Internal("no closed ledgers available".into())
+        }
+    })?;
+    let closed = closed.read().await;
+    let ledger = if require_quorum {
+        let tip = ctx
+            .network_validated()
+            .ok_or(RpcServerError::LedgerNotFound)?;
+        closed
+            .iter()
+            .rfind(|ledger| tip.matches(ledger))
+            .ok_or(RpcServerError::LedgerNotFound)?
+    } else {
+        closed
+            .back()
+            .ok_or_else(|| RpcServerError::Internal("no closed ledger yet".into()))?
+    };
+    Ok(read(ledger))
+}
+
 /// Resolve which ledger to use based on `ledger_index` param.
 ///
 /// Supports: `"current"` (default), `"closed"`, `"validated"`, or a numeric index.
@@ -73,15 +105,10 @@ pub async fn resolve_ledger<'a>(
             Ok(LedgerRef::Current(ledger.read().await))
         }
         "closed" | "validated" => {
-            let closed = ctx
-                .closed_ledgers
-                .as_ref()
-                .ok_or_else(|| RpcServerError::Internal("no closed ledgers available".into()))?;
-            let closed = closed.read().await;
-            let ledger = closed
-                .back()
-                .ok_or_else(|| RpcServerError::Internal("no closed ledger yet".into()))?;
-            Ok(LedgerRef::Closed(Box::new(ledger.clone())))
+            with_closed_ledger(ctx, ledger_index == "validated", |ledger| {
+                LedgerRef::Closed(Box::new(ledger.clone()))
+            })
+            .await
         }
         index => {
             let seq: u32 = index.parse().map_err(|_| {

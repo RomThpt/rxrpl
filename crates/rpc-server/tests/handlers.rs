@@ -5,7 +5,7 @@ use rxrpl_codec::address::classic::decode_account_id;
 use rxrpl_config::ServerConfig;
 use rxrpl_ledger::Ledger;
 use rxrpl_protocol::keylet;
-use rxrpl_rpc_server::ServerContext;
+use rxrpl_rpc_server::{NetworkValidatedSnapshot, RpcServerError, ServerContext, handlers};
 use rxrpl_tx_engine::{FeeSettings, TransactorRegistry, TxEngine};
 use serde_json::json;
 use tokio::sync::RwLock;
@@ -277,6 +277,162 @@ async fn server_info_complete_ledgers_reports_real_holes() {
         result["info"]["complete_ledgers"],
         "1-1,3-3,5-5,7-9,11-12,15-15"
     );
+}
+
+// -- network-validated ledger selection --
+
+async fn network_ctx() -> (Arc<ServerContext>, NetworkValidatedSnapshot) {
+    let mut ctx = test_ctx_with_ledger();
+    let snapshot = {
+        let closed = ctx.closed_ledgers.as_ref().unwrap().read().await;
+        let header = &closed.back().unwrap().header;
+        NetworkValidatedSnapshot {
+            seq: header.sequence,
+            hash: header.hash,
+            close_time: header.close_time,
+        }
+    };
+    ctx.attach_network_id(21337);
+    ctx.attach_network_validated(Arc::new(std::sync::RwLock::new(snapshot)));
+    (ctx, snapshot)
+}
+
+async fn assert_validated_unavailable(ctx: &Arc<ServerContext>) {
+    let params = json!({"ledger_index": "validated"});
+    for result in [
+        handlers::ledger(params.clone(), ctx).await,
+        handlers::ledger_info(params, ctx).await,
+    ] {
+        assert!(matches!(result, Err(RpcServerError::LedgerNotFound)));
+    }
+}
+
+async fn assert_network_status(
+    ctx: &Arc<ServerContext>,
+    expected: Option<NetworkValidatedSnapshot>,
+    complete: &str,
+) {
+    let server = handlers::server_info(json!({}), ctx).await.unwrap();
+    let consensus = handlers::consensus_info(json!({}), ctx).await.unwrap();
+    let info = &server["info"];
+    assert_eq!(info["network_id"], 21337);
+    assert_eq!(consensus["info"]["network_id"], 21337);
+    assert_eq!(info["complete_ledgers"], complete);
+    assert_eq!(
+        consensus["info"]["validated_ledger"],
+        expected.map_or(0, |s| s.seq)
+    );
+    if let Some(tip) = expected {
+        assert_eq!(info["validated_ledger"]["seq"], tip.seq);
+        assert_eq!(info["validated_ledger"]["hash"], tip.hash.to_string());
+    } else {
+        assert!(info.get("validated_ledger").is_none());
+    }
+}
+
+#[tokio::test]
+async fn network_startup_does_not_validate_local_close() {
+    let mut ctx = test_ctx_with_ledger();
+    ctx.attach_network_id(21337);
+    ctx.attach_network_validated(Arc::new(std::sync::RwLock::default()));
+    assert_network_status(&ctx, None, "empty").await;
+    assert_validated_unavailable(&ctx).await;
+    let closed = handlers::ledger(json!({"ledger_index": "closed"}), &ctx)
+        .await
+        .unwrap();
+    assert_eq!(closed["ledger"]["ledger_index"], 1);
+}
+
+#[tokio::test]
+async fn network_validated_tip_can_trail_the_latest_local_close() {
+    let (ctx, tip) = network_ctx().await;
+    let mut open = ctx.ledger.as_ref().unwrap().write().await;
+    open.close(10, 0).unwrap();
+    ctx.closed_ledgers
+        .as_ref()
+        .unwrap()
+        .write()
+        .await
+        .push_back(open.clone());
+    *open = Ledger::new_open(&open);
+    drop(open);
+
+    assert_network_status(&ctx, Some(tip), "1-1").await;
+    for (selector, seq) in [("validated", 1), ("closed", 2), ("current", 3)] {
+        let params = json!({"ledger_index": selector});
+        for result in [
+            handlers::ledger(params.clone(), &ctx).await.unwrap(),
+            handlers::ledger_info(params, &ctx).await.unwrap(),
+        ] {
+            assert_eq!(result["ledger"]["ledger_index"], seq);
+            if selector == "validated" {
+                assert_eq!(result["ledger"]["ledger_hash"], tip.hash.to_string());
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn network_validated_rejects_same_sequence_with_different_hash() {
+    let (ctx, tip) = network_ctx().await;
+    let history = ctx.closed_ledgers.as_ref().unwrap();
+    let mut closed = history.write().await;
+    let matching = closed.back().unwrap().clone();
+    closed.back_mut().unwrap().header.hash = rxrpl_primitives::Hash256([0x42; 32]);
+    drop(closed);
+
+    assert_network_status(&ctx, Some(tip), "empty").await;
+    assert_validated_unavailable(&ctx).await;
+
+    // A competing local close at the same sequence must not hide a match.
+    history.write().await.push_front(matching);
+    assert_network_status(&ctx, Some(tip), "1-1").await;
+    let result = handlers::ledger(json!({"ledger_index": "validated"}), &ctx)
+        .await
+        .unwrap();
+    assert_eq!(result["ledger"]["ledger_hash"], tip.hash.to_string());
+}
+
+#[tokio::test]
+async fn network_validated_requires_the_matching_sequence_in_local_history() {
+    let (ctx, tip) = network_ctx().await;
+    let history = ctx.closed_ledgers.as_ref().unwrap();
+    history.write().await.back_mut().unwrap().header.sequence += 1;
+    assert_network_status(&ctx, Some(tip), "empty").await;
+    assert_validated_unavailable(&ctx).await;
+
+    history.write().await.clear();
+    assert_network_status(&ctx, Some(tip), "empty").await;
+    assert_validated_unavailable(&ctx).await;
+}
+
+#[tokio::test]
+async fn standalone_validated_uses_local_close_even_with_network_id() {
+    let mut ctx = test_ctx_with_ledger();
+    ctx.attach_network_id(0);
+    let result = handlers::ledger(json!({"ledger_index": "validated"}), &ctx)
+        .await
+        .unwrap();
+    let server = handlers::server_info(json!({}), &ctx).await.unwrap();
+    let consensus = handlers::consensus_info(json!({}), &ctx).await.unwrap();
+    assert_eq!(result["ledger"]["ledger_index"], 1);
+    assert_eq!(server["info"]["network_id"], 0);
+    assert_eq!(server["info"]["validated_ledger"]["seq"], 1);
+    assert_eq!(consensus["info"]["validated_ledger"], 1);
+}
+
+#[tokio::test]
+async fn reporting_validated_uses_latest_stored_header() {
+    use rxrpl_storage::{InMemoryLedgerStore, LedgerStore};
+
+    let store = Arc::new(InMemoryLedgerStore::new());
+    store.store_ledger(17, &[0xab; 32], &[]).unwrap();
+    let ctx = ServerContext::for_reporting(ServerConfig::default(), String::new(), store);
+    let result = handlers::ledger(json!({"ledger_index": "validated"}), &ctx)
+        .await
+        .unwrap();
+    assert_eq!(result["ledger"]["ledger_index"], 17);
+    assert_eq!(result["ledger"]["ledger_hash"], "ab".repeat(32));
 }
 
 // -- ledger_current tests --

@@ -4,6 +4,7 @@ use serde_json::Value;
 
 use crate::context::ServerContext;
 use crate::error::RpcServerError;
+use crate::handlers::common::with_closed_ledger;
 
 fn ledger_header_json(ledger: &rxrpl_ledger::Ledger) -> Value {
     serde_json::json!({
@@ -96,15 +97,9 @@ pub async fn ledger(params: Value, ctx: &Arc<ServerContext>) -> Result<Value, Rp
             Ok(serde_json::json!({ "ledger": ledger_header_json(&ledger) }))
         }
         LedgerSelector::Closed | LedgerSelector::Validated => {
-            let closed = ctx
-                .closed_ledgers
-                .as_ref()
-                .ok_or_else(|| RpcServerError::Internal("no closed ledgers available".into()))?;
-            let closed = closed.read().await;
-            let ledger = closed
-                .back()
-                .ok_or_else(|| RpcServerError::Internal("no closed ledger yet".into()))?;
-            Ok(serde_json::json!({ "ledger": ledger_header_json(ledger) }))
+            let validated = matches!(selector, LedgerSelector::Validated);
+            let header = with_closed_ledger(ctx, validated, ledger_header_json).await?;
+            Ok(serde_json::json!({ "ledger": header }))
         }
         LedgerSelector::Sequence(seq) => {
             // Check current open ledger first
