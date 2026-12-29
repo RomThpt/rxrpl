@@ -42,6 +42,11 @@ tokio-tungstenite = { workspace = true }
 futures-util = { workspace = true }
 
 [dev-dependencies]
+serde_json = { workspace = true, features = ["raw_value"] }
 tempfile = "3"
 base64 = { workspace = true }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[[example]]
+name = "xrpl_test"
+test = true
