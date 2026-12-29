@@ -1,5 +1,6 @@
 use std::collections::{BTreeSet, HashMap};
 
+use rxrpl_ledger::sle_codec::normalize_sle_json;
 use rxrpl_primitives::Hash256;
 
 use crate::fees::FeeSettings;
@@ -214,6 +215,7 @@ impl ApplyView for Sandbox<'_> {
         if self.exists(&key) {
             return Err(ApplyError::AlreadyExists);
         }
+        let data = normalize_sle_json(data);
         // If it was previously deleted, treat as update to restore
         if self.deletes.remove(&key).is_some() {
             self.updates.insert(key, data);
@@ -227,6 +229,7 @@ impl ApplyView for Sandbox<'_> {
         if !self.exists(&key) {
             return Err(ApplyError::NotFound);
         }
+        let data = normalize_sle_json(data);
         if let Some(entry) = self.inserts.get_mut(&key) {
             // Updating something we inserted in this sandbox
             *entry = data;
@@ -542,6 +545,32 @@ mod tests {
         let mut sandbox = Sandbox::new(&view);
         sandbox.update(key, vec![2]).unwrap();
         assert_eq!(sandbox.read(&key), Some(vec![2]));
+    }
+
+    #[test]
+    fn resetting_a_default_field_removes_it_before_metadata() {
+        let (mut ledger, _) = genesis_view();
+        let key = Hash256::new([0xDE; 32]);
+        ledger
+            .put_state(
+                key,
+                br#"{"LedgerEntryType":"AMM","TradingFee":25}"#.to_vec(),
+            )
+            .unwrap();
+        let view = LedgerView::new(&ledger);
+        let mut sandbox = Sandbox::new(&view);
+        sandbox
+            .update(key, br#"{"LedgerEntryType":"AMM","TradingFee":0}"#.to_vec())
+            .unwrap();
+        let changes = sandbox.into_changes();
+        let meta = changes.build_metadata(0, 0, &HashMap::new(), None, None);
+        let node = &meta.to_canonical_json()["AffectedNodes"][0]["ModifiedNode"];
+        assert_eq!(node["PreviousFields"]["TradingFee"], 25);
+        assert!(node["FinalFields"].get("TradingFee").is_none());
+        changes.apply_to_ledger(&mut ledger).unwrap();
+        let stored =
+            rxrpl_ledger::sle_codec::decode_state(ledger.get_state(&key).unwrap()).unwrap();
+        assert!(stored.get("TradingFee").is_none());
     }
 
     #[test]
