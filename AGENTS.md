@@ -53,6 +53,30 @@ divergence, but can continue after a transaction or ledger hash mismatch.
 match; it retains metadata on divergent ledgers. A zero exit code only means
 the command ran: verify all four match flags and `failed == 0` for every ledger.
 
+## Offline transaction scenarios
+
+Use the `rippled-2.6.2` directory from XRPL-Commons/xrpl-test at
+`2acf16e6ef7420fc93aa0e87f6a28e99ca6ee69c` with Git LFS objects present.
+
+```sh
+cargo test -p rxrpl-node --example xrpl_test
+cargo run --release -p rxrpl-node --example xrpl_test -- \
+  --full /path/to/xrpl-test/rippled-2.6.2 > report.jsonl
+```
+
+Omit `--full` for one JSON file or a suite directory. The runner replays
+dependencies, checks each signed blob against its TER and recorded account
+fields, and stops each file at the first discrepancy. Steps are one-based.
+`checked` counts matching transactions in that file, excluding prerequisites.
+The final line summarizes all files. A full pass requires exactly 1,518 files
+and a passing result for every file. Empty and setup-only files cannot prove
+transaction parity and are reported separately. An unresolved LFS pointer,
+unsupported setup operation or failed dependency also fails the command.
+
+The runner synthesizes unsigned funding and trust operations. These can
+produce different ledger hashes and derived pseudo-account addresses.
+Investigate setup and dependencies before attributing a mismatch to a handler.
+
 ## Protocol conventions
 
 - Treat the matching `rippled` implementation and ledger-era amendments as the
