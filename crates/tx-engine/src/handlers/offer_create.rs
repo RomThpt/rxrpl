@@ -5090,6 +5090,8 @@ fn cross_book_hop_with_reaps(
                     &avail_out,
                     &take_out,
                     &net_remaining_in,
+                    &eff_rate,
+                    force_full_input_budget && !terminal,
                 )
                 || zero_cost_funded
             {
@@ -5623,22 +5625,23 @@ fn terminal_budget_binds(
 }
 
 /// BookStep reduces an underfunded maker's offer to its available output
-/// before comparing that offer's proportional XRP input with the taker's
-/// budget. A quality-floor quote may buy slightly less output with the same
-/// integral drop cost, but the affordable reduced offer still drains the maker.
+/// before comparing the reduced input with the taker's budget. The first
+/// XRP bridge book must use the same directory price as settlement. Dividing
+/// the exact cost by that price again can lose a drop.
 fn funds_limited_offer_fits_budget(
     offer_in: &Leg,
     offer_out: &Leg,
     available: &Leg,
     requested: &Leg,
     remaining_in: &Leg,
+    rate: &IOUAmount,
+    bridge_first_hop: bool,
 ) -> bool {
-    leg_gt(offer_out, available)
-        && leg_ge(requested, available)
-        && leg_ge(
-            remaining_in,
-            &scale_funds_limited_input(offer_in, available, offer_out),
-        )
+    if !leg_gt(offer_out, available) || !leg_ge(requested, available) {
+        return false;
+    }
+    let cost = bridge_funded_xrp_input(offer_in, available, offer_out, rate, bridge_first_hop);
+    leg_ge(remaining_in, &leg_min(&cost, offer_in))
 }
 
 fn funds_limited_xrp_rounds_up(
@@ -9323,6 +9326,9 @@ fn limit_strand_output_by_quality(
     // rippled `QualityFunction`: average output/input quality is linear in the
     // terminal output, q(out) = m*out + b. Compose the collapsed DirectStep /
     // BookStep chain in forward order, then solve it at the taker's limit.
+    // Both the coefficients and the upward-rounded solve use the scale set by
+    // the transaction rules. Near spot quality the solve subtracts close values.
+    let _scale = crate::amm_helpers::amm_number_scale_guard(ctx.rules);
     let offer_crossing =
         ctx.tx.get("TransactionType").and_then(Value::as_str) == Some("OfferCreate");
     let mut m = Number::ZERO;
@@ -9366,9 +9372,12 @@ fn limit_strand_output_by_quality(
             } else {
                 let fee = Number::from_int(hop.amm_tfee as i64).div(&Number::from_int(100_000));
                 let fee_mult = Number::from_int(1).sub(&fee);
+                // Recreate the reserve Numbers in the quality function's scale.
+                let pool_in = leg_to_number(&number_to_leg(&amm.pool_in, &hop.in_leg));
+                let pool_out = leg_to_number(&number_to_leg(&amm.pool_out, &hop.out_leg));
                 (
-                    fee_mult.negate().div(&amm.pool_in),
-                    amm.pool_out.mul(&fee_mult).div(&amm.pool_in),
+                    fee_mult.negate().div(&pool_in),
+                    pool_out.mul(&fee_mult).div(&pool_in),
                 )
             }
         } else if let Some(quality) = clob_quality {
@@ -13440,6 +13449,8 @@ mod taker_crossing_tests {
             &available,
             &available,
             &remaining_in,
+            &rate,
+            false,
         ));
         assert!(!super::funds_limited_offer_fits_budget(
             &offer_in,
@@ -13447,6 +13458,8 @@ mod taker_crossing_tests {
             &available,
             &available,
             &xrp(6_550_072),
+            &rate,
+            false,
         ));
     }
 
@@ -13685,6 +13698,26 @@ mod taker_crossing_tests {
                 .to_decimal_string(),
             "22786.06049831"
         );
+    }
+
+    #[test]
+    fn funded_xrp_bridge_compares_budget_to_directory_cost() {
+        let offer_in = iou("22217.46261674315");
+        let offer_out = xrp(360_744_345);
+        let funded = xrp(713_587);
+        let rate = from_rate(0x5015_E161_7D97_7263).unwrap();
+        // Between the proportional cost and the directory cost, the first
+        // book can only deliver 713,586 drops. At the exact cost, keep the
+        // reverse pass's 713,587 drops even though dividing again rounds down.
+        let fits = |budget: &super::Leg| {
+            super::funds_limited_offer_fits_budget(
+                &offer_in, &offer_out, &funded, &funded, budget, &rate, true,
+            )
+        };
+        let short = iou("43.9482773");
+        assert_eq!(out_for_in(&short, &rate, &offer_out).drops, 713_586);
+        assert!(!fits(&short));
+        assert!(fits(&iou("43.9482773157798")));
     }
 
     #[test]
