@@ -295,7 +295,7 @@ impl Transactor for AMMCreateTransactor {
 
 /// Send one asset leg from the creator into the AMM pool. XRP legs accumulate
 /// into `xrp_legs` (added to the AMM balance and deducted from the creator).
-/// IOU legs debit the creator's existing line and create the AMM↔issuer pool
+/// IOU legs debit a non-issuer's existing line and create the AMM↔issuer pool
 /// line (carrying `lsfAMMNode` + reserve on the AMM side), bumping the AMM
 /// owner count.
 fn send_leg(
@@ -325,15 +325,17 @@ fn send_leg(
         amount["value"].as_str().unwrap_or("0"),
     ));
 
-    // Debit the creator's existing IOU holding.
-    let creator_hold = amm_helpers::iou_holding_number(ctx.view, creator, &issuer, &currency);
-    amm_helpers::set_iou_holding(
-        ctx.view,
-        creator,
-        &issuer,
-        &currency,
-        &creator_hold.sub(&deposit),
-    )?;
+    // Issuing directly to the pool requires no trust line to oneself.
+    if creator != &issuer {
+        let creator_hold = amm_helpers::iou_holding_number(ctx.view, creator, &issuer, &currency);
+        amm_helpers::set_iou_holding(
+            ctx.view,
+            creator,
+            &issuer,
+            &currency,
+            &creator_hold.sub(&deposit),
+        )?;
+    }
 
     // Create the AMM↔issuer pool line holding +deposit on the AMM side.
     create_iou_line(
@@ -613,6 +615,45 @@ mod tests {
             .put_state(key, serde_json::to_vec(&account).unwrap())
             .unwrap();
         ledger
+    }
+
+    #[test]
+    fn issuer_can_seed_both_pool_assets_without_a_self_line() {
+        let ledger = setup_accounts();
+        let fees = FeeSettings::default();
+        let view = LedgerView::with_fees(&ledger, fees.clone());
+        let mut sandbox = Sandbox::new(&view);
+        let rules = Rules::new();
+        let tx = serde_json::json!({
+            "TransactionType": "AMMCreate", "Account": ALICE,
+            "Amount": {"currency":"USD", "issuer":ALICE, "value":"10"},
+            "Amount2": {"currency":"EUR", "issuer":ALICE, "value":"20"},
+            "TradingFee": 0, "Fee":"12", "Sequence":1
+        });
+        crate::handlers::central_consume_for_test(&mut sandbox, &tx);
+        let mut ctx = ApplyContext {
+            tx: &tx,
+            view: &mut sandbox,
+            rules: &rules,
+            fees: &fees,
+        };
+        assert_eq!(
+            AMMCreateTransactor.apply(&mut ctx),
+            Ok(TransactionResult::TesSuccess)
+        );
+
+        let issuer = decode_account_id(ALICE).unwrap();
+        let key = amm_key_from_tx(&tx).unwrap();
+        let amm: serde_json::Value = serde_json::from_slice(&sandbox.read(&key).unwrap()).unwrap();
+        let pool = decode_account_id(amm["Account"].as_str().unwrap()).unwrap();
+        for (code, expected) in [("USD", "10"), ("EUR", "20")] {
+            let currency = helpers::currency_to_bytes(code);
+            assert!(!sandbox.exists(&keylet::trust_line(&issuer, &issuer, &currency)));
+            let balance = amm_helpers::iou_holding_number(&sandbox, &pool, &issuer, &currency);
+            assert_eq!(balance.to_iou().to_decimal_string(), expected);
+        }
+        let root = helpers::read_account_by_address(&sandbox, ALICE).unwrap().1;
+        assert_eq!(helpers::get_owner_count(&root), 1);
     }
 
     #[test]
