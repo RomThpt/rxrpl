@@ -55,6 +55,13 @@ fn next_token_sequence(
 
 impl Transactor for NFTokenMintTransactor {
     fn preflight(&self, ctx: &PreflightContext<'_>) -> Result<(), TransactionResult> {
+        let has_offer_fields = ["Amount", "Destination", "Expiration"]
+            .iter()
+            .any(|field| ctx.tx.get(*field).is_some());
+        if has_offer_fields && !ctx.rules.enabled(&feature_id("NFTokenMintOffer")) {
+            return Err(TransactionResult::TemDisabled);
+        }
+
         let mut allowed = TF_BURNABLE | TF_ONLY_XRP | TF_TRANSFERABLE;
         if !ctx
             .rules
@@ -96,6 +103,10 @@ impl Transactor for NFTokenMintTransactor {
             if uri.is_empty() || blob_byte_len(uri) > 256 {
                 return Err(TransactionResult::TemMalformed);
             }
+        }
+
+        if has_offer_fields && ctx.tx.get("Amount").is_none() {
+            return Err(TransactionResult::TemMalformed);
         }
 
         Ok(())
@@ -508,6 +519,43 @@ mod tests {
             );
             assert_eq!(issuer, before);
         }
+    }
+
+    #[test]
+    fn offer_fields_require_mint_offer_and_amount() {
+        let fees = FeeSettings::default();
+        let disabled = Rules::new();
+        let enabled = Rules::from_enabled([feature_id("NFTokenMintOffer")]);
+        let check = |mut tx: Value, rules: &Rules| {
+            tx["NFTokenTaxon"] = json!(0);
+            tx["Account"] = json!(MINTER);
+            NFTokenMintTransactor.preflight(&PreflightContext {
+                tx: &tx,
+                rules,
+                fees: &fees,
+            })
+        };
+        assert_eq!(check(json!({}), &disabled), Ok(()));
+        for mut fields in [
+            json!({"Destination": "rPT1Sjq2YGrBMTttX4GZHjKu9dyfzbpAYe"}),
+            json!({"Expiration": 45}),
+        ] {
+            assert_eq!(
+                check(fields.clone(), &disabled),
+                Err(TransactionResult::TemDisabled)
+            );
+            assert_eq!(
+                check(fields.clone(), &enabled),
+                Err(TransactionResult::TemMalformed)
+            );
+            fields["Amount"] = json!("1");
+            assert_eq!(check(fields, &enabled), Ok(()));
+        }
+        assert_eq!(
+            check(json!({"Amount": "0"}), &disabled),
+            Err(TransactionResult::TemDisabled)
+        );
+        assert_eq!(check(json!({"Amount": "0"}), &enabled), Ok(()));
     }
 
     #[test]
