@@ -17,17 +17,25 @@ impl Transactor for OfferCancelTransactor {
         if ctx.tx.get("OfferSequence").is_none() {
             return Err(TransactionResult::TemBadOffer);
         }
+        if ctx.tx["OfferSequence"]
+            .as_u64()
+            .is_none_or(|seq| seq == 0 || seq > u64::from(u32::MAX))
+        {
+            return Err(TransactionResult::TemBadSequence);
+        }
         Ok(())
     }
 
     fn preclaim(&self, ctx: &PreclaimContext<'_>) -> Result<(), TransactionResult> {
         let account_str = helpers::get_account(ctx.tx)?;
-        let account_id =
-            decode_account_id(account_str).map_err(|_| TransactionResult::TemMalformed)?;
-        let key = keylet::account(&account_id);
-
-        if !ctx.view.exists(&key) {
-            return Err(TransactionResult::TerNoAccount);
+        let (_, account) = helpers::read_account_by_address(ctx.view, account_str)?;
+        // A ticketed transaction has Sequence zero. Use the ledger's sequence
+        // before consuming the transaction's sequence or ticket.
+        if ctx.tx["OfferSequence"]
+            .as_u64()
+            .is_some_and(|seq| seq >= u64::from(helpers::get_sequence(&account)))
+        {
+            return Err(TransactionResult::TemBadSequence);
         }
 
         // A missing offer is not an error: rippled treats OfferCancel of an
@@ -94,5 +102,61 @@ impl Transactor for OfferCancelTransactor {
             .map_err(|_| TransactionResult::TemMalformed)?;
 
         Ok(TransactionResult::TesSuccess)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::FeeSettings;
+    use crate::view::LedgerView;
+    use rxrpl_amendment::Rules;
+    use rxrpl_ledger::Ledger;
+    use serde_json::json;
+
+    #[test]
+    fn reject_zero_offer_sequence_in_preflight() {
+        let ctx = PreflightContext {
+            tx: &json!({"OfferSequence": 0}),
+            rules: &Rules::new(),
+            fees: &FeeSettings::default(),
+        };
+        assert_eq!(
+            OfferCancelTransactor.preflight(&ctx),
+            Err(TransactionResult::TemBadSequence)
+        );
+    }
+
+    #[test]
+    fn only_past_sequences_can_be_cancelled_even_with_a_ticket() {
+        let account = "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh";
+        let key = keylet::account(&decode_account_id(account).unwrap());
+        let mut ledger = Ledger::genesis();
+        let root = json!({"LedgerEntryType": "AccountRoot", "Account": account, "Sequence": 9});
+        ledger
+            .put_state(key, serde_json::to_vec(&root).unwrap())
+            .unwrap();
+        let view = LedgerView::new(&ledger);
+        let rules = Rules::new();
+        for mut tx in [
+            json!({"Sequence": 9}),
+            json!({"Sequence": 0, "TicketSequence": 4}),
+        ] {
+            tx["Account"] = json!(account);
+            for seq in [8, 9, 10] {
+                tx["OfferSequence"] = json!(seq);
+                let ctx = PreclaimContext {
+                    tx: &tx,
+                    view: &view,
+                    rules: &rules,
+                };
+                let expected = if seq == 8 {
+                    Ok(())
+                } else {
+                    Err(TransactionResult::TemBadSequence)
+                };
+                assert_eq!(OfferCancelTransactor.preclaim(&ctx), expected);
+            }
+        }
     }
 }
