@@ -13,6 +13,15 @@ const PREV_TXN_PLACEHOLDER: &str =
 /// rippled's per-page cap (dirNodeMaxEntries); a fuller page is split.
 const MAX_PAGE_ENTRIES: usize = 32;
 
+/// All NFT transactions permit the canonical signature and inner batch flags.
+pub(crate) fn check_flags(tx: &Value, allowed: u32) -> Result<(), TransactionResult> {
+    const UNIVERSAL: u32 = 0xC000_0000;
+    if crate::helpers::get_flags(tx) & !(UNIVERSAL | allowed) != 0 {
+        return Err(TransactionResult::TemInvalidFlag);
+    }
+    Ok(())
+}
+
 /// Locate the existing NFToken page that should hold `nftoken_id` for `owner`:
 /// the lowest page key >= the token's candidate key, bounded by the owner's
 /// page range. `None` when the owner has no suitable page yet.

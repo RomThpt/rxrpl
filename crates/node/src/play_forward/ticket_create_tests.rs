@@ -161,6 +161,8 @@ fn assert_ticket_create_fixture(fixture: &str) {
             "fixPreviousTxnID",
             "fixDirectoryLimit",
             "fixNFTokenRemint",
+            // Ledger 105507134 includes three mutable mints (Flags 0x18).
+            "DynamicNFT",
             "NFTokenMintOffer",
         ]
         .map(feature_id),

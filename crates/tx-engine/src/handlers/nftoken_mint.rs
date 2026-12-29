@@ -1,5 +1,8 @@
 use rxrpl_amendment::{Rules, feature_id};
 use rxrpl_codec::address::classic::decode_account_id;
+use rxrpl_protocol::flags::nftoken::{
+    TF_BURNABLE, TF_MUTABLE, TF_ONLY_XRP, TF_TRANSFERABLE, TF_TRUSTLINE,
+};
 use rxrpl_protocol::{TransactionResult, keylet};
 use serde_json::Value;
 
@@ -52,6 +55,18 @@ fn next_token_sequence(
 
 impl Transactor for NFTokenMintTransactor {
     fn preflight(&self, ctx: &PreflightContext<'_>) -> Result<(), TransactionResult> {
+        let mut allowed = TF_BURNABLE | TF_ONLY_XRP | TF_TRANSFERABLE;
+        if !ctx
+            .rules
+            .enabled(&feature_id("fixRemoveNFTokenAutoTrustLine"))
+        {
+            allowed |= TF_TRUSTLINE;
+        }
+        if ctx.rules.enabled(&feature_id("DynamicNFT")) {
+            allowed |= TF_MUTABLE;
+        }
+        nftoken::check_flags(ctx.tx, allowed)?;
+
         // NFTokenTaxon must be present
         if helpers::get_u32_field(ctx.tx, "NFTokenTaxon").is_none() {
             return Err(TransactionResult::TemMalformed);
@@ -302,6 +317,46 @@ mod tests {
             .put_state(key, serde_json::to_vec(&account).unwrap())
             .unwrap();
         ledger
+    }
+
+    #[test]
+    fn mint_flags_follow_amendments_independently() {
+        let fees = FeeSettings::default();
+        for remove in [false, true] {
+            for dynamic in [false, true] {
+                let rules = Rules::from_enabled(
+                    [
+                        remove.then(|| feature_id("fixRemoveNFTokenAutoTrustLine")),
+                        dynamic.then(|| feature_id("DynamicNFT")),
+                    ]
+                    .into_iter()
+                    .flatten(),
+                );
+                for (flags, accepted) in [
+                    (
+                        0xC000_0000 | TF_TRANSFERABLE | TF_BURNABLE | TF_ONLY_XRP,
+                        true,
+                    ),
+                    (TF_TRUSTLINE | TF_TRANSFERABLE, !remove),
+                    (TF_MUTABLE, dynamic),
+                    (TF_MUTABLE | TF_TRUSTLINE, dynamic && !remove),
+                    (0x8000, false),
+                ] {
+                    let tx = json!({"NFTokenTaxon":0,"Flags":flags});
+                    let ctx = PreflightContext {
+                        tx: &tx,
+                        rules: &rules,
+                        fees: &fees,
+                    };
+                    let expected = if accepted {
+                        Ok(())
+                    } else {
+                        Err(TransactionResult::TemInvalidFlag)
+                    };
+                    assert_eq!(NFTokenMintTransactor.preflight(&ctx), expected, "{tx}");
+                }
+            }
+        }
     }
 
     #[test]

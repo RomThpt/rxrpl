@@ -11,6 +11,9 @@ pub const TF_TRUSTLINE: u32 = 0x0004;
 /// The token may be transferred to others.
 pub const TF_TRANSFERABLE: u32 = 0x0008;
 
+/// DynamicNFT permits the issuer to update the token URI.
+pub const TF_MUTABLE: u32 = 0x0010;
+
 /// NFTokenMint: set to mint the token on behalf of another account.
 pub const TF_NFTOKEN_MINT_ON_BEHALF: u32 = 0x0001_0000;
 

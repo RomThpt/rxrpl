@@ -210,6 +210,7 @@ pub fn rules_for_ledger(ledger: &Ledger) -> Rules {
             "DeletableAccounts",
             "DepositAuth",
             "NonFungibleTokensV1_1",
+            "fixRemoveNFTokenAutoTrustLine",
             "fixNFTokenRemint",
         ] {
             let feature = rxrpl_amendment::feature::feature_id(retired);
@@ -4509,6 +4510,7 @@ does not apply to this tx type (e.g. a pure delete/modify)."
         assert!(rules.enabled(&feature_id("DeletableAccounts")));
         assert!(rules.enabled(&feature_id("DepositAuth")));
         assert!(rules.enabled(&feature_id("NonFungibleTokensV1_1")));
+        assert!(rules.enabled(&feature_id("fixRemoveNFTokenAutoTrustLine")));
         assert!(rules.enabled(&feature_id("fixNFTokenRemint")));
     }
 
