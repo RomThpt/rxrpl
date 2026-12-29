@@ -72,12 +72,10 @@ fn setup(fixture: &Value) -> Ledger {
     let tx = &fixture["tx"];
     let amm_key = crate::amm_helpers::compute_amm_key_from_tx(tx).unwrap();
     let amm = entries[&amm_key].clone();
-    let payout = payout.unwrap();
     let mut touched_payout_pages = BTreeSet::new();
 
-    // Thread-only accounts omit FinalFields. A successful payout to a missing
-    // line establishes that its issuer did not require authorization. The
-    // created line records each side's DefaultRipple setting as NoRipple.
+    // Thread-only accounts omit FinalFields. When a payout line is created,
+    // its NoRipple flags encode each side's DefaultRipple setting.
     for address in [
         &amm["Account"],
         &tx["Asset"]["issuer"],
@@ -93,16 +91,18 @@ fn setup(fixture: &Value) -> Ledger {
             })
         });
         if account.get("Account").is_none() {
-            let no_ripple = if address == &payout["LowLimit"]["issuer"] {
-                0x0010_0000
-            } else {
-                0x0020_0000
-            };
-            let flags = if payout["Flags"].as_u64().unwrap() & no_ripple == 0 {
-                0x0080_0000
-            } else {
-                0
-            };
+            let flags = payout.map_or(0, |payout| {
+                let no_ripple = if address == &payout["LowLimit"]["issuer"] {
+                    0x0010_0000
+                } else {
+                    0x0020_0000
+                };
+                if payout["Flags"].as_u64().unwrap() & no_ripple == 0 {
+                    0x0080_0000
+                } else {
+                    0
+                }
+            });
             account["Account"] = address.clone();
             account["Flags"] = json!(flags);
             account["Sequence"] = json!(1);
@@ -130,21 +130,23 @@ fn setup(fixture: &Value) -> Ledger {
     // Directory metadata omits the Indexes vector. Recover the memberships
     // used by this withdrawal from the AMM and line hints. The payout goes on
     // the existing last page, whose hint also supplies any omitted root link.
-    for (limit, hint) in [("LowLimit", "LowNode"), ("HighLimit", "HighNode")] {
-        let owner = &payout[limit]["issuer"];
-        let (root, tail) = page(owner, payout, hint);
-        touched_payout_pages.insert(tail);
-        if root != tail {
-            entries.entry(root).or_insert_with(|| {
-                json!({
-                    "LedgerEntryType": "DirectoryNode",
-                    "Flags": 0,
-                    "Owner": owner,
-                    "RootIndex": root.to_string(),
-                    "IndexPrevious": payout[hint],
-                    "Indexes": [],
-                })
-            });
+    if let Some(payout) = payout {
+        for (limit, hint) in [("LowLimit", "LowNode"), ("HighLimit", "HighNode")] {
+            let owner = &payout[limit]["issuer"];
+            let (root, tail) = page(owner, payout, hint);
+            touched_payout_pages.insert(tail);
+            if root != tail {
+                entries.entry(root).or_insert_with(|| {
+                    json!({
+                        "LedgerEntryType": "DirectoryNode",
+                        "Flags": 0,
+                        "Owner": owner,
+                        "RootIndex": root.to_string(),
+                        "IndexPrevious": payout[hint],
+                        "Indexes": [],
+                    })
+                });
+            }
         }
     }
     for (key, mut entry) in entries {
@@ -163,7 +165,73 @@ fn setup(fixture: &Value) -> Ledger {
         }
         put(&mut ledger, key, &entry);
     }
+    if payout.is_some() && !deleted.contains(&amm_key) {
+        // These surviving pools have outstanding LP tokens above the holder's
+        // balance. The unchanged trust lines of other LPs are absent from metadata.
+        seed_other_lp(&mut ledger, tx, "1");
+    }
     ledger
+}
+
+/// Supply a representative unchanged LP line where replay metadata has elided
+/// the rest of the pool's owner directory. Only its membership is inspected.
+pub(in crate::handlers) fn seed_other_lp(
+    ledger: &mut Ledger,
+    tx: &Value,
+    balance: &str,
+) -> Hash256 {
+    let amm_key = crate::amm_helpers::compute_amm_key_from_tx(tx).unwrap();
+    let amm = entry(ledger, &amm_key);
+    let owner = amm["Account"].as_str().unwrap();
+    let other = amm["VoteSlots"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|vote| &vote["VoteEntry"]["Account"])
+        .find(|account| *account != &tx["Account"])
+        .unwrap()
+        .as_str()
+        .unwrap();
+    let owner_id = decode_account_id(owner).unwrap();
+    let other_id = decode_account_id(other).unwrap();
+    let currency = amm["LPTokenBalance"]["currency"].as_str().unwrap();
+    let key = keylet::trust_line(
+        &owner_id,
+        &other_id,
+        &crate::helpers::currency_to_bytes(currency),
+    );
+    let (low, high, balance) = if other_id < owner_id {
+        (other, owner, balance.to_owned())
+    } else {
+        (owner, other, format!("-{balance}"))
+    };
+    put(
+        ledger,
+        key,
+        &json!({
+            "LedgerEntryType": "RippleState", "Flags": 0,
+            "Balance": {"currency": currency, "issuer": "rrrrrrrrrrrrrrrrrrrrBZbvji", "value": balance},
+            "LowLimit": {"currency": currency, "issuer": low, "value": "0"},
+            "HighLimit": {"currency": currency, "issuer": high, "value": "0"},
+            "LowNode": "0000000000000000", "HighNode": "0000000000000000",
+        }),
+    );
+    let root = keylet::owner_dir(&owner_id);
+    let mut directory = if ledger.has_state(&root) {
+        entry(ledger, &root)
+    } else {
+        json!({
+            "LedgerEntryType": "DirectoryNode", "Flags": 0, "Owner": owner,
+            "RootIndex": root.to_string(), "Indexes": [amm_key.to_string()],
+        })
+    };
+    let indexes = directory["Indexes"].as_array_mut().unwrap();
+    let placeholder = Hash256::ZERO.to_string();
+    indexes.retain(|index| index != &placeholder);
+    indexes.push(json!(key.to_string()));
+    indexes.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
+    put(ledger, root, &directory);
+    key
 }
 
 fn registry() -> TransactorRegistry {
@@ -250,6 +318,159 @@ fn ledger_105525257_withdraw_all_creates_payout_line() {
 #[test]
 fn ledger_105525267_withdraw_all_creates_payout_line() {
     compare_metadata(include_str!("transactor_replay_fixtures/105525267.json"));
+}
+
+const SOLE_LP_FIXTURE: &str = include_str!("transactor_replay_fixtures/105534484.json");
+
+#[test]
+fn ledger_105534484_withdraw_all_reconciles_sole_lp_and_deletes_pool() {
+    compare_metadata(SOLE_LP_FIXTURE);
+}
+
+fn sole_lp_fixture() -> (Ledger, Value, Hash256) {
+    let fixture: Value = serde_json::from_str(SOLE_LP_FIXTURE).unwrap();
+    let ledger = setup(&fixture);
+    let tx = fixture["tx"].clone();
+    let amm_key = crate::amm_helpers::compute_amm_key_from_tx(&tx).unwrap();
+    (ledger, tx, amm_key)
+}
+
+#[test]
+fn withdrawal_before_fix_amm_v1_1_preserves_rounding_residue() {
+    let (mut ledger, tx, amm_key) = sole_lp_fixture();
+    let legacy = Rules::from_enabled(
+        rules()
+            .iter()
+            .copied()
+            .filter(|id| *id != feature_id("fixAMMv1_1")),
+    );
+    assert_eq!(
+        apply(&mut ledger, &tx, &legacy),
+        TransactionResult::TesSuccess
+    );
+    assert_eq!(
+        entry(&ledger, &amm_key)["LPTokenBalance"]["value"],
+        "0.00000000000001"
+    );
+}
+
+#[test]
+fn sole_lp_withdrawal_uses_strict_relative_distance() {
+    let (ledger, tx, amm_key) = sole_lp_fixture();
+    let amm = entry(&ledger, &amm_key);
+    let pool = super::AmmContext::read(&amm).unwrap();
+    let holder = decode_account_id(tx["Account"].as_str().unwrap()).unwrap();
+    let lp_key = super::lp_line_key(&holder, &pool).unwrap();
+    let mut line = entry(&ledger, &lp_key);
+
+    for (total, held, expected) in [
+        ("1000", "999.1", TransactionResult::TesSuccess),
+        ("999.1", "1000", TransactionResult::TesSuccess),
+        ("1000", "999", TransactionResult::TecAmmInvalidTokens),
+        ("999", "1000", TransactionResult::TecAmmInvalidTokens),
+        ("1000", "998", TransactionResult::TecAmmInvalidTokens),
+    ] {
+        let mut ledger = ledger.clone();
+        let mut amm = amm.clone();
+        amm["LPTokenBalance"]["value"] = json!(total);
+        line["Balance"]["value"] = json!(held);
+        put(&mut ledger, amm_key, &amm);
+        put(&mut ledger, lp_key, &line);
+
+        assert_eq!(
+            apply(&mut ledger, &tx, &rules()),
+            expected,
+            "{held}/{total}"
+        );
+        if expected == TransactionResult::TesSuccess {
+            assert!(!ledger.has_state(&amm_key));
+        } else {
+            assert_eq!(entry(&ledger, &amm_key), amm);
+            assert_eq!(entry(&ledger, &lp_key), line);
+        }
+    }
+}
+
+#[test]
+fn sole_lp_partial_withdrawal_prices_against_reconciled_balance() {
+    use rxrpl_protocol::flags::amm_withdraw::TF_LP_TOKEN;
+
+    let (mut ledger, mut tx, amm_key) = sole_lp_fixture();
+    let mut amm = entry(&ledger, &amm_key);
+    let pool = super::AmmContext::read(&amm).unwrap();
+    let holder = decode_account_id(tx["Account"].as_str().unwrap()).unwrap();
+    let lp_key = super::lp_line_key(&holder, &pool).unwrap();
+    let mut line = entry(&ledger, &lp_key);
+    amm["LPTokenBalance"]["value"] = json!("1000");
+    line["Balance"]["value"] = json!("999.1");
+    put(&mut ledger, amm_key, &amm);
+    put(&mut ledger, lp_key, &line);
+
+    tx["Flags"] = json!(TF_LP_TOKEN);
+    tx["LPTokenIn"] = amm["LPTokenBalance"].clone();
+    tx["LPTokenIn"]["value"] = json!("100");
+    let result = TxEngine::new_without_sig_check(registry())
+        .apply(&tx, &mut ledger, &rules(), &FEES)
+        .unwrap();
+    assert_eq!(result, TransactionResult::TesSuccess);
+    assert_eq!(entry(&ledger, &amm_key)["LPTokenBalance"]["value"], "899.1");
+}
+
+#[test]
+fn second_lp_line_on_later_page_prevents_reconciliation_even_at_zero_balance() {
+    let (mut ledger, tx, amm_key) = sole_lp_fixture();
+    let other_key = seed_other_lp(&mut ledger, &tx, "0");
+    let amm = entry(&ledger, &amm_key);
+    let owner = decode_account_id(amm["Account"].as_str().unwrap()).unwrap();
+    let root = keylet::owner_dir(&owner);
+    let mut directory = entry(&ledger, &root);
+    directory["Indexes"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|key| key != &other_key.to_string());
+    directory["IndexNext"] = json!("0000000000000001");
+    directory["IndexPrevious"] = json!("0000000000000001");
+    let mut next = directory.clone();
+    next.as_object_mut().unwrap().remove("IndexNext");
+    next.as_object_mut().unwrap().remove("IndexPrevious");
+    next["Indexes"] = json!([other_key.to_string()]);
+    put(&mut ledger, root, &directory);
+    put(&mut ledger, keylet::dir_node(&root, 1), &next);
+    let mut other_line = entry(&ledger, &other_key);
+    let owner_hint = if other_line["LowLimit"]["issuer"] == amm["Account"] {
+        "LowNode"
+    } else {
+        "HighNode"
+    };
+    other_line[owner_hint] = json!("0000000000000001");
+    put(&mut ledger, other_key, &other_line);
+
+    assert_eq!(
+        apply(&mut ledger, &tx, &rules()),
+        TransactionResult::TesSuccess
+    );
+    assert_eq!(
+        entry(&ledger, &amm_key)["LPTokenBalance"]["value"],
+        "0.00000000000001"
+    );
+    assert_eq!(entry(&ledger, &other_key), other_line);
+}
+
+#[test]
+fn withdrawal_rejects_missing_amm_directory_page() {
+    let (mut ledger, tx, amm_key) = sole_lp_fixture();
+    let amm = entry(&ledger, &amm_key);
+    let owner = decode_account_id(amm["Account"].as_str().unwrap()).unwrap();
+    let root = keylet::owner_dir(&owner);
+    let mut directory = entry(&ledger, &root);
+    directory["IndexNext"] = json!("0000000000000001");
+    put(&mut ledger, root, &directory);
+
+    assert_eq!(
+        apply(&mut ledger, &tx, &rules()),
+        TransactionResult::TecInternalError
+    );
+    assert_eq!(entry(&ledger, &amm_key), amm);
 }
 
 fn xpm_fixture() -> Value {

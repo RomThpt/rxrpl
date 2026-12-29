@@ -46,6 +46,9 @@ fn setup(seq: u32) -> (Ledger, Value) {
         }
         put(&mut ledger, key, &sle);
     }
+    if matches!(seq, 105510269 | 105510525) {
+        super::amm_withdraw::replay_tests::seed_other_lp(&mut ledger, &fixture["tx"], "1");
+    }
     (ledger, fixture)
 }
 
