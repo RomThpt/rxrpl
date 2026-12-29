@@ -721,6 +721,13 @@ fn replay_ledger_json(r: &rxrpl_node::replay_worker::LedgerReport, compact: bool
         Some(Err(error)) => line["resync_error"] = Value::from(error.as_str()),
         None => {}
     }
+    if let Some(diff) = &r.state_diff {
+        line["state_diff"] = serde_json::json!(diff.entries);
+        line["state_diff_complete"] = Value::Bool(diff.complete);
+        if diff.truncated {
+            line["state_diff_truncated"] = Value::Bool(true);
+        }
+    }
     line
 }
 
@@ -742,7 +749,9 @@ fn cmd_config_validate(path: Option<&PathBuf>) -> Result<(), Box<dyn std::error:
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rxrpl_node::replay_worker::{LedgerReport, TxReport};
+    use rxrpl_node::replay_worker::{
+        LedgerReport, StateDiff, StateDiffEntry, StateDiffStatus, TxReport,
+    };
 
     fn report() -> LedgerReport {
         LedgerReport {
@@ -768,6 +777,7 @@ mod tests {
                 meta_blob: vec![0xAB, 0xCD],
             }],
             resync: None,
+            state_diff: None,
         }
     }
 
@@ -872,17 +882,46 @@ mod tests {
         let legacy = replay_ledger_json(&divergent, true);
         assert!(legacy.get("resynced").is_none());
         assert!(legacy.get("resync_error").is_none());
+        assert!(legacy.get("state_diff").is_none());
         assert_eq!(legacy["txs"][0]["meta"], "ABCD");
 
         divergent.resync = Some(Ok(()));
+        divergent.state_diff = Some(StateDiff {
+            entries: vec![StateDiffEntry {
+                key: rxrpl::Hash256::ZERO,
+                ledger_entry_type: Some(Value::from("DirectoryNode")),
+                status: StateDiffStatus::Missing,
+                our_sle: None,
+                mainnet_sle: Some("110064".into()),
+            }],
+            complete: false,
+            truncated: true,
+        });
         let mut repaired = replay_ledger_json(&divergent, true);
+        let fields = repaired.as_object_mut().unwrap();
+        assert_eq!(fields.remove("resynced"), Some(Value::Bool(true)));
         assert_eq!(
-            repaired.as_object_mut().unwrap().remove("resynced"),
+            fields.remove("state_diff_complete"),
+            Some(Value::Bool(false))
+        );
+        assert_eq!(
+            fields.remove("state_diff_truncated"),
             Some(Value::Bool(true))
+        );
+        assert_eq!(
+            fields.remove("state_diff"),
+            Some(serde_json::json!([{
+                "key": rxrpl::Hash256::ZERO.to_string(),
+                "ledger_entry_type": "DirectoryNode",
+                "status": "missing",
+                "our_sle": null,
+                "mainnet_sle": "110064",
+            }]))
         );
         assert_eq!(repaired, legacy);
 
         divergent.resync = Some(Err("missing key".into()));
+        divergent.state_diff = None;
         let mut failed = replay_ledger_json(&divergent, true);
         assert_eq!(
             failed.as_object_mut().unwrap().remove("resync_error"),
