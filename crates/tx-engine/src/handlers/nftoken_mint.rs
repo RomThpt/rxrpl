@@ -104,6 +104,16 @@ impl Transactor for NFTokenMintTransactor {
     fn preclaim(&self, ctx: &PreclaimContext<'_>) -> Result<(), TransactionResult> {
         let account_str = helpers::get_account(ctx.tx)?;
         helpers::read_account_by_address(ctx.view, account_str)?;
+        if let Some(issuer) = helpers::get_str_field(ctx.tx, "Issuer") {
+            let (_, root) =
+                helpers::read_account_by_address(ctx.view, issuer).map_err(|err| match err {
+                    TransactionResult::TerNoAccount => TransactionResult::TecNoIssuer,
+                    other => other,
+                })?;
+            if helpers::get_str_field(&root, "NFTokenMinter") != Some(account_str) {
+                return Err(TransactionResult::TecNoPermission);
+            }
+        }
         Ok(())
     }
 
@@ -328,6 +338,43 @@ mod tests {
             .put_state(key, serde_json::to_vec(&account).unwrap())
             .unwrap();
         ledger
+    }
+
+    #[test]
+    fn delegated_mint_requires_the_issuers_current_minter() {
+        let issuer = "rPT1Sjq2YGrBMTttX4GZHjKu9dyfzbpAYe";
+        let key = keylet::account(&decode_account_id(issuer).unwrap());
+        let rules = Rules::new();
+        let mut ledger = setup_ledger();
+        let check = |ledger: &Ledger, tx: Value| {
+            NFTokenMintTransactor.preclaim(&PreclaimContext {
+                tx: &tx,
+                view: &LedgerView::new(ledger),
+                rules: &rules,
+            })
+        };
+        assert_eq!(check(&ledger, json!({"Account": MINTER})), Ok(()));
+        let tx = json!({"Account": MINTER, "Issuer": issuer});
+        assert_eq!(
+            check(&ledger, tx.clone()),
+            Err(TransactionResult::TecNoIssuer)
+        );
+
+        for minter in [None, Some(issuer), Some(MINTER)] {
+            let mut root = json!({"LedgerEntryType": "AccountRoot", "Account": issuer});
+            if let Some(address) = minter {
+                root["NFTokenMinter"] = json!(address);
+            }
+            ledger
+                .put_state(key, serde_json::to_vec(&root).unwrap())
+                .unwrap();
+            let expected = if minter == Some(MINTER) {
+                Ok(())
+            } else {
+                Err(TransactionResult::TecNoPermission)
+            };
+            assert_eq!(check(&ledger, tx.clone()), expected);
+        }
     }
 
     #[test]
