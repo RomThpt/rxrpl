@@ -444,7 +444,8 @@ mod tests {
             reserve_base: 1_000_000,
             reserve_increment: 200_000,
         };
-        let result = engine.apply(tx, &mut ledger, &Rules::new(), &fees).unwrap();
+        let rules = Rules::from_enabled([rxrpl_amendment::feature_id("NonFungibleTokensV1_1")]);
+        let result = engine.apply(tx, &mut ledger, &rules, &fees).unwrap();
         assert_eq!(result, TransactionResult::TecNoDst);
         assert_eq!(result.code(), oracle["TransactionResult"]);
 
