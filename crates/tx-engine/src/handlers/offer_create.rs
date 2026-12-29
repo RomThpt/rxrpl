@@ -15,6 +15,10 @@ mod offer_483_tests;
 mod offer_496_tests;
 
 #[cfg(test)]
+#[path = "offer_504_tests.rs"]
+mod offer_504_tests;
+
+#[cfg(test)]
 #[path = "offer_bridge_amm_tests.rs"]
 mod offer_bridge_amm_tests;
 
@@ -2331,29 +2335,13 @@ fn cross_offers(
             })
             .is_some_and(|quality| quality <= threshold);
 
-    // A direct AMM with no resting offers is itself a candidate strand.
-    // Rank it with the XRP bridge, then price the surviving strands using
-    // the fee rules for their active AMM mode.
+    // BookStep ranks the direct AMM's Fibonacci offer against the direct
+    // book tip, then Flow ranks that strand against the XRP bridge. A
+    // crossable CLOB tip does not give the bridge precedence over the AMM.
     if direct_active
         && let (Some(bridge_strand), Some(direct_strand)) = (bridge.as_ref(), direct)
         && direct_strand.terminal_has_amm()
-        && (!direct_strand.hops[0].has_clob
-            || (!passive
-                && ((transfer_rate_value(ctx, &in_leg.issuer) == 1_000_000_000
-                    && book_tip_quality(ctx, &direct_strand.hops[0].inverse_book)
-                        .is_none_or(|q| reject_quality(q, clob_threshold)))
-                    || (transfer_rate_value(ctx, &in_leg.issuer) > 1_000_000_000
-                        && first_fib_offer_beats_clob(ctx, &direct_strand)))
-                && offer_crossing_strand_reaches_limit_with_amm_mode(
-                    ctx, taker, taker_gets, taker_pays, threshold, true,
-                )
-                && matches!(
-                    (
-                        offer_crossing_initial_bound(ctx, &direct_strand),
-                        offer_crossing_initial_bound(ctx, bridge_strand),
-                    ),
-                    (Some(direct), Some(bridge)) if num_le(&direct, &bridge)
-                )))
+        && (!direct_strand.hops[0].has_clob || first_fib_offer_beats_clob(ctx, &direct_strand))
     {
         let demand = if is_sell {
             leg_to_number(&unbounded_leg(&out_leg))
@@ -4498,8 +4486,9 @@ fn cross_book_hop(
         force_full_input_budget,
         source_input_rate,
         source_funds_limited,
+        None,
         false,
-        false,
+        None,
         None,
         None,
         false,
@@ -4533,8 +4522,9 @@ fn cross_book_hop_direct_tail(
         false,
         1_000_000_000,
         false,
+        None,
         false,
-        false,
+        None,
         None,
         None,
         true,
@@ -4591,10 +4581,11 @@ fn collect_direct_reverse_quote_reaps(
         /*force_full_input_budget=*/ false,
         source_input_rate,
         /*source_funds_limited=*/ false,
-        /*allow_self_cross_reaps=*/ true,
+        /*direct_offer_limit=*/ Some(u64::MAX),
         /*take_self_offers=*/ false,
         /*took_self_offer=*/ None,
         Some(&mut reaps),
+        None,
         /*reverse_direct_tail=*/ false,
         /*preserve_source_residual=*/ false,
         /*direct_payment_demand=*/ false,
@@ -4646,10 +4637,11 @@ fn cross_book_hop_with_reaps(
     force_full_input_budget: bool,
     source_input_rate: u32,
     source_funds_limited: bool,
-    allow_self_cross_reaps: bool,
+    direct_offer_limit: Option<u64>,
     take_self_offers: bool,
     mut took_self_offer_out: Option<&mut bool>,
     mut permanent_reaps: Option<&mut Vec<PermanentOffer>>,
+    mut source_debits: Option<&mut Vec<Number>>,
     reverse_direct_tail: bool,
     preserve_source_residual: bool,
     direct_payment_demand: bool,
@@ -4729,8 +4721,7 @@ fn cross_book_hop_with_reaps(
     // the callback. Keep this behavior isolated from ordinary forward walks.
     let reap_scan_enabled =
         single_band && lq_stop.is_none() && !allow_amm && permanent_reaps.is_some();
-    let offer_crossing_quote = allow_self_cross_reaps
-        && ctx.tx.get("TransactionType").and_then(Value::as_str) == Some("OfferCreate");
+    let offer_crossing_quote = direct_offer_limit.is_some();
     let mut scan_after_exact_fill = false;
     let book_prefix = inverse_book.as_bytes()[0..24].to_vec();
     let mut probe = book_dir_with_quality(&inverse_book, 0);
@@ -4889,7 +4880,7 @@ fn cross_book_hop_with_reaps(
             // outside this collapsed primitive. During the post-fill cleanup
             // scan, stop at that funded sentinel instead of skipping through
             // it and collecting unrelated offers behind it.
-            if self_offer && !allow_self_cross_reaps && !take_self_offers {
+            if self_offer && !offer_crossing_quote && !take_self_offers {
                 if scan_after_exact_fill || scan_invalid_next_band {
                     break 'walk;
                 }
@@ -4945,7 +4936,9 @@ fn cross_book_hop_with_reaps(
             // next funded offer's quality. A funded self offer in a worse band
             // is therefore a stop sentinel; at the consumed quality, offer
             // crossing removes it permanently and continues advancing.
-            if scan_invalid_next_band {
+            if scan_invalid_next_band
+                || direct_offer_limit.is_some_and(|limit| reject_quality(dir_quality, limit))
+            {
                 break 'walk;
             }
             if self_offer && offer_crossing_quote {
@@ -5322,6 +5315,14 @@ fn cross_book_hop_with_reaps(
 
             let step_in =
                 gross_book_payment_input(&order_in, &remaining_in, source_input_rate, budget_binds);
+            if let Some(debits) = source_debits.as_deref_mut() {
+                let rate = if &owner == taker || owner == order_in.issuer {
+                    parity_rate()
+                } else {
+                    transfer_rate(ctx, &order_in.issuer)
+                };
+                debits.push(Number::from_iou(&grossed(&order_in.iou, &rate)));
+            }
             if source_input_rate == 1_000_000_000 {
                 let send_max_binds = direct_payment_demand && budget_binds && !source_funds_limited;
                 pay_in(
@@ -5680,9 +5681,8 @@ fn scale_funds_limited_input(offer_in: &Leg, available: &Leg, offer_out: &Leg) -
     leg_from_magnitude(&scaled, offer_in)
 }
 
-/// The XRP bridge's first book must exhaust a maker whose funded XRP is one
-/// drop above the output bought by proportional pricing of its drifted fields.
-/// Its fixed directory quality supplies the exact funded cap (105502181/TX36).
+/// BookStep caps an underfunded offer with limitOut(roundUp=false). For
+/// the first XRP bridge book, price those drops at the directory quality.
 fn bridge_funded_xrp_input(
     offer_in: &Leg,
     available: &Leg,
@@ -5690,14 +5690,10 @@ fn bridge_funded_xrp_input(
     rate: &IOUAmount,
     bridge_first_hop: bool,
 ) -> Leg {
-    let scaled = scale_funds_limited_input(offer_in, available, offer_out);
     if bridge_first_hop && available.is_xrp && !offer_in.is_xrp {
-        let repriced_out = out_for_in(&scaled, rate, offer_out);
-        if repriced_out.drops.checked_add(1) == Some(available.drops) {
-            return in_for_out(available, rate, offer_in);
-        }
+        return in_for_out_round(available, rate, offer_in, false);
     }
-    scaled
+    scale_funds_limited_input(offer_in, available, offer_out)
 }
 
 fn zero_cost_funded_xrp_offer(
@@ -7297,7 +7293,12 @@ fn apply_amm_move(
             PayInOptions {
                 skip_taker_debit: skip_input_debit,
                 allow_dust_drain: true,
-                gross_override: None,
+                gross_override: (ctx.tx["TransactionType"] == "OfferCreate").then(|| {
+                    gross_book_input_with_guard_digits(
+                        &amount.iou,
+                        transfer_rate_value(ctx, &amount.issuer),
+                    )
+                }),
             },
         )?;
     }
@@ -8812,6 +8813,7 @@ fn strand_quality_ub(
 /// Initial `ActiveStrands::activateNext` bound for an OfferCreate bridge.
 /// At this point Flow still has both the direct and bridge strands, so AMM
 /// quotes are Fibonacci chunks and offer crossing waives book transfer fees.
+#[cfg(test)]
 fn offer_crossing_initial_bound(ctx: &ApplyContext<'_>, strand: &FlowStrand) -> Option<Number> {
     let quality = offer_crossing_strand_quality(ctx, strand, &AmmContext::new(true), None)?;
     from_rate(quality).ok().map(|rate| Number::from_iou(&rate))
@@ -8871,26 +8873,8 @@ fn first_fib_offer_beats_clob(ctx: &ApplyContext<'_>, strand: &FlowStrand) -> bo
     let Some(clob) = book_tip_quality(ctx, &hop.inverse_book) else {
         return false;
     };
-    let (Some(liquidity), Some(pool)) = (&hop.liquidity, &hop.amm_pool) else {
-        return false;
-    };
-    let pool_in = pool_balance_number(
-        ctx,
-        pool,
-        hop.in_leg.is_xrp,
-        &hop.in_leg.currency,
-        &hop.in_leg.issuer,
-    );
-    let pool_out = pool_balance_number(
-        ctx,
-        pool,
-        hop.out_leg.is_xrp,
-        &hop.out_leg.currency,
-        &hop.out_leg.issuer,
-    );
-    liquidity
-        .get_offer(&pool_in, &pool_out, Some(clob), &AmmContext::new(true))
-        .is_some_and(|offer| rxrpl_amount::is_better_quality(offer.quality, clob))
+    offer_crossing_strand_quality(ctx, strand, &AmmContext::new(true), None)
+        .is_some_and(|quality| rxrpl_amount::is_better_quality(quality, clob))
 }
 
 /// Whether the default OfferCreate strand survives Flow's quality-upper-bound
@@ -8999,11 +8983,15 @@ fn sum_smallest_to_largest(v: &[Number]) -> Number {
 /// StrandFlow's saved input and output amounts retain their asset's precision
 /// after every addition, including when Number uses a wider mantissa.
 fn sum_flow_amounts(ctx: &ApplyContext<'_>, amounts: &[Number], native: bool) -> Number {
+    let _scale = crate::amm_helpers::amm_number_scale_guard(ctx.rules);
+    sum_step_amounts(amounts, native)
+}
+
+fn sum_step_amounts(amounts: &[Number], native: bool) -> Number {
     if native {
         return Number::from_int(amounts.iter().map(Number::to_i64).sum());
     }
 
-    let _scale = crate::amm_helpers::amm_number_scale_guard(ctx.rules);
     let mut amounts: Vec<_> = amounts.iter().map(Number::to_iou).collect();
     amounts.sort_unstable();
     amounts.into_iter().fold(Number::ZERO, |sum, amount| {
@@ -9013,7 +9001,7 @@ fn sum_flow_amounts(ctx: &ApplyContext<'_>, amounts: &[Number], native: bool) ->
 
 fn aggregate_output_remainder(requested: &Leg, outputs: &[Number]) -> (Leg, Number) {
     let requested_num = leg_to_number(requested);
-    let delivered = sum_smallest_to_largest(outputs);
+    let delivered = sum_step_amounts(outputs, requested.is_xrp);
     if num_ge(&delivered, &requested_num) {
         return (leg_sub(requested, requested), Number::ZERO);
     }
@@ -9130,6 +9118,7 @@ fn price_clob_band_reverse(
     bridge_first_xrp: bool,
     span_quality_pages: bool,
     take_self_offers: bool,
+    direct_offer_limit: Option<u64>,
 ) -> Option<(Number, Number)> {
     let demand_leg = number_to_leg(demanded, &hop.out_leg);
     let single_band = !(bridge_first_xrp && span_quality_pages);
@@ -9160,10 +9149,11 @@ fn price_clob_band_reverse(
             /*force_full_input_budget=*/ bridge_first_xrp || first_xrp_input_limited,
             /*source_input_rate=*/ 1_000_000_000,
             /*source_funds_limited=*/ false,
-            /*allow_self_cross_reaps=*/ false,
+            direct_offer_limit,
             take_self_offers,
             None,
             Some(permanent_reaps),
+            None,
             false,
             false,
             /*direct_payment_demand=*/
@@ -9202,10 +9192,11 @@ fn price_clob_band_reverse(
         /*force_full_input_budget=*/ bridge_first_xrp || first_xrp_input_limited,
         /*source_input_rate=*/ 1_000_000_000,
         /*source_funds_limited=*/ false,
-        /*allow_self_cross_reaps=*/ false,
+        direct_offer_limit,
         take_self_offers,
         None,
         Some(permanent_reaps),
+        None,
         false,
         false,
         /*direct_payment_demand=*/
@@ -9516,6 +9507,7 @@ fn execute_strand_pass(
     }
     let single_book_payment = n == 1 && !offer_create_bridge;
     let take_self_offers = offer_create_bridge || single_book_payment;
+    let direct_offer_limit = limit_quality.filter(|_| offer_create_bridge && n == 1);
     let requested_out = *remaining_out;
     let remaining_out = limit_quality
         .filter(|_| !amm_ctx.multi_path())
@@ -9648,6 +9640,7 @@ fn execute_strand_pass(
                 bridge_first_xrp,
                 false,
                 take_self_offers,
+                direct_offer_limit,
             )?;
             // The first XRP book is reverse-priced without SendMax. Only when
             // that quote exceeds the source budget must BookStep rerun it with
@@ -9675,6 +9668,7 @@ fn execute_strand_pass(
                     bridge_first_xrp,
                     false,
                     offer_create_bridge,
+                    None,
                 )?;
                 first_xrp_budgeted_quote = true;
             }
@@ -9700,6 +9694,7 @@ fn execute_strand_pass(
                     bridge_first_xrp,
                     true,
                     offer_create_bridge,
+                    None,
                 )
                 && num_gt(&expanded.1, &quote.1)
             {
@@ -9737,7 +9732,24 @@ fn execute_strand_pass(
     // `ins[0]` is the net amount received by the book/pool.
     let source = &strand.hops[0].in_leg;
     let source_rate = flow_book_input_rate(ctx, source, dest);
-    let required_source = flow_gross_input(&ins[0], source_rate);
+    // BookStep applies the AMM's input transfer rate with IOUAmount::mulRatio.
+    // Use the same gross input for SendMax accounting and source settlement.
+    let amm_input_rate =
+        (offer_create_bridge && !source.is_xrp && kinds[0] == HopKindR::Amm).then(|| {
+            if source.issuer == *dest {
+                1_000_000_000
+            } else {
+                transfer_rate_value(ctx, &source.issuer)
+            }
+        });
+    let gross_source = |input: &Number| {
+        if let Some(rate) = amm_input_rate {
+            Number::from_iou(&gross_book_input_with_guard_digits(&input.to_iou(), rate))
+        } else {
+            flow_gross_input(input, source_rate)
+        }
+    };
+    let required_source = gross_source(&ins[0]);
     let source_capped = num_gt(&required_source, remaining_in);
     let source_available = if source_capped {
         // BookStep::limitStepIn divides the gross limit using IOUAmount::mulRatio.
@@ -9759,9 +9771,17 @@ fn execute_strand_pass(
     }
     let first_xrp_source_budget_binds =
         first_xrp_budgeted_quote && limiting == 0 && num_ge(&ins[0], remaining_in);
+    // The source DirectStep redeems the sum of the first BookStep's inputs.
+    // Debiting each maker fill separately rounds the source line too early.
+    let settle_bridge_source = offer_create_bridge
+        && n > 1
+        && kinds[0] == HopKindR::Clob
+        && !source.is_xrp
+        && source.issuer != *taker;
 
     // --- FORWARD PASS: apply, threading the intermediate so it conserves. ---
     let mut source_in = ins[0];
+    let mut source_debits = Vec::new();
     let mut carry = Number::ZERO;
     let mut took_self_offer = false;
     for h in 0..n {
@@ -9876,12 +9896,13 @@ fn execute_strand_pass(
                         number_to_leg(remaining_in, &hop.in_leg),
                     )
                 } else if h <= limiting {
-                    let budget = if is_first {
-                        number_to_leg(&ins[0], &hop.in_leg)
-                    } else {
-                        unbounded_leg(&hop.in_leg)
-                    };
-                    (number_to_leg(&outs[h], &hop.out_leg), budget)
+                    // StrandFlow keeps the output-limited BookStep's reverse
+                    // result. Using its rounded total input as a budget for
+                    // individual offers can make that same output unaffordable.
+                    (
+                        number_to_leg(&outs[h], &hop.out_leg),
+                        unbounded_leg(&hop.in_leg),
+                    )
                 } else {
                     (
                         unbounded_leg(&hop.out_leg),
@@ -9895,7 +9916,7 @@ fn execute_strand_pass(
                     dest,
                     &demand_leg,
                     &budget_leg,
-                    /*skip_input_debit=*/ !is_first,
+                    /*skip_input_debit=*/ !is_first || settle_bridge_source,
                     /*skip_output_credit=*/ !is_last,
                     /*single_band=*/ single_band,
                     /*allow_amm=*/ false,
@@ -9927,10 +9948,12 @@ fn execute_strand_pass(
                         ),
                     /*source_input_rate=*/ 1_000_000_000,
                     /*source_funds_limited=*/ false,
-                    /*allow_self_cross_reaps=*/ false,
+                    direct_offer_limit,
                     /*take_self_offers=*/ take_self_offers,
                     /*took_self_offer=*/ Some(&mut took_self_offer),
                     /*permanent_reaps=*/ None,
+                    /*source_debits=*/
+                    (is_first && settle_bridge_source).then_some(&mut source_debits),
                     /*reverse_direct_tail=*/ false,
                     // The source DirectStep retains its Number residual when
                     // a charged source finishes an AMM + CLOB crossing. A
@@ -9977,8 +10000,29 @@ fn execute_strand_pass(
         // Converting the rounded net book input back to gross can change it.
         *remaining_in
     } else {
-        flow_gross_input(&source_in, source_rate)
+        gross_source(&source_in)
     };
+    if !source_debits.is_empty() {
+        let debit = sum_flow_amounts(ctx, &source_debits, false).to_iou();
+        let before = credit_line(
+            ctx,
+            taker,
+            &source.issuer,
+            &source.currency,
+            &debit.negate(),
+            ctx.rules.enabled(&feature_id("fixUniversalNumber")),
+        )
+        .ok()?;
+        crate::handlers::trust_set::maybe_release_trust_line_reserve(
+            ctx,
+            taker,
+            taker_acct,
+            &source.issuer,
+            &source.currency,
+            before,
+        )
+        .ok()?;
+    }
     let quality_adjusted = strand_quality_cap_reached(&requested_out, &remaining_out, &carry);
     Some(StrandPass {
         in_amt: source_in,
@@ -10723,38 +10767,33 @@ fn pay_out(
     // a zero-limit trust line on demand when this is the first delivery of the
     // IOU. Without it the first maker debit is rolled back as tecPATH_DRY and
     // an IOC offer can be deferred until the book has already been consumed.
-    if recipient != &amount.issuer {
-        let tl_key = keylet::trust_line(recipient, &amount.issuer, &amount.currency);
-        if ctx.view.read(&tl_key).is_none() {
-            if recipient == taker {
-                create_iou_trust_line(
-                    ctx,
-                    recipient,
-                    taker_acct,
-                    &amount.issuer,
-                    &amount.currency,
-                )?;
-            } else {
-                let recipient_key = keylet::account(recipient);
-                let bytes = ctx
-                    .view
-                    .read(&recipient_key)
-                    .ok_or(TransactionResult::TefInternal)?;
-                let mut recipient_acct: Value =
-                    serde_json::from_slice(&bytes).map_err(|_| TransactionResult::TefInternal)?;
-                create_iou_trust_line(
-                    ctx,
-                    recipient,
-                    &mut recipient_acct,
-                    &amount.issuer,
-                    &amount.currency,
-                )?;
-                let bytes = serde_json::to_vec(&recipient_acct)
-                    .map_err(|_| TransactionResult::TefInternal)?;
-                ctx.view
-                    .update(recipient_key, bytes)
-                    .map_err(|_| TransactionResult::TefInternal)?;
-            }
+    if recipient == &amount.issuer {
+        return Ok(());
+    }
+    let tl_key = keylet::trust_line(recipient, &amount.issuer, &amount.currency);
+    if ctx.view.read(&tl_key).is_none() {
+        if recipient == taker {
+            create_iou_trust_line(ctx, recipient, taker_acct, &amount.issuer, &amount.currency)?;
+        } else {
+            let recipient_key = keylet::account(recipient);
+            let bytes = ctx
+                .view
+                .read(&recipient_key)
+                .ok_or(TransactionResult::TefInternal)?;
+            let mut recipient_acct: Value =
+                serde_json::from_slice(&bytes).map_err(|_| TransactionResult::TefInternal)?;
+            create_iou_trust_line(
+                ctx,
+                recipient,
+                &mut recipient_acct,
+                &amount.issuer,
+                &amount.currency,
+            )?;
+            let bytes =
+                serde_json::to_vec(&recipient_acct).map_err(|_| TransactionResult::TefInternal)?;
+            ctx.view
+                .update(recipient_key, bytes)
+                .map_err(|_| TransactionResult::TefInternal)?;
         }
     }
     credit_line(
@@ -13659,8 +13698,10 @@ mod taker_crossing_tests {
         assert_eq!(out_for_in(&proportional, &rate, &offer_out).drops, 713_586);
 
         let quoted = bridge_funded_xrp_input(&offer_in, &funded, &offer_out, &rate, true);
-        assert_eq!(quoted.iou.to_decimal_string(), "43.94827731577981");
-        assert_eq!(out_for_in(&quoted, &rate, &offer_out).drops, 713_587);
+        assert_eq!(quoted.iou.to_decimal_string(), "43.9482773157798");
+        // The reverse pass locks the funded XRP cap. The rounded IOU input
+        // cannot be used to calculate that output a second time.
+        assert_eq!(out_for_in(&quoted, &rate, &offer_out).drops, 713_586);
         assert_eq!(
             leftover_leg(&offer_in, &quoted, true)
                 .iou
@@ -17119,6 +17160,7 @@ mod taker_bridge_integration {
             false,
             false,
             false,
+            None,
         )
         .unwrap();
 
@@ -17323,6 +17365,7 @@ mod taker_bridge_integration {
             true,
             false,
             false,
+            None,
         )
         .unwrap();
         assert_eq!(ordinary_quote.1.to_xrp_drops(), 1);
@@ -17351,6 +17394,7 @@ mod taker_bridge_integration {
             true,
             true,
             false,
+            None,
         )
         .unwrap();
         assert_eq!(quoted.1.to_xrp_drops(), 2_702_825);
@@ -17480,6 +17524,7 @@ mod taker_bridge_integration {
             false,
             false,
             false,
+            None,
         )
         .unwrap();
         assert_eq!(quoted.0.to_xrp_drops(), 10_000_000);
@@ -20873,10 +20918,11 @@ mod flow_cross_own_unfunded {
                 false,
                 1_000_000_000,
                 false,
-                false,
+                None,
                 false,
                 None,
                 Some(&mut payment_reaps),
+                None,
                 false,
                 false,
                 false,
