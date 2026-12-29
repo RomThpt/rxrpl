@@ -175,14 +175,21 @@ impl Transactor for NFTokenBurnTransactor {
             if nft_flags & LSF_BURNABLE == 0 {
                 return Err(TransactionResult::TecNoPermission);
             }
-            // Only the original issuer (encoded in NFTokenID bytes 4..24,
-            // i.e. hex 8..48) may invoke the burnable-by-issuer path.
-            let issuer_hex_in_id = &nftoken_id[8..48];
-            let account_id_bytes = decode_account_id(account_str)
+            let issuer = issuer_from_id(nftoken_id).ok_or(TransactionResult::TemMalformed)?;
+            let caller = decode_account_id(account_str)
                 .map_err(|_| TransactionResult::TemInvalidAccountId)?;
-            let account_hex = hex::encode_upper(account_id_bytes.as_bytes());
-            if !issuer_hex_in_id.eq_ignore_ascii_case(&account_hex) {
-                return Err(TransactionResult::TecNoPermission);
+            if issuer != caller {
+                // Delegation follows the issuer's current AccountRoot, even
+                // when a different minter originally issued this token.
+                let bytes = ctx
+                    .view
+                    .read(&keylet::account(&issuer))
+                    .ok_or(TransactionResult::TecNoPermission)?;
+                let root: Value =
+                    serde_json::from_slice(&bytes).map_err(|_| TransactionResult::TefInternal)?;
+                if helpers::get_str_field(&root, "NFTokenMinter") != Some(account_str) {
+                    return Err(TransactionResult::TecNoPermission);
+                }
             }
         }
 
@@ -465,6 +472,73 @@ mod tests {
         sandbox.into_changes().apply_to_ledger(&mut ledger).unwrap();
 
         (ledger, nftoken_id)
+    }
+
+    #[test]
+    fn burn_permission_follows_current_delegation_and_token_flag() {
+        use serde_json::json;
+        const ISSUER: &str = "rPT1Sjq2YGrBMTttX4GZHjKu9dyfzbpAYe";
+        const OLD: &str = "rHifdcLXyxB5o9hWZtZV6b6gTnNqiKbgPn";
+        const NEW: &str = "rwSpVYABN1fFyuH3ZMrquiZrdNoynA3H4W";
+        let issuer = decode_account_id(ISSUER).unwrap();
+        let owner = decode_account_id(OWNER).unwrap();
+        let mut ledger = Ledger::genesis();
+        let rules = Rules::new();
+        for account in [OLD, NEW, OWNER] {
+            let root = json!({"LedgerEntryType":"AccountRoot", "Account":account});
+            ledger
+                .put_state(
+                    keylet::account(&decode_account_id(account).unwrap()),
+                    serde_json::to_vec(&root).unwrap(),
+                )
+                .unwrap();
+        }
+        for burnable in [false, true] {
+            let id = nftoken::generate_nftoken_id(
+                u16::from(burnable),
+                0,
+                &hex::encode_upper(issuer.as_bytes()),
+                0,
+                1,
+            );
+            let page =
+                json!({"LedgerEntryType":"NFTokenPage", "NFTokens":[{"NFToken":{"NFTokenID":id}}]});
+            ledger
+                .put_state(
+                    keylet::nftoken_page_max(&owner),
+                    serde_json::to_vec(&page).unwrap(),
+                )
+                .unwrap();
+            for delegate in [Some(OLD), Some(NEW), None] {
+                let mut root = json!({"LedgerEntryType":"AccountRoot", "Account":ISSUER});
+                if let Some(address) = delegate {
+                    root["NFTokenMinter"] = json!(address);
+                }
+                ledger
+                    .put_state(keylet::account(&issuer), serde_json::to_vec(&root).unwrap())
+                    .unwrap();
+                for caller in [OWNER, ISSUER, OLD, NEW] {
+                    let tx = json!({"Account":caller,"Owner":OWNER,"NFTokenID":id});
+                    let ctx = PreclaimContext {
+                        tx: &tx,
+                        view: &LedgerView::new(&ledger),
+                        rules: &rules,
+                    };
+                    let allowed = caller == OWNER
+                        || (burnable && (caller == ISSUER || delegate == Some(caller)));
+                    let expected = if allowed {
+                        Ok(())
+                    } else {
+                        Err(TransactionResult::TecNoPermission)
+                    };
+                    assert_eq!(
+                        NFTokenBurnTransactor.preclaim(&ctx),
+                        expected,
+                        "{caller} {delegate:?} {burnable}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
