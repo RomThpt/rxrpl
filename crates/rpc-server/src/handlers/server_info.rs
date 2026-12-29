@@ -91,77 +91,46 @@ pub(crate) fn format_ledger_ranges(seqs: &[u32]) -> String {
 }
 
 async fn closed_ledgers_summary(ctx: &Arc<ServerContext>) -> ClosedLedgersSummary {
-    // When a network-validated tip is published (networked mode after the
-    // first quorum), it is authoritative: `validated_ledger.seq` must reflect
-    // what the UNL has agreed on, and `complete_ledgers` is capped to that
-    // tip so peers don't ask us for locally-closed-but-unvalidated ancestors.
-    // In standalone (no slot attached) or before the first quorum is reached,
-    // fall back to the locally-closed window — that's all the truth we have.
-    let net = ctx.network_validated();
-    let (base_fee_xrp, reserve_base_xrp, reserve_inc_xrp) = ledger_fee_fields(ctx);
-    if let Some(ref closed) = ctx.closed_ledgers {
-        let closed = closed.read().await;
-        if closed.is_empty() {
-            return ClosedLedgersSummary {
-                complete_ledgers: "empty".to_string(),
-                last_seq: 1,
-                validated_ledger: None,
-            };
-        }
-        let first = closed.front().unwrap().header.sequence;
-        let mut seqs: Vec<u32> = closed.iter().map(|l| l.header.sequence).collect();
-        seqs.sort_unstable();
-        match net {
-            Some(snap) => {
-                let cap = snap.seq;
-                if cap < first {
-                    return ClosedLedgersSummary {
-                        complete_ledgers: "empty".to_string(),
-                        last_seq: 1,
-                        validated_ledger: None,
-                    };
-                }
-                seqs.retain(|s| *s <= cap);
-                let validated = serde_json::json!({
-                    "seq": snap.seq,
-                    "hash": snap.hash.to_string(),
-                    "close_time": snap.close_time,
-                    "age": ledger_age(snap.close_time),
-                    "base_fee_xrp": base_fee_xrp,
-                    "reserve_base_xrp": reserve_base_xrp,
-                    "reserve_inc_xrp": reserve_inc_xrp,
-                });
-                ClosedLedgersSummary {
-                    complete_ledgers: format_ledger_ranges(&seqs),
-                    last_seq: cap,
-                    validated_ledger: Some(validated),
-                }
-            }
-            None => {
-                let last_ledger = closed.back().unwrap();
-                let last = last_ledger.header.sequence;
-                let validated = serde_json::json!({
-                    "seq": last,
-                    "hash": last_ledger.header.hash.to_string(),
-                    "close_time": last_ledger.header.close_time,
-                    "age": ledger_age(last_ledger.header.close_time),
-                    "base_fee_xrp": base_fee_xrp,
-                    "reserve_base_xrp": reserve_base_xrp,
-                    "reserve_inc_xrp": reserve_inc_xrp,
-                });
-                ClosedLedgersSummary {
-                    complete_ledgers: format_ledger_ranges(&seqs),
-                    last_seq: last,
-                    validated_ledger: Some(validated),
-                }
-            }
-        }
-    } else {
-        ClosedLedgersSummary {
+    let closed = match &ctx.closed_ledgers {
+        Some(closed) => Some(closed.read().await),
+        None => None,
+    };
+    let tip = ctx.validated_tip(closed.as_ref().and_then(|history| history.back()));
+    let Some(tip) = tip else {
+        return ClosedLedgersSummary {
             complete_ledgers: "empty".to_string(),
             last_seq: 1,
             validated_ledger: None,
+        };
+    };
+
+    // Quorum may precede local acquisition. Report the network tip even
+    // then, but only include its sequence in the range for a matching hash.
+    let mut seqs = Vec::new();
+    if let Some(closed) = closed {
+        for ledger in closed.iter() {
+            if !ctx.uses_network_validation()
+                || ledger.header.sequence < tip.seq
+                || tip.matches(ledger)
+            {
+                seqs.push(ledger.header.sequence);
+            }
         }
+    }
+    seqs.sort_unstable();
+    let (base_fee_xrp, reserve_base_xrp, reserve_inc_xrp) = ledger_fee_fields(ctx);
+    ClosedLedgersSummary {
+        complete_ledgers: format_ledger_ranges(&seqs),
+        last_seq: tip.seq,
+        validated_ledger: Some(serde_json::json!({
+            "seq": tip.seq,
+            "hash": tip.hash.to_string(),
+            "close_time": tip.close_time,
+            "age": ledger_age(tip.close_time),
+            "base_fee_xrp": base_fee_xrp,
+            "reserve_base_xrp": reserve_base_xrp,
+            "reserve_inc_xrp": reserve_inc_xrp,
+        })),
     }
 }
 
@@ -199,6 +168,9 @@ pub async fn server_info(
         "peers": ctx.peer_count(),
         "uptime": ctx.uptime_seconds(),
     });
+    if let Some(network_id) = ctx.network_id {
+        info["network_id"] = network_id.into();
+    }
     info["amendment_blocked"] = serde_json::json!(
         ctx.amendment_blocked
             .as_ref()

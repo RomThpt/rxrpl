@@ -105,8 +105,7 @@ pub struct ServerContext {
     /// by Node when `ValidationAggregator::add_validation` returns
     /// `Some(validated)`. Drives `server_info.validated_ledger` and the
     /// `complete_ledgers` range so RPC consumers see the *network-validated*
-    /// tip, not the locally-closed one. `None` until quorum is reached at
-    /// least once.
+    /// tip. Only networked nodes attach this slot, initially with seq=0.
     network_validated: Option<Arc<std::sync::RwLock<NetworkValidatedSnapshot>>>,
     /// Shared amendment-blocked flag, set by the consensus loop when an
     /// on-ledger amendment this build does not understand activates. Surfaced
@@ -151,6 +150,12 @@ pub struct NetworkValidatedSnapshot {
     pub seq: u32,
     pub hash: Hash256,
     pub close_time: u32,
+}
+
+impl NetworkValidatedSnapshot {
+    pub(crate) fn matches(&self, ledger: &Ledger) -> bool {
+        ledger.header.sequence == self.seq && ledger.header.hash == self.hash
+    }
 }
 
 /// Snapshot of the local validator manifest exposed via the `manifest` RPC.
@@ -523,11 +528,29 @@ impl ServerContext {
         }
     }
 
+    /// A networked node must wait for quorum even when it has local closes.
+    pub(crate) fn uses_network_validation(&self) -> bool {
+        self.network_validated.is_some()
+    }
+
+    pub(crate) fn validated_tip(
+        &self,
+        local_tip: Option<&Ledger>,
+    ) -> Option<NetworkValidatedSnapshot> {
+        if self.uses_network_validation() {
+            return self.network_validated();
+        }
+        local_tip.map(|ledger| NetworkValidatedSnapshot {
+            seq: ledger.header.sequence,
+            hash: ledger.header.hash,
+            close_time: ledger.header.close_time,
+        })
+    }
+
     /// Read the highest network-quorum-validated ledger seen so far. Returns
     /// `None` when no slot is attached (standalone mode, where local close
     /// is authoritative) or when quorum has not yet been reached at least
-    /// once (seq == 0). The seq=0 sentinel matches the Default value, so
-    /// readers don't need to disambiguate a freshly-attached slot.
+    /// once (seq == 0).
     pub fn network_validated(&self) -> Option<NetworkValidatedSnapshot> {
         self.network_validated.as_ref().and_then(|slot| {
             slot.read()
