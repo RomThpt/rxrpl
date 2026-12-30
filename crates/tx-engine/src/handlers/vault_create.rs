@@ -179,8 +179,40 @@ fn is_xrp_asset(asset: &serde_json::Value) -> bool {
             && asset.get("issuer").is_none())
 }
 
+fn initial_domain(tx: &serde_json::Value) -> Result<Option<Hash256>, TransactionResult> {
+    let Some(value) = tx.get("DomainID") else {
+        return Ok(None);
+    };
+    let id = value
+        .as_str()
+        .and_then(|s| s.parse::<Hash256>().ok())
+        .ok_or(TransactionResult::TemMalformed)?;
+    if id == Hash256::ZERO || helpers::get_flags(tx) & TF_VAULT_PRIVATE == 0 {
+        return Err(TransactionResult::TemMalformed);
+    }
+    Ok(Some(id))
+}
+
+fn check_initial_domain(ctx: &PreclaimContext<'_>) -> Result<(), TransactionResult> {
+    if let Some(id) = initial_domain(ctx.tx)?
+        && !read_entry(ctx.view, &id)?
+            .is_some_and(|entry| entry["LedgerEntryType"] == "PermissionedDomain")
+    {
+        return Err(TransactionResult::TecObjectNotFound);
+    }
+    Ok(())
+}
+
 impl Transactor for VaultCreateTransactor {
     fn preflight(&self, ctx: &PreflightContext<'_>) -> Result<(), TransactionResult> {
+        if ctx.tx.get("DomainID").is_some()
+            && !ctx
+                .rules
+                .enabled(&rxrpl_amendment::feature_id("PermissionedDomains"))
+        {
+            return Err(TransactionResult::TemDisabled);
+        }
+        initial_domain(ctx.tx)?;
         // Asset is required
         let asset = ctx.tx.get("Asset").ok_or(TransactionResult::TemMalformed)?;
 
@@ -212,7 +244,7 @@ impl Transactor for VaultCreateTransactor {
         let asset = ctx.tx.get("Asset").ok_or(TransactionResult::TemMalformed)?;
         // Only IOU assets carry an explicit issuer.
         if asset.get("issuer").is_none() {
-            return Ok(());
+            return check_initial_domain(ctx);
         }
 
         let (currency, issuer) = asset_currency_issuer(asset)?;
@@ -233,7 +265,7 @@ impl Transactor for VaultCreateTransactor {
         if iou_is_frozen(Some(&issuer_root), line.as_ref(), issuer < owner) {
             return Err(TransactionResult::TecFrozen);
         }
-        Ok(())
+        check_initial_domain(ctx)
     }
 
     fn apply(&self, ctx: &mut ApplyContext<'_>) -> Result<TransactionResult, TransactionResult> {
@@ -320,6 +352,9 @@ impl Transactor for VaultCreateTransactor {
             "PreviousTxnID": ZERO_TXID,
             "PreviousTxnLgrSeq": 0,
         });
+        if let Some(domain) = initial_domain(ctx.tx)? {
+            issuance["DomainID"] = hex::encode_upper(domain.as_bytes()).into();
+        }
         if scale != 0 {
             issuance["AssetScale"] = serde_json::Value::from(scale);
         }
@@ -450,6 +485,82 @@ mod tests {
             .put_state(key, serde_json::to_vec(&account).unwrap())
             .unwrap();
         ledger
+    }
+
+    #[test]
+    fn initial_domain_requires_the_amendment_a_private_vault_and_nonzero_id() {
+        let enabled = Rules::from_enabled([rxrpl_amendment::feature_id("PermissionedDomains")]);
+        let fees = FeeSettings::default();
+        let mut tx = json!({"TransactionType":"VaultCreate","Account":OWNER, "Asset":{"currency":"XRP"},
+            "DomainID":"AB".repeat(32), "Flags": TF_VAULT_PRIVATE});
+        let check = |tx: &serde_json::Value, rules: &Rules| {
+            VaultCreateTransactor.preflight(&PreflightContext {
+                tx,
+                rules,
+                fees: &fees,
+            })
+        };
+        let disabled = Rules::new();
+        assert_eq!(check(&tx, &disabled), Err(TransactionResult::TemDisabled));
+        assert_eq!(check(&tx, &enabled), Ok(()));
+        tx["Flags"] = 0.into();
+        assert_eq!(check(&tx, &enabled), Err(TransactionResult::TemMalformed));
+        tx["Flags"] = TF_VAULT_PRIVATE.into();
+        for id in ["00".repeat(32), "bad".into()] {
+            tx["DomainID"] = id.into();
+            assert_eq!(check(&tx, &enabled), Err(TransactionResult::TemMalformed));
+        }
+    }
+
+    #[test]
+    fn initial_domain_is_checked_after_the_asset_and_written_on_the_issuance() {
+        let mut ledger = setup_accounts();
+        let owner = decode_account_id(OWNER).unwrap();
+        let key = keylet::permissioned_domain(&owner, 10);
+        let rules = Rules::from_enabled([rxrpl_amendment::feature_id("PermissionedDomains")]);
+        let fees = FeeSettings::default();
+        let mut tx = json!({"TransactionType":"VaultCreate","Account":OWNER, "Sequence":1, "Fee":"10",
+            "Flags":TF_VAULT_PRIVATE,"DomainID":hex::encode_upper(key.as_bytes()),
+            "Asset":{"currency":"USD","issuer":"rPT1Sjq2YGrBMTttX4GZHjKu9dyfzbpAYe"}});
+        let check = |tx: &serde_json::Value, ledger: &Ledger| {
+            VaultCreateTransactor.preclaim(&PreclaimContext {
+                tx,
+                rules: &rules,
+                view: &LedgerView::new(ledger),
+            })
+        };
+        assert_eq!(check(&tx, &ledger), Err(TransactionResult::TerNoAccount));
+        tx["Asset"] = json!({"currency":"XRP"});
+        assert_eq!(
+            check(&tx, &ledger),
+            Err(TransactionResult::TecObjectNotFound)
+        );
+        ledger.put_state(key,serde_json::to_vec(&json!({
+            "LedgerEntryType":"PermissionedDomain", "Owner":OWNER, "Sequence":10,
+            "AcceptedCredentials":[{"Credential":{"Issuer":OWNER,"CredentialType":"4B5943"}}]
+        })).unwrap()).unwrap();
+        assert_eq!(check(&tx, &ledger), Ok(()));
+        let view = LedgerView::new(&ledger);
+        let mut sandbox = Sandbox::new(&view);
+        assert_eq!(
+            VaultCreateTransactor.apply(&mut ApplyContext {
+                tx: &tx,
+                rules: &rules,
+                view: &mut sandbox,
+                fees: &fees
+            }),
+            Ok(TransactionResult::TesSuccess)
+        );
+        let vault = read_entry(&sandbox, &keylet::vault(&owner, 1))
+            .unwrap()
+            .unwrap();
+        assert!(vault.get("DomainID").is_none());
+        let pseudo = decode_account_id(vault["Account"].as_str().unwrap()).unwrap();
+        let issuance = read_entry(&sandbox, &keylet::mptoken_issuance(&pseudo, 1))
+            .unwrap()
+            .unwrap();
+        assert_eq!(issuance["DomainID"], tx["DomainID"]);
+        assert_ne!(helpers::get_flags(&issuance) & LSF_MPT_REQUIRE_AUTH, 0);
     }
 
     fn preclaim(ledger: &Ledger, asset: &serde_json::Value) -> Result<(), TransactionResult> {
