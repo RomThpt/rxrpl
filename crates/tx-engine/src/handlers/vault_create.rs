@@ -143,6 +143,62 @@ fn share_mptid(pseudo: &AccountId) -> String {
     hex::encode_upper(id)
 }
 
+/// Open the share holding at creation or on first deposit, using the
+/// MPTokenAuthorize reserve exemption for an account's first two objects.
+pub(super) fn ensure_share_holding(
+    ctx: &mut ApplyContext<'_>,
+    vault: &serde_json::Value,
+    issuance_key: &Hash256,
+    holder: &AccountId,
+) -> Result<Hash256, TransactionResult> {
+    use rxrpl_protocol::flags::mptoken::LSFT_MPT_AUTHORIZED;
+
+    let key = keylet::mptoken(issuance_key.as_bytes(), holder);
+    let address = helpers::get_account(ctx.tx)?;
+    let private_owner = helpers::get_flags(vault) & TF_VAULT_PRIVATE != 0
+        && helpers::get_str_field(vault, "Owner") == Some(address);
+    if ctx.view.exists(&key) {
+        if private_owner {
+            let mut holding =
+                super::escrow::read_entry(ctx.view, &key)?.ok_or(TransactionResult::TefInternal)?;
+            let flags = helpers::get_flags(&holding);
+            if flags & LSFT_MPT_AUTHORIZED == 0 {
+                holding["Flags"] = (flags | LSFT_MPT_AUTHORIZED).into();
+                super::escrow::update_entry(ctx.view, key, &holding)?;
+            }
+        }
+        return Ok(key);
+    }
+
+    let (account_key, mut account) = helpers::read_account_by_address(ctx.view, address)?;
+    let count = helpers::get_owner_count(&account);
+    let prior_balance = helpers::get_balance(&account).saturating_add(helpers::get_fee(ctx.tx));
+    if count >= 2 && prior_balance < ctx.fees.account_reserve(count + 1) {
+        return Err(TransactionResult::TecInsufficientReserve);
+    }
+    let page = crate::owner_dir::add_to_owner_dir(ctx.view, holder, &key)?;
+    let share_id =
+        helpers::get_str_field(vault, "ShareMPTID").ok_or(TransactionResult::TefInternal)?;
+    let holding = serde_json::json!({
+        "LedgerEntryType": "MPToken",
+        "Account": address,
+        "MPTokenIssuanceID": share_id,
+        "Flags": if private_owner { LSFT_MPT_AUTHORIZED } else { 0 },
+        "OwnerNode": format!("{page:016X}"),
+        "PreviousTxnID": ZERO_TXID,
+        "PreviousTxnLgrSeq": 0,
+    });
+    ctx.view
+        .insert(
+            key,
+            serde_json::to_vec(&holding).map_err(|_| TransactionResult::TefInternal)?,
+        )
+        .map_err(|_| TransactionResult::TefInternal)?;
+    helpers::adjust_owner_count(&mut account, 1);
+    super::escrow::update_entry(ctx.view, account_key, &account)?;
+    Ok(key)
+}
+
 /// Derive the vault pseudo-account: the first `i` in `0..256` whose account
 /// keylet is free, hashing `sha512Half(u16be(i) || parentHash || vaultKey)`.
 fn derive_pseudo_account(
@@ -234,13 +290,22 @@ impl Transactor for VaultCreateTransactor {
         // underlying trust line.
         let pseudo_owner_count = if is_iou { 2 } else { 1 };
 
-        // 1. Vault keylet + pseudo-account derivation.
+        // xrpld 2.6.2 charges only the vault. Newer releases also charge
+        // the pseudo-account and open the owner's share holding below.
         let vault_key = keylet::vault(&account_id, seq);
+        let vault_node = crate::owner_dir::add_to_owner_dir(ctx.view, &account_id, &vault_key)?;
+        let vault_cost = if ctx.rules.is_xrpld_2_6() { 1 } else { 2 };
+        helpers::adjust_owner_count(&mut account, vault_cost);
+        let prior_balance = helpers::get_balance(&account).saturating_add(helpers::get_fee(ctx.tx));
+        if prior_balance < ctx.fees.account_reserve(helpers::get_owner_count(&account)) {
+            return Err(TransactionResult::TecInsufficientReserve);
+        }
+
         let pseudo_id = derive_pseudo_account(ctx, &vault_key)?;
         let pseudo_str = encode_account_id(&pseudo_id);
         let vault_id_hex = hex::encode_upper(vault_key.as_bytes());
 
-        // 2. Pseudo-account root. sfSequence is SoeRequired on an AccountRoot,
+        // Pseudo-account root. sfSequence is SoeRequired on an AccountRoot,
         //    so rippled serializes it even at 0 for a freshly created pseudo.
         let pseudo_acct = serde_json::json!({
             "LedgerEntryType": "AccountRoot",
@@ -268,7 +333,7 @@ impl Transactor for VaultCreateTransactor {
             None
         };
 
-        // 4. Share MPTokenIssuance, issued by the pseudo-account (Sequence 1).
+        // Share MPTokenIssuance, issued by the pseudo-account (Sequence 1).
         let mut mpt_flags = 0u32;
         if tx_flags & TF_VAULT_SHARE_NON_TRANSFERABLE == 0 {
             mpt_flags |= LSF_MPT_CAN_ESCROW | LSF_MPT_CAN_TRADE | LSF_MPT_CAN_TRANSFER;
@@ -305,18 +370,14 @@ impl Transactor for VaultCreateTransactor {
             )
             .map_err(|_| TransactionResult::TefInternal)?;
 
-        // 5. For an IOU vault, create the pseudo-account's empty trust line to the
-        //    issuer (added to the pseudo directory after the share issuance).
+        // The IOU trust line follows the issuance in the pseudo-account's directory.
         if is_iou {
             create_empty_iou_line(ctx, &pseudo_id, &asset)?;
         }
 
         let share_id = share_mptid(&pseudo_id);
 
-        // 4. The Vault object itself (XRP Asset is the default STIssue, omitted;
-        //    AssetsTotal/AssetsAvailable/LossUnrealized default to 0, omitted).
-        //    rippled links the vault into the owner directory before the share
-        //    MPToken, so create it first.
+        // AssetsTotal, AssetsAvailable and LossUnrealized default to zero.
         let mut vault = serde_json::json!({
             "LedgerEntryType": "Vault",
             "Account": pseudo_str,
@@ -347,9 +408,6 @@ impl Transactor for VaultCreateTransactor {
         if let Some(data) = helpers::get_str_field(ctx.tx, "Data") {
             vault["Data"] = serde_json::Value::String(data.to_string());
         }
-        // Link the vault into the owner's directory and record the page as the
-        // SoeRequired sfOwnerNode.
-        let vault_node = crate::owner_dir::add_to_owner_dir(ctx.view, &account_id, &vault_key)?;
         vault["OwnerNode"] = serde_json::Value::String(format!("{vault_node:016X}"));
         ctx.view
             .insert(
@@ -358,34 +416,14 @@ impl Transactor for VaultCreateTransactor {
             )
             .map_err(|_| TransactionResult::TefInternal)?;
 
-        // 5. Owner's MPToken holding for the shares (linked after the vault).
-        let owner_mptoken_key = keylet::mptoken(issuance_key.as_bytes(), &account_id);
-        let owner_mptoken_node =
-            crate::owner_dir::add_to_owner_dir(ctx.view, &account_id, &owner_mptoken_key)?;
-        let owner_mptoken = serde_json::json!({
-            "LedgerEntryType": "MPToken",
-            "Account": account_str,
-            "MPTokenIssuanceID": share_id,
-            // Flags (SoeRequired, value 0) and OwnerNode (SoeRequired).
-            "Flags": 0,
-            "OwnerNode": format!("{owner_mptoken_node:016X}"),
-            "PreviousTxnID": ZERO_TXID,
-            "PreviousTxnLgrSeq": 0,
-        });
-        ctx.view
-            .insert(
-                owner_mptoken_key,
-                serde_json::to_vec(&owner_mptoken).map_err(|_| TransactionResult::TefInternal)?,
-            )
-            .map_err(|_| TransactionResult::TefInternal)?;
-
-        // 6. Owner account: bump sequence and OwnerCount by 3 (vault + pseudo +
-        //    the share MPToken holding).
-        helpers::adjust_owner_count(&mut account, 3);
         let acct_data = serde_json::to_vec(&account).map_err(|_| TransactionResult::TefInternal)?;
         ctx.view
             .update(acct_key, acct_data)
             .map_err(|_| TransactionResult::TefInternal)?;
+
+        if !ctx.rules.is_xrpld_2_6() {
+            ensure_share_holding(ctx, &vault, &issuance_key, &account_id)?;
+        }
 
         Ok(TransactionResult::TesSuccess)
     }
@@ -607,5 +645,206 @@ mod tests {
             fees: &fees,
         };
         assert_eq!(VaultCreateTransactor.preflight(&ctx), Ok(()));
+    }
+}
+
+#[cfg(test)]
+mod owner_reserve_tests {
+    use super::*;
+    use crate::{FeeSettings, TransactorRegistry, TxEngine};
+    use rxrpl_amendment::{Rules, feature_id};
+    use rxrpl_ledger::{Ledger, sle_codec::decode_state};
+    use rxrpl_protocol::flags::mptoken::LSFT_MPT_AUTHORIZED;
+    use serde_json::{Value, json};
+
+    const OWNER: &str = "rwhaYGnJMexktjhxAKzRwoCcQ2g6hvBDWu";
+
+    fn releases() -> [(Rules, u32); 2] {
+        let current =
+            Rules::from_enabled([feature_id("SingleAssetVault"), feature_id("MPTokensV1")]);
+        [(current.clone().with_xrpld_2_6(), 1), (current, 3)]
+    }
+
+    fn apply(ledger: &mut Ledger, rules: &Rules, mut tx: Value) -> TransactionResult {
+        let mut registry = TransactorRegistry::new();
+        crate::handlers::register_phase_d1(&mut registry);
+        tx["Account"] = json!(OWNER);
+        tx["Sequence"] = owner(ledger)["Sequence"].clone();
+        let engine = TxEngine::new_without_sig_check(registry);
+        engine
+            .apply(&tx, ledger, rules, &FeeSettings::default())
+            .unwrap()
+    }
+
+    fn entry(ledger: &Ledger, key: Hash256) -> Value {
+        decode_state(ledger.get_state(&key).unwrap()).unwrap()
+    }
+
+    fn owner(ledger: &Ledger) -> Value {
+        entry(ledger, keylet::account(&decode_account_id(OWNER).unwrap()))
+    }
+
+    fn create(rules: &Rules, balance: u64, count: u32, expected: TransactionResult) -> Ledger {
+        let mut ledger = Ledger::genesis();
+        let id = decode_account_id(OWNER).unwrap();
+        let account = json!({
+            "LedgerEntryType": "AccountRoot", "Account": OWNER, "Balance": balance.to_string(),
+            "Sequence": 4, "OwnerCount": count, "Flags": LSF_DEFAULT_RIPPLE,
+        });
+        ledger
+            .put_state(keylet::account(&id), serde_json::to_vec(&account).unwrap())
+            .unwrap();
+        let tx = json!({
+            "TransactionType": "VaultCreate", "Asset": {"currency": "XRP"},
+            "Fee": "2000000", "Flags": TF_VAULT_PRIVATE,
+        });
+        assert_eq!(apply(&mut ledger, rules, tx), expected);
+        assert_eq!(owner(&ledger)["Sequence"], 5);
+        assert_eq!(helpers::get_balance(&owner(&ledger)), balance - 2_000_000);
+        ledger
+    }
+
+    #[test]
+    fn creation_checks_the_pre_fee_reserve_and_deletion_restores_the_count() {
+        let id = decode_account_id(OWNER).unwrap();
+        let vault = keylet::vault(&id, 4);
+        let directory = keylet::owner_dir(&id);
+        for (rules, cost) in releases() {
+            // An existing owner obligation makes over-decrement on delete observable.
+            let reserve = FeeSettings::default().account_reserve(1 + cost);
+            let failed = create(
+                &rules,
+                reserve - 1,
+                1,
+                TransactionResult::TecInsufficientReserve,
+            );
+            assert_eq!(owner(&failed)["OwnerCount"], 1);
+            assert!(!failed.has_state(&directory));
+            assert!(!failed.has_state(&vault));
+
+            let mut ledger = create(&rules, reserve, 1, TransactionResult::TesSuccess);
+            assert_eq!(owner(&ledger)["OwnerCount"], 1 + cost);
+            let pseudo =
+                decode_account_id(entry(&ledger, vault)["Account"].as_str().unwrap()).unwrap();
+            let issuance = keylet::mptoken_issuance(&pseudo, 1);
+            let holding = keylet::mptoken(issuance.as_bytes(), &id);
+            let indexes = &entry(&ledger, directory)["Indexes"];
+            let vault_id = hex::encode_upper(vault.as_bytes());
+            if rules.is_xrpld_2_6() {
+                assert_eq!(indexes, &json!([vault_id]));
+                assert!(!ledger.has_state(&holding));
+            } else {
+                assert_eq!(
+                    indexes,
+                    &json!([vault_id, hex::encode_upper(holding.as_bytes())])
+                );
+                assert_eq!(entry(&ledger, holding)["Flags"], LSFT_MPT_AUTHORIZED);
+            }
+            assert_eq!(entry(&ledger, keylet::account(&pseudo))["OwnerCount"], 1);
+            assert_eq!(
+                entry(&ledger, keylet::owner_dir(&pseudo))["Indexes"],
+                json!([hex::encode_upper(issuance.as_bytes())])
+            );
+
+            let delete =
+                json!({"TransactionType": "VaultDelete", "VaultID": vault_id, "Fee": "10"});
+            assert_eq!(
+                apply(&mut ledger, &rules, delete),
+                TransactionResult::TesSuccess
+            );
+            assert_eq!(owner(&ledger)["OwnerCount"], 1);
+            for key in [
+                vault,
+                directory,
+                holding,
+                issuance,
+                keylet::owner_dir(&pseudo),
+                keylet::account(&pseudo),
+            ] {
+                assert!(!ledger.has_state(&key));
+            }
+        }
+    }
+
+    #[test]
+    fn deferred_share_reserve_uses_the_balance_before_the_deposit_fee() {
+        let rules = Rules::from_enabled([feature_id("SingleAssetVault"), feature_id("MPTokensV1")])
+            .with_xrpld_2_6();
+        let id = decode_account_id(OWNER).unwrap();
+        let vault = keylet::vault(&id, 4);
+        let fees = FeeSettings::default();
+        let deposit = json!({
+            "TransactionType": "VaultDeposit", "VaultID": hex::encode_upper(vault.as_bytes()),
+            "Amount": "1000", "Fee": "10",
+        });
+        for (initial_count, balance, expected) in [
+            // The first two objects qualify for the MPToken reserve exemption.
+            (
+                0,
+                fees.account_reserve(1) + 1000,
+                TransactionResult::TesSuccess,
+            ),
+            (
+                1,
+                fees.account_reserve(3) - 1,
+                TransactionResult::TecInsufficientReserve,
+            ),
+            (1, fees.account_reserve(3), TransactionResult::TesSuccess),
+        ] {
+            let mut ledger = create(
+                &rules,
+                balance + 2_000_000,
+                initial_count,
+                TransactionResult::TesSuccess,
+            );
+            assert_eq!(apply(&mut ledger, &rules, deposit.clone()), expected);
+            let minted = expected == TransactionResult::TesSuccess;
+            assert_eq!(
+                owner(&ledger)["OwnerCount"],
+                initial_count + 1 + u32::from(minted)
+            );
+            assert_eq!(
+                helpers::get_balance(&owner(&ledger)),
+                balance - 10 - if minted { 1000 } else { 0 }
+            );
+        }
+    }
+
+    #[test]
+    fn first_deposit_creates_the_deferred_holding_only_once() {
+        let id = decode_account_id(OWNER).unwrap();
+        let vault = keylet::vault(&id, 4);
+        for (rules, cost) in releases() {
+            let mut ledger = create(&rules, 100_000_000, 0, TransactionResult::TesSuccess);
+            assert_eq!(owner(&ledger)["OwnerCount"], cost);
+            let pseudo =
+                decode_account_id(entry(&ledger, vault)["Account"].as_str().unwrap()).unwrap();
+            let issuance = keylet::mptoken_issuance(&pseudo, 1);
+            let holding = keylet::mptoken(issuance.as_bytes(), &id);
+            let deposit = json!({
+                "TransactionType": "VaultDeposit", "VaultID": hex::encode_upper(vault.as_bytes()),
+                "Amount": "1000", "Fee": "10",
+            });
+            for total in ["1000", "2000"] {
+                assert_eq!(
+                    apply(&mut ledger, &rules, deposit.clone()),
+                    TransactionResult::TesSuccess
+                );
+                assert_eq!(
+                    owner(&ledger)["OwnerCount"],
+                    if rules.is_xrpld_2_6() { 2 } else { 3 }
+                );
+                assert_eq!(entry(&ledger, holding)["MPTAmount"], total);
+                assert_eq!(entry(&ledger, holding)["Flags"], LSFT_MPT_AUTHORIZED);
+                assert_eq!(entry(&ledger, issuance)["OutstandingAmount"], total);
+                assert_eq!(
+                    entry(&ledger, keylet::owner_dir(&id))["Indexes"],
+                    json!([
+                        hex::encode_upper(vault.as_bytes()),
+                        hex::encode_upper(holding.as_bytes())
+                    ])
+                );
+            }
+        }
     }
 }

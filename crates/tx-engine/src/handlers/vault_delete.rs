@@ -90,11 +90,14 @@ impl Transactor for VaultDeleteTransactor {
         .map_err(|_| TransactionResult::TemInvalidAccountId)?;
         let issuance_key = keylet::mptoken_issuance(&pseudo_id, 1);
 
-        let mut owner_count_delta: i32 = 0;
+        // xrpld 2.6.2 releases only the vault reserve. The later lifecycle
+        // also releases the pseudo-account and removes the owner's holding.
+        let legacy = ctx.rules.is_xrpld_2_6();
+        let mut owner_count_delta = if legacy { -1 } else { -2 };
 
         // 1. Remove the owner's (now-empty) share MPToken.
         let owner_mptoken_key = keylet::mptoken(issuance_key.as_bytes(), &account_id);
-        if ctx.view.exists(&owner_mptoken_key) {
+        if !legacy && ctx.view.exists(&owner_mptoken_key) {
             ctx.view
                 .erase(&owner_mptoken_key)
                 .map_err(|_| TransactionResult::TefInternal)?;
@@ -133,9 +136,8 @@ impl Transactor for VaultDeleteTransactor {
         ctx.view
             .erase(&vault_key)
             .map_err(|_| TransactionResult::TefInternal)?;
-        owner_count_delta -= 2;
 
-        // 5. Settle the owner's account: owner-count delta and sequence bump.
+        // 5. Release the owner's reserve.
         let acct_key = keylet::account(&account_id);
         let acct_bytes = ctx
             .view
