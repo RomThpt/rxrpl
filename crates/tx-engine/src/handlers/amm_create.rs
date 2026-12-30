@@ -26,6 +26,10 @@ const ZERO_TXID: &str = "0000000000000000000000000000000000000000000000000000000
 pub struct AMMCreateTransactor;
 
 impl Transactor for AMMCreateTransactor {
+    fn calculate_base_fee(&self, ctx: &PreflightContext<'_>) -> u64 {
+        ctx.fees.reserve_increment
+    }
+
     fn preflight(&self, ctx: &PreflightContext<'_>) -> Result<(), TransactionResult> {
         let amount_field = ctx
             .tx
@@ -596,6 +600,27 @@ mod tests {
 
     const ALICE: &str = "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh";
     const ISSUER: &str = "rDTXLQ7ZKZVKz33zJbHjgVShjsBnqMBhmN";
+
+    #[test]
+    fn create_fee_uses_one_owner_reserve() {
+        let tx = serde_json::json!({"TransactionType": "AMMCreate", "Account": ALICE});
+        for (base_fee, reserve_increment) in [(10, 2_000_000), (12, 50_000_000), (25, 0)] {
+            let fees = FeeSettings {
+                base_fee,
+                reserve_increment,
+                ..FeeSettings::default()
+            };
+            let ctx = PreflightContext {
+                tx: &tx,
+                rules: &Rules::new(),
+                fees: &fees,
+            };
+            assert_eq!(
+                AMMCreateTransactor.calculate_base_fee(&ctx),
+                reserve_increment
+            );
+        }
+    }
 
     fn setup_accounts() -> Ledger {
         let mut ledger = Ledger::genesis();
