@@ -1,3 +1,5 @@
+pub(super) mod clawback;
+
 use rxrpl_amendment::feature::feature_id;
 use rxrpl_amount::number::Number;
 use rxrpl_amount::{Amount, IOUAmount};
