@@ -2,6 +2,8 @@ use rxrpl_codec::address::classic::{decode_account_id, encode_account_id};
 use rxrpl_primitives::{AccountId, Hash256};
 use rxrpl_protocol::{TransactionResult, keylet};
 
+use super::escrow::{is_pseudo_account, read_entry};
+use super::nftoken_accept_offer::iou_is_frozen;
 use crate::helpers;
 use crate::transactor::{ApplyContext, PreclaimContext, PreflightContext, Transactor};
 
@@ -203,8 +205,34 @@ impl Transactor for VaultCreateTransactor {
     }
 
     fn preclaim(&self, ctx: &PreclaimContext<'_>) -> Result<(), TransactionResult> {
-        let account_str = helpers::get_account(ctx.tx)?;
-        helpers::read_account_by_address(ctx.view, account_str)?;
+        let owner = decode_account_id(helpers::get_account(ctx.tx)?)
+            .map_err(|_| TransactionResult::TemInvalidAccountId)?;
+        read_entry(ctx.view, &keylet::account(&owner))?.ok_or(TransactionResult::TerNoAccount)?;
+
+        let asset = ctx.tx.get("Asset").ok_or(TransactionResult::TemMalformed)?;
+        // Only IOU assets carry an explicit issuer.
+        if asset.get("issuer").is_none() {
+            return Ok(());
+        }
+
+        let (currency, issuer) = asset_currency_issuer(asset)?;
+        let issuer_root = read_entry(ctx.view, &keylet::account(&issuer))?
+            .ok_or(TransactionResult::TerNoAccount)?;
+        if helpers::get_flags(&issuer_root) & LSF_DEFAULT_RIPPLE == 0 {
+            return Err(TransactionResult::TerNoRipple);
+        }
+        if is_pseudo_account(&issuer_root) {
+            return Err(TransactionResult::TecWrongAsset);
+        }
+
+        let line = if owner == issuer {
+            None
+        } else {
+            read_entry(ctx.view, &keylet::trust_line(&owner, &issuer, &currency))?
+        };
+        if iou_is_frozen(Some(&issuer_root), line.as_ref(), issuer < owner) {
+            return Err(TransactionResult::TecFrozen);
+        }
         Ok(())
     }
 
@@ -401,6 +429,8 @@ mod tests {
     use crate::view::sandbox::Sandbox;
     use rxrpl_amendment::Rules;
     use rxrpl_ledger::Ledger;
+    use rxrpl_protocol::flags::account_root::LSF_GLOBAL_FREEZE;
+    use serde_json::json;
 
     const OWNER: &str = "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh";
 
@@ -420,6 +450,103 @@ mod tests {
             .put_state(key, serde_json::to_vec(&account).unwrap())
             .unwrap();
         ledger
+    }
+
+    fn preclaim(ledger: &Ledger, asset: &serde_json::Value) -> Result<(), TransactionResult> {
+        VaultCreateTransactor.preclaim(&PreclaimContext {
+            tx: &json!({"TransactionType": "VaultCreate", "Account": OWNER, "Asset": asset}),
+            view: &LedgerView::new(ledger),
+            rules: &Rules::new(),
+        })
+    }
+
+    fn put_issuer(ledger: &mut Ledger, id: AccountId, flags: u32, pseudo_field: Option<&str>) {
+        let mut issuer = json!({
+            "LedgerEntryType": "AccountRoot", "Account": encode_account_id(&id), "Flags": flags,
+        });
+        if let Some(field) = pseudo_field {
+            issuer[field] = json!("01".repeat(32));
+        }
+        ledger
+            .put_state(keylet::account(&id), serde_json::to_vec(&issuer).unwrap())
+            .unwrap();
+    }
+
+    #[test]
+    fn preclaim_checks_issuer_then_rippling_then_pseudo_account_before_freeze() {
+        let mut ledger = setup_accounts();
+        let issuer = AccountId::from([1; 20]);
+        let asset = json!({"currency": "USD", "issuer": encode_account_id(&issuer)});
+        assert_eq!(
+            preclaim(&ledger, &asset),
+            Err(TransactionResult::TerNoAccount)
+        );
+
+        put_issuer(&mut ledger, issuer, 0, None);
+        assert_eq!(
+            preclaim(&ledger, &asset),
+            Err(TransactionResult::TerNoRipple)
+        );
+        put_issuer(&mut ledger, issuer, LSF_GLOBAL_FREEZE, Some("AMMID"));
+        assert_eq!(
+            preclaim(&ledger, &asset),
+            Err(TransactionResult::TerNoRipple)
+        );
+
+        let frozen = LSF_DEFAULT_RIPPLE | LSF_GLOBAL_FREEZE;
+        for (field, flags) in [("AMMID", LSF_DEFAULT_RIPPLE), ("VaultID", frozen)] {
+            put_issuer(&mut ledger, issuer, flags, Some(field));
+            assert_eq!(
+                preclaim(&ledger, &asset),
+                Err(TransactionResult::TecWrongAsset)
+            );
+        }
+        put_issuer(&mut ledger, issuer, frozen, None);
+        assert_eq!(preclaim(&ledger, &asset), Err(TransactionResult::TecFrozen));
+        put_issuer(&mut ledger, issuer, LSF_DEFAULT_RIPPLE, None);
+        assert_eq!(preclaim(&ledger, &asset), Ok(()));
+    }
+
+    #[test]
+    fn preclaim_only_checks_the_issuer_side_of_the_owners_line() {
+        const LOW_FREEZE: u32 = 0x0040_0000;
+        const HIGH_FREEZE: u32 = 0x0080_0000;
+        let owner = decode_account_id(OWNER).unwrap();
+        for (issuer, issuer_flag, owner_flag) in [
+            (AccountId::from([1; 20]), LOW_FREEZE, HIGH_FREEZE),
+            (AccountId::from([254; 20]), HIGH_FREEZE, LOW_FREEZE),
+        ] {
+            let mut ledger = setup_accounts();
+            put_issuer(&mut ledger, issuer, LSF_DEFAULT_RIPPLE, None);
+            let asset = json!({"currency": "USD", "issuer": encode_account_id(&issuer)});
+            let key = keylet::trust_line(&owner, &issuer, &helpers::currency_to_bytes("USD"));
+            for (flags, expected) in [
+                (issuer_flag, Err(TransactionResult::TecFrozen)),
+                (owner_flag, Ok(())),
+            ] {
+                let line = json!({"LedgerEntryType": "RippleState", "Flags": flags});
+                ledger
+                    .put_state(key, serde_json::to_vec(&line).unwrap())
+                    .unwrap();
+                assert_eq!(preclaim(&ledger, &asset), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn preclaim_checks_global_freeze_even_when_owner_is_issuer() {
+        let mut ledger = setup_accounts();
+        let owner = decode_account_id(OWNER).unwrap();
+        let asset = json!({"currency": "USD", "issuer": OWNER});
+        put_issuer(
+            &mut ledger,
+            owner,
+            LSF_DEFAULT_RIPPLE | LSF_GLOBAL_FREEZE,
+            None,
+        );
+        assert_eq!(preclaim(&ledger, &asset), Err(TransactionResult::TecFrozen));
+        assert_eq!(preclaim(&ledger, &json!("XRP")), Ok(()));
+        assert_eq!(preclaim(&ledger, &json!({"currency": "XRP"})), Ok(()));
     }
 
     #[test]
