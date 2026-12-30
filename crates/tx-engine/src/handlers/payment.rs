@@ -10,7 +10,7 @@ use rxrpl_protocol::{TransactionResult, keylet};
 use serde_json::Value;
 
 use crate::amount_helpers::{compute_holder_balance, compute_new_iou_balance};
-use crate::helpers;
+use crate::helpers::{self, MptAmount};
 use crate::transactor::{ApplyContext, PreclaimContext, PreflightContext, Transactor};
 use crate::view::read_view::ReadView;
 
@@ -20,29 +20,6 @@ use crate::view::read_view::ReadView;
 /// accounts, checks sufficient balance, and transfers drops between accounts.
 /// If the destination does not exist, a new AccountRoot is created.
 pub struct PaymentTransactor;
-
-struct MptPaymentAmount {
-    issuance_id: [u8; 24],
-    value: u64,
-}
-
-fn parse_mpt_payment_amount(amount: &Value) -> Result<Option<MptPaymentAmount>, TransactionResult> {
-    let Some(id) = amount.get("mpt_issuance_id") else {
-        return Ok(None);
-    };
-    let id = id.as_str().ok_or(TransactionResult::TemBadAmount)?;
-    let bytes = hex::decode(id).map_err(|_| TransactionResult::TemBadAmount)?;
-    let issuance_id: [u8; 24] = bytes
-        .try_into()
-        .map_err(|_| TransactionResult::TemBadAmount)?;
-    let value = amount
-        .get("value")
-        .and_then(Value::as_str)
-        .and_then(|s| s.parse::<u64>().ok())
-        .filter(|v| *v > 0 && *v <= i64::MAX as u64)
-        .ok_or(TransactionResult::TemBadAmount)?;
-    Ok(Some(MptPaymentAmount { issuance_id, value }))
-}
 
 fn mpt_entry_amount(entry: &Value, field: &str) -> Option<u64> {
     entry.get(field).and_then(|value| {
@@ -176,7 +153,7 @@ impl Transactor for PaymentTransactor {
             }
         }
 
-        if parse_mpt_payment_amount(&ctx.tx["Amount"])?.is_some() {
+        if MptAmount::parse(&ctx.tx["Amount"])?.is_some() {
             return Ok(());
         }
 
@@ -246,7 +223,7 @@ impl Transactor for PaymentTransactor {
         if helpers::get_iou_amount(ctx.tx).is_some() {
             return Ok(());
         }
-        if parse_mpt_payment_amount(&ctx.tx["Amount"])?.is_some() {
+        if MptAmount::parse(&ctx.tx["Amount"])?.is_some() {
             return Ok(());
         }
 
@@ -312,7 +289,7 @@ impl Transactor for PaymentTransactor {
             }
         }
 
-        if let Some(amount) = parse_mpt_payment_amount(&ctx.tx["Amount"])? {
+        if let Some(amount) = MptAmount::parse(&ctx.tx["Amount"])? {
             return apply_mpt(ctx, account_str, destination_str, amount);
         }
 
@@ -605,7 +582,7 @@ fn apply_mpt(
     ctx: &mut ApplyContext<'_>,
     account: &str,
     destination: &str,
-    amount: MptPaymentAmount,
+    amount: MptAmount,
 ) -> Result<TransactionResult, TransactionResult> {
     let src = decode_account_id(account).map_err(|_| TransactionResult::TemInvalidAccountId)?;
     let dst = decode_account_id(destination).map_err(|_| TransactionResult::TemInvalidAccountId)?;
@@ -616,16 +593,14 @@ fn apply_mpt(
         return Err(TransactionResult::TecPathDry);
     }
     if let Some(send_max) = ctx.tx.get("SendMax") {
-        let max = parse_mpt_payment_amount(send_max)?.ok_or(TransactionResult::TecPathDry)?;
+        let max = MptAmount::parse(send_max)?.ok_or(TransactionResult::TecPathDry)?;
         if max.issuance_id != amount.issuance_id || max.value < amount.value {
             return Err(TransactionResult::TecPathPartial);
         }
     }
 
-    let sequence = u32::from_be_bytes(amount.issuance_id[..4].try_into().unwrap());
-    let issuer = AccountId::from_slice(&amount.issuance_id[4..])
-        .map_err(|_| TransactionResult::TemBadAmount)?;
-    let issuance_key = keylet::mptoken_issuance(&issuer, sequence);
+    let issuer = amount.issuer;
+    let issuance_key = amount.issuance_key;
     let issuance_bytes = ctx
         .view
         .read(&issuance_key)
@@ -708,7 +683,7 @@ fn apply_mpt(
         return Err(TransactionResult::TecPathPartial);
     }
     let max_source = if let Some(send_max) = ctx.tx.get("SendMax") {
-        parse_mpt_payment_amount(send_max)?
+        MptAmount::parse(send_max)?
             .ok_or(TransactionResult::TecPathDry)?
             .value
     } else {

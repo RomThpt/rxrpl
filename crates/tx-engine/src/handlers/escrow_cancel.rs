@@ -2,7 +2,7 @@ use rxrpl_amendment::feature::feature_id;
 use rxrpl_protocol::{TransactionResult, keylet};
 
 use super::escrow::{
-    IouAmount, PARITY_RATE, account_field, adjust_owner_count, apply_escrow, escrow_key,
+    PARITY_RATE, TokenAmount, account_field, adjust_owner_count, apply_escrow, escrow_key,
     read_entry, token_escrow, unlink_escrow, unlink_issuer, update_entry,
 };
 use crate::helpers;
@@ -21,12 +21,9 @@ impl Transactor for EscrowCancelTransactor {
             let key = escrow_key(ctx.tx)?;
             let entry = read_entry(ctx.view, &key)?.ok_or(TransactionResult::TecNoTarget)?;
             if !entry["Amount"].is_string() {
-                let amount = IouAmount::parse(&entry)?;
+                let amount = TokenAmount::parse(&entry, ctx.rules)?;
                 let owner = account_field(&entry, "Account")?;
-                if owner == amount.issuer {
-                    return Err(TransactionResult::TecInternalError);
-                }
-                amount.require_auth(ctx.view, ctx.rules, &owner)?;
+                amount.check_unlock(ctx.view, ctx.rules, &owner, true)?;
             }
         }
         Ok(())
@@ -59,9 +56,9 @@ impl Transactor for EscrowCancelTransactor {
             if !token_escrow(ctx.rules) {
                 return Err(TransactionResult::TemDisabled);
             }
-            let amount = IouAmount::parse(&entry)?;
+            let amount = TokenAmount::parse(&entry, ctx.rules)?;
             amount.unlock(ctx, PARITY_RATE, &owner, &owner, true)?;
-            unlink_issuer(ctx.view, &key, &entry, &amount.issuer)?;
+            unlink_issuer(ctx.view, &key, &entry, amount.issuer())?;
         }
 
         if !recycle_reserve {

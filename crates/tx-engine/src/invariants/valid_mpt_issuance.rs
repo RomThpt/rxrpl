@@ -5,7 +5,7 @@ use serde_json::Value;
 /// Invariant: MPTokenIssuance and MPToken lifecycle.
 ///
 /// - MPTokenIssuance can only be created by MPTokenIssuanceCreate (or VaultCreate).
-/// - MPToken can only be created by MPTokenAuthorize (or VaultCreate/VaultDeposit).
+/// - MPToken creation requires opt-in, a vault operation or recipient-signed EscrowFinish.
 /// - MPTokenIssuance can only be deleted by MPTokenIssuanceDestroy.
 /// - MPToken can only be deleted by MPTokenAuthorize (or Clawback).
 pub struct ValidMptIssuance;
@@ -44,15 +44,18 @@ impl InvariantCheck for ValidMptIssuance {
                 }
 
                 // A depositor's share MPToken is created on their first
-                // VaultDeposit (rippled calls authorizeMPToken internally).
+                // VaultDeposit. EscrowFinish may create a holding only for
+                // the recipient who submitted the transaction.
                 if entry_type == Some("MPToken")
                     && tx_type != "MPTokenAuthorize"
                     && tx_type != "VaultCreate"
                     && tx_type != "VaultDeposit"
+                    && !(tx_type == "EscrowFinish"
+                        && tx
+                            .and_then(|tx| tx["Account"].as_str())
+                            .is_some_and(|signer| obj["Account"] == signer))
                 {
-                    return Err(format!(
-                        "MPToken created at {key} by {tx_type} (expected MPTokenAuthorize)"
-                    ));
+                    return Err(format!("Invalid MPToken creation at {key} by {tx_type}"));
                 }
             }
         }
@@ -151,6 +154,29 @@ mod tests {
         changes.inserts.insert(Hash256::new([0x01; 32]), mptoken());
         let tx = json!({ "TransactionType": "MPTokenAuthorize" });
         assert!(check.check(&changes, 100, 100, Some(&tx)).is_ok());
+    }
+
+    #[test]
+    fn escrow_finish_can_only_create_the_submitters_holding() {
+        let mut changes = empty_changes();
+        let token = json!({"LedgerEntryType": "MPToken", "Account": "receiver"});
+        changes
+            .inserts
+            .insert(Hash256::ZERO, serde_json::to_vec(&token).unwrap());
+        for (kind, signer, allowed) in [
+            ("EscrowFinish", "receiver", true),
+            ("EscrowFinish", "sender", false),
+            ("EscrowCreate", "receiver", false),
+            ("EscrowCancel", "receiver", false),
+        ] {
+            let tx = json!({"TransactionType": kind, "Account": signer});
+            assert_eq!(
+                ValidMptIssuance
+                    .check(&changes, 100, 100, Some(&tx))
+                    .is_ok(),
+                allowed
+            );
+        }
     }
 
     #[test]
