@@ -1236,6 +1236,25 @@ fn check_accept_asset(
     Ok(())
 }
 
+fn positive_offer_amount(amount: &Value) -> Result<bool, TransactionResult> {
+    use TransactionResult::TemBadAmount;
+    if let Some(raw) = amount.as_str() {
+        let drops = raw.parse::<i64>().map_err(|_| TemBadAmount)?;
+        rxrpl_primitives::XrpAmount::from_drops(drops.checked_abs().ok_or(TemBadAmount)?)
+            .map_err(|_| TemBadAmount)?;
+        return Ok(drops > 0);
+    }
+    let raw = amount["value"].as_str().ok_or(TemBadAmount)?;
+    let (coefficient, exponent) = match raw.split_once(['e', 'E']) {
+        Some((digits, exp)) => (digits, exp.parse().map_err(|_| TemBadAmount)?),
+        None => (raw, 0),
+    };
+    Ok(
+        IOUAmount::from_scaled_decimal_string(coefficient, exponent).map_err(|_| TemBadAmount)?
+            > IOUAmount::ZERO,
+    )
+}
+
 impl Transactor for OfferCreateTransactor {
     fn preflight(&self, ctx: &PreflightContext<'_>) -> Result<(), TransactionResult> {
         if ctx.tx.get("TakerPays").is_none() {
@@ -1251,6 +1270,20 @@ impl Transactor for OfferCreateTransactor {
         {
             return Err(TransactionResult::TemDisabled);
         }
+        let domain = ctx.tx.get("DomainID").is_some();
+        if domain && !ctx.rules.enabled(&feature_id("PermissionedDEX")) {
+            return Err(TransactionResult::TemDisabled);
+        }
+        const UNIVERSAL: u64 = 0xc000_0000;
+        const TIME_IN_FORCE: u64 = TF_IMMEDIATE_OR_CANCEL | TF_FILL_OR_KILL;
+        const ALLOWED: u64 = UNIVERSAL | TF_PASSIVE | TIME_IN_FORCE | TF_SELL | TF_HYBRID;
+        let flags = ctx.tx["Flags"].as_u64().unwrap_or_default();
+        if flags & !ALLOWED != 0
+            || flags & TIME_IN_FORCE == TIME_IN_FORCE
+            || flags & TF_HYBRID != 0 && !domain
+        {
+            return Err(TransactionResult::TemInvalidFlag);
+        }
         if ctx.tx["Expiration"].as_u64() == Some(0) {
             return Err(TransactionResult::TemBadExpiration);
         }
@@ -1258,30 +1291,28 @@ impl Transactor for OfferCreateTransactor {
             return Err(TransactionResult::TemBadSequence);
         }
 
-        // Cannot have both sides be XRP
-        let pays_is_xrp = ctx.tx["TakerPays"].is_string();
-        let gets_is_xrp = ctx.tx["TakerGets"].is_string();
-        if pays_is_xrp && gets_is_xrp {
+        let pays = &ctx.tx["TakerPays"];
+        let gets = &ctx.tx["TakerGets"];
+        let pays_positive = positive_offer_amount(pays)?;
+        let gets_positive = positive_offer_amount(gets)?;
+        if (pays.is_string() && gets.is_string()) || !pays_positive || !gets_positive {
             return Err(TransactionResult::TemBadOffer);
         }
-
-        // Amounts must be positive
-        if pays_is_xrp {
-            let amount: u64 = ctx.tx["TakerPays"]
-                .as_str()
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(0);
-            if amount == 0 {
-                return Err(TransactionResult::TemBadOffer);
-            }
+        let pay_issue = currency_and_issuer(pays);
+        let get_issue = currency_and_issuer(gets);
+        if pay_issue == get_issue {
+            return Err(TransactionResult::TemRedundant);
         }
-        if gets_is_xrp {
-            let amount: u64 = ctx.tx["TakerGets"]
-                .as_str()
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(0);
-            if amount == 0 {
-                return Err(TransactionResult::TemBadOffer);
+        let reserved = helpers::currency_to_bytes("XRP");
+        if pay_issue.0 == reserved || get_issue.0 == reserved {
+            return Err(TransactionResult::TemBadCurrency);
+        }
+        for (amount, (currency, issuer)) in [(pays, pay_issue), (gets, get_issue)] {
+            if !amount.is_string() && currency == [0; 20] {
+                return Err(TransactionResult::TemBadCurrency);
+            }
+            if !amount.is_string() && issuer == AccountId([0; 20]) {
+                return Err(TransactionResult::TemBadIssuer);
             }
         }
 
@@ -22116,5 +22147,102 @@ mod flow_cross_own_unfunded {
             "taker path must delete underfunded lsfSell, oc={oc}"
         );
         assert_eq!(oc, 1, "OwnerCount after reap+place");
+    }
+}
+
+#[cfg(test)]
+mod preflight_tests {
+    use super::*;
+    use rxrpl_amendment::Rules;
+    use serde_json::json;
+
+    const ISSUER: &str = "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh";
+
+    fn check(tx: &Value, rules: &Rules) -> Result<(), TransactionResult> {
+        OfferCreateTransactor.preflight(&PreflightContext {
+            tx,
+            rules,
+            fees: &crate::FeeSettings::default(),
+        })
+    }
+
+    #[test]
+    fn offer_flags_precede_expiration_and_require_a_domain_for_hybrid_orders() {
+        let rules = Rules::new();
+        let dex = Rules::from_enabled([feature_id("PermissionedDEX")]);
+        let mut tx =
+            json!({"TakerPays":"1","TakerGets":{"currency":"USD","issuer":ISSUER,"value":"1e-8"}});
+        for flags in [1, TF_HYBRID, TF_IMMEDIATE_OR_CANCEL | TF_FILL_OR_KILL] {
+            tx["Flags"] = json!(flags);
+            assert_eq!(check(&tx, &dex), Err(TransactionResult::TemInvalidFlag));
+        }
+        tx["Expiration"] = json!(0);
+        assert_eq!(check(&tx, &rules), Err(TransactionResult::TemInvalidFlag));
+        tx["Expiration"] = json!(20);
+        for flags in [
+            0x8000_0000 | TF_PASSIVE,
+            0x4000_0000 | TF_SELL,
+            TF_IMMEDIATE_OR_CANCEL,
+            TF_FILL_OR_KILL,
+        ] {
+            tx["Flags"] = json!(flags);
+            assert_eq!(check(&tx, &rules), Ok(()));
+        }
+        tx["Flags"] = json!(TF_HYBRID);
+        tx["DomainID"] = json!("01".repeat(32));
+        assert_eq!(check(&tx, &rules), Err(TransactionResult::TemDisabled));
+        assert_eq!(check(&tx, &dex), Ok(()));
+    }
+
+    #[test]
+    fn validate_both_offer_legs_before_crossing() {
+        use TransactionResult::{
+            TemBadAmount, TemBadCurrency, TemBadIssuer, TemBadOffer, TemRedundant,
+        };
+        let rules = Rules::new();
+        let usd = json!({"currency":"USD","issuer":ISSUER,"value":"1"});
+        for (first, second, expected) in [
+            (json!("1"), json!("2"), TemBadOffer),
+            (json!("100000000000000001"), usd.clone(), TemBadAmount),
+            (json!("-1"), usd.clone(), TemBadOffer),
+            (
+                json!("1"),
+                json!({"currency":"USD","issuer":ISSUER,"value":"-0.1"}),
+                TemBadOffer,
+            ),
+            (
+                json!("1"),
+                json!({"currency":"USD","issuer":ISSUER,"value":"0"}),
+                TemBadOffer,
+            ),
+            (
+                usd.clone(),
+                json!({"currency":hex::encode_upper(helpers::currency_to_bytes("USD")),"issuer":ISSUER,"value":"2"}),
+                TemRedundant,
+            ),
+            (
+                json!("1"),
+                json!({"currency":"0000000000000000000000005852500000000000","issuer":ISSUER,"value":"1"}),
+                TemBadCurrency,
+            ),
+            (
+                json!("1"),
+                json!({"currency":"USD","issuer":"rrrrrrrrrrrrrrrrrrrrrhoLvTp","value":"1"}),
+                TemBadIssuer,
+            ),
+        ] {
+            for (pays, gets) in [(&first, &second), (&second, &first)] {
+                assert_eq!(
+                    check(&json!({"TakerPays":pays,"TakerGets":gets}), &rules),
+                    Err(expected)
+                );
+            }
+        }
+        let other =
+            json!({"currency":"USD","issuer":"rPT1Sjq2YGrBMTttX4GZHjKu9dyfzbpAYe","value":"2"});
+        assert_eq!(
+            check(&json!({"TakerPays":usd,"TakerGets":other}), &rules),
+            Ok(())
+        );
     }
 }
