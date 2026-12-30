@@ -1,4 +1,5 @@
 use super::escrow::{LSF_ALLOW_TRUST_LINE_LOCKING, token_escrow};
+use rxrpl_amendment::{Rules, feature_id};
 use rxrpl_codec::address::classic::decode_account_id;
 use rxrpl_protocol::TransactionResult;
 use rxrpl_protocol::flags::account_set::TF_REQUIRE_DEST_TAG;
@@ -68,7 +69,17 @@ const LEGACY_FLAGS: [(u32, u32, u32, u32); 3] = [
     ),
 ];
 
-fn asf_to_lsf(asf: u32, allow_token_escrow: bool) -> Option<u32> {
+fn asf_to_lsf(asf: u32, rules: &Rules) -> Option<u32> {
+    if matches!(
+        asf,
+        ASF_DISALLOW_INCOMING_NFTOKEN_OFFER
+            | ASF_DISALLOW_INCOMING_CHECK
+            | ASF_DISALLOW_INCOMING_PAY_CHAN
+            | ASF_DISALLOW_INCOMING_TRUSTLINE
+    ) && !rules.enabled(&feature_id("DisallowIncoming"))
+    {
+        return None;
+    }
     match asf {
         ASF_DISABLE_MASTER => Some(LSF_DISABLE_MASTER),
         ASF_NO_FREEZE => Some(LSF_NO_FREEZE),
@@ -80,7 +91,7 @@ fn asf_to_lsf(asf: u32, allow_token_escrow: bool) -> Option<u32> {
         ASF_DISALLOW_INCOMING_PAY_CHAN => Some(LSF_DISALLOW_INCOMING_PAY_CHAN),
         ASF_DISALLOW_INCOMING_TRUSTLINE => Some(LSF_DISALLOW_INCOMING_TRUSTLINE),
         ASF_ALLOW_TRUST_LINE_CLAWBACK => Some(LSF_ALLOW_TRUST_LINE_CLAWBACK),
-        ASF_ALLOW_TRUST_LINE_LOCKING if allow_token_escrow => Some(LSF_ALLOW_TRUST_LINE_LOCKING),
+        ASF_ALLOW_TRUST_LINE_LOCKING if token_escrow(rules) => Some(LSF_ALLOW_TRUST_LINE_LOCKING),
         _ => None,
     }
 }
@@ -207,14 +218,14 @@ impl Transactor for AccountSetTransactor {
 
         // Apply SetFlag
         if let Some(asf) = set_flag {
-            if let Some(lsf) = asf_to_lsf(asf, token_escrow(ctx.rules)) {
+            if let Some(lsf) = asf_to_lsf(asf, ctx.rules) {
                 flags |= lsf;
             }
         }
 
         // Apply ClearFlag
         if let Some(asf) = clear_flag {
-            if let Some(lsf) = asf_to_lsf(asf, token_escrow(ctx.rules)) {
+            if let Some(lsf) = asf_to_lsf(asf, ctx.rules) {
                 flags &= !lsf;
             }
         }
@@ -307,7 +318,6 @@ mod tests {
     use crate::view::ledger_view::LedgerView;
     use crate::view::read_view::ReadView;
     use crate::view::sandbox::Sandbox;
-    use rxrpl_amendment::Rules;
     use rxrpl_ledger::Ledger;
 
     fn setup_account(ledger: &mut Ledger, address: &str) -> rxrpl_primitives::Hash256 {
@@ -448,6 +458,46 @@ mod tests {
         assert_eq!(preclaim(&ledger, &legacy), Ok(()));
         let clear = serde_json::json!({"Account": address, "Flags": TF_OPTIONAL_AUTH});
         assert_eq!(preclaim(&ledger, &clear), Ok(()));
+    }
+
+    #[test]
+    fn incoming_flags_only_change_when_disallow_incoming_is_enabled() {
+        let address = "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh";
+        let mut ledger = Ledger::genesis();
+        let key = setup_account(&mut ledger, address);
+        let view = LedgerView::new(&ledger);
+        let mut sandbox = Sandbox::new(&view);
+        let fees = crate::FeeSettings::default();
+        let disabled = Rules::new();
+        let enabled = Rules::from_enabled([feature_id("DisallowIncoming")]);
+        let mut apply = |rules: &Rules, field: &str, flag: u32| {
+            let tx = serde_json::json!({"Account":address,(field):flag});
+            let mut ctx = ApplyContext {
+                tx: &tx,
+                view: &mut sandbox,
+                rules,
+                fees: &fees,
+            };
+            assert_eq!(
+                AccountSetTransactor.apply(&mut ctx),
+                Ok(TransactionResult::TesSuccess)
+            );
+            let account: Value = serde_json::from_slice(&sandbox.read(&key).unwrap()).unwrap();
+            helpers::get_flags(&account)
+        };
+        let base = LSF_DEFAULT_RIPPLE;
+        assert_eq!(apply(&disabled, "SetFlag", ASF_DEFAULT_RIPPLE), base);
+        for (flag, mask) in [
+            (12, 0x0400_0000),
+            (13, 0x0800_0000),
+            (14, 0x1000_0000),
+            (15, 0x2000_0000),
+        ] {
+            assert_eq!(apply(&disabled, "SetFlag", flag), base);
+            assert_eq!(apply(&enabled, "SetFlag", flag), base | mask);
+            assert_eq!(apply(&disabled, "ClearFlag", flag), base | mask);
+            assert_eq!(apply(&enabled, "ClearFlag", flag), base);
+        }
     }
 
     #[test]
