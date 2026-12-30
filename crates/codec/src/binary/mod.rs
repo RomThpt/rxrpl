@@ -3,6 +3,9 @@ pub mod field;
 pub mod field_id;
 pub mod parser;
 pub mod serializer;
+mod stnumber;
+
+pub use stnumber::with_xrpld_2_6_numbers;
 
 use serde_json::Value;
 

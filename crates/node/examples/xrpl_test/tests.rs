@@ -1,6 +1,25 @@
 use super::*;
 use rxrpl_codec::binary;
 
+#[test]
+fn vault_create_preserves_the_xrpld_2_6_number_and_signature() {
+    // XRPL-Commons/xrpl-test 2acf16e6, app/Vault/default.json, step 10.
+    let bytes = hex::decode(concat!(
+        "1200412400000004684000000002FAF080732102F8FB2BBECB8D1088BF88065A1A7E6ED0175D",
+        "7EBED5AA9F72847CE8C0CB43DC9174473045022100B72DFB0DC6F1E93D635B0286FF29A69BE4",
+        "FD10B6E0B9C7932492F946854AF30A0220175169527AC7459E940A9B0822034C5D74DD89BD78",
+        "F19CCCA6C2779353C1BB7D701B04AFEED00E8114634F00EE1F96A8BBF9CE76BC172AEA81E2C1",
+        "B8259300038D7EA4C68000FFFFFFF903180000000000000000000000000000000000000000",
+    ))
+    .unwrap();
+    binary::with_xrpld_2_6_numbers(|| {
+        let tx = binary::decode(&bytes).unwrap();
+        assert_eq!(tx["AssetsMaximum"], "100000000");
+        assert_eq!(binary::encode(&tx).unwrap(), bytes);
+        rxrpl_protocol::tx::verify_signature(&tx).unwrap();
+    });
+}
+
 fn fixture() -> Value {
     // Preflight rejects this transaction without spending a fee.
     let tx = json!({"TransactionType":"TicketCreate", "TicketCount":0});

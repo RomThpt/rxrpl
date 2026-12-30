@@ -261,7 +261,9 @@ fn run() -> Result<ExitCode, String> {
 }
 
 fn main() -> ExitCode {
-    run().unwrap_or_else(|message| {
+    // The pinned 2.6.2 corpus predates the change to 19 significant digits,
+    // even in fixtures that enable SingleAssetVault.
+    rxrpl_codec::binary::with_xrpld_2_6_numbers(run).unwrap_or_else(|message| {
         eprintln!("{message}");
         ExitCode::from(2)
     })
