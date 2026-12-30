@@ -77,6 +77,59 @@ fn test_ctx_with_ledger() -> Arc<ServerContext> {
     )
 }
 
+#[tokio::test]
+async fn submit_uses_amendments_from_the_current_open_ledger() {
+    use rxrpl_crypto::{KeyPair, KeyType, Seed};
+    use rxrpl_rpc_server::handlers::submit;
+
+    let mut registry = TransactorRegistry::new();
+    rxrpl_tx_engine::handlers::register_batch(&mut registry);
+    let ledger = Arc::new(RwLock::new(genesis_funded_ledger()));
+    let ctx = ServerContext::with_node_state(
+        ServerConfig::default(),
+        ledger.clone(),
+        Default::default(),
+        Arc::new(TxEngine::new(registry)),
+        Arc::new(FeeSettings::default()),
+        None,
+        None,
+        None,
+    );
+    // A signed but empty Batch must only reach the size check after activation.
+    let keys = KeyPair::from_seed(&Seed::from_passphrase("submit-test"), KeyType::Secp256k1);
+    let account = rxrpl_codec::address::classic::encode_classic_address_from_pubkey(
+        keys.public_key.as_bytes(),
+    );
+    let signed = rxrpl_protocol::tx::sign(
+        &json!({
+            "Account":account, "Sequence":1, "Fee":"40", "TransactionType":"Batch",
+            "Flags":0x10000, "RawTransactions":[],
+        }),
+        &keys,
+    )
+    .unwrap();
+    let params = json!({"tx_blob":hex::encode(rxrpl_codec::binary::encode(&signed).unwrap())});
+    assert_eq!(
+        submit(params.clone(), &ctx).await.unwrap()["engine_result"],
+        "temDISABLED"
+    );
+    let amendments = json!({
+        "LedgerEntryType":"Amendments", "Flags":0,
+        "Amendments":[hex::encode_upper(rxrpl_amendment::feature_id("Batch").as_bytes())],
+    });
+    let bytes =
+        rxrpl_ledger::sle_codec::encode_sle(&serde_json::to_vec(&amendments).unwrap()).unwrap();
+    ledger
+        .write()
+        .await
+        .put_state(keylet::amendments(), bytes)
+        .unwrap();
+    assert_eq!(
+        submit(params, &ctx).await.unwrap()["engine_result"],
+        "temARRAY_EMPTY"
+    );
+}
+
 // -- account_info tests --
 
 #[tokio::test]
