@@ -180,7 +180,11 @@ impl Transactor for NFTokenCreateOfferTransactor {
             // The account needs a positive holding. Creating the offer
             // neither reserves funds nor requires the full price up front.
             let funded = match issue {
-                Some(issue) if issue.issuer == account => true,
+                // Before v1_2 the funding check used accountHolds. Issuers
+                // have no positive balance on a line to themselves.
+                Some(issue) if issue.issuer == account => {
+                    ctx.rules.enabled(&feature_id("fixNonFungibleTokensV1_2"))
+                }
                 Some(issue) => {
                     NFTokenAcceptOfferTransactor::iou_funds(ctx.view, ctx.rules, &account, issue)?
                         > IOUAmount::ZERO
@@ -607,6 +611,33 @@ mod tests {
             offer["NFTokenOfferNode"].as_str().unwrap(),
             "0000000000000000"
         );
+    }
+
+    #[test]
+    fn issuer_can_fund_a_buy_offer_in_its_own_currency_only_after_v1_2() {
+        let mut ledger = setup_ledger();
+        put_account(&mut ledger, OWNER, "100000000");
+        let view = LedgerView::new(&ledger);
+        let mut sandbox = Sandbox::new(&view);
+        seed_nft(&mut sandbox, OWNER);
+        let tx = serde_json::json!({
+            "TransactionType":"NFTokenCreateOffer", "Account":ACCOUNT, "Owner":OWNER,
+            "NFTokenID":NFTOKEN_ID, "Amount":{"currency":"XAU","issuer":ACCOUNT,"value":"1000"}
+        });
+        for (rules, expected) in [
+            (Rules::new(), Err(TransactionResult::TecUnfundedOffer)),
+            (
+                Rules::from_enabled([feature_id("fixNonFungibleTokensV1_2")]),
+                Ok(()),
+            ),
+        ] {
+            let ctx = PreclaimContext {
+                tx: &tx,
+                view: &sandbox,
+                rules: &rules,
+            };
+            assert_eq!(NFTokenCreateOfferTransactor.preclaim(&ctx), expected);
+        }
     }
 
     #[test]

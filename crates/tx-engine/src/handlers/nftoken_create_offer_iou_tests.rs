@@ -386,12 +386,21 @@ fn own_currency_buy_offer_checks_issuer_freeze_until_cleanup() {
     put_account(&mut ledger, &HOLDER, "20000000", 0);
     put_token(&mut ledger, &HOLDER, &tx["NFTokenID"]);
     let auth = "fixEnforceNFTokenTrustlineV2";
+    let funding = "fixNonFungibleTokensV1_2";
     assert_eq!(
         check_preclaim(&ledger, &tx, &[auth]),
         Err(TransactionResult::TecFrozen)
     );
     assert_eq!(
         check_preclaim(&ledger, &tx, &[auth, "fixCleanup3_4_0"]),
+        Err(TransactionResult::TecUnfundedOffer)
+    );
+    assert_eq!(
+        check_preclaim(&ledger, &tx, &[auth, funding]),
+        Err(TransactionResult::TecFrozen)
+    );
+    assert_eq!(
+        check_preclaim(&ledger, &tx, &[auth, funding, "fixCleanup3_4_0"]),
         Ok(())
     );
 }
