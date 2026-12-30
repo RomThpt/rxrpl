@@ -14,6 +14,7 @@ pub mod amm_delete;
 pub mod amm_deposit;
 pub mod amm_vote;
 pub mod amm_withdraw;
+mod batch_signers;
 pub mod batch_submit;
 pub mod check_cancel;
 pub mod check_cash;
@@ -78,6 +79,7 @@ pub mod xchain_create_bridge;
 pub mod xchain_create_claim_id;
 pub mod xchain_modify_bridge;
 
+pub use batch_signers::verify_batch_signatures;
 pub use common::{CommonFields, Memo, Signer, Transaction};
 pub use signer::{
     combine_multisig, compute_tx_hash, serialize_signed, sign, sign_for, verify_multisig,
