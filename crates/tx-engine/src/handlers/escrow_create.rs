@@ -5,7 +5,7 @@ use rxrpl_protocol::{TransactionResult, keylet};
 use serde_json::{Value, json};
 
 use super::escrow::{
-    self, IouAmount, PARITY_RATE, is_pseudo_account, read_entry, token_escrow, update_entry,
+    self, PARITY_RATE, TokenAmount, is_pseudo_account, read_entry, token_escrow, update_entry,
 };
 use crate::helpers;
 use crate::owner_dir::add_to_owner_dir;
@@ -19,7 +19,7 @@ impl Transactor for EscrowCreateTransactor {
             Some(0) => return Err(TransactionResult::TemBadAmount),
             Some(_) => (),
             None if token_escrow(ctx.rules) => {
-                IouAmount::parse(ctx.tx)?;
+                TokenAmount::parse(ctx.tx, ctx.rules)?;
             }
             None => return Err(TransactionResult::TemBadAmount),
         }
@@ -58,7 +58,8 @@ impl Transactor for EscrowCreateTransactor {
                 return Err(TransactionResult::TemDisabled);
             }
             let owner = escrow::account_field(ctx.tx, "Account")?;
-            IouAmount::parse(ctx.tx)?.check_lock(ctx.view, ctx.rules, &owner, &dest)?;
+            TokenAmount::parse(ctx.tx, ctx.rules)?
+                .check_lock(ctx.view, ctx.rules, &owner, &dest)?;
         }
         Ok(())
     }
@@ -102,8 +103,8 @@ impl Transactor for EscrowCreateTransactor {
             return Err(TransactionResult::TecDstTagNeeded);
         }
 
-        let iou = if drops.is_none() {
-            Some(IouAmount::parse(ctx.tx)?)
+        let token = if drops.is_none() {
+            Some(TokenAmount::parse(ctx.tx, ctx.rules)?)
         } else {
             None
         };
@@ -132,8 +133,8 @@ impl Transactor for EscrowCreateTransactor {
                 entry[field] = value.clone();
             }
         }
-        if let Some(iou) = &iou {
-            let rate = iou.current_rate(ctx.view)?;
+        if let Some(token) = &token {
+            let rate = token.current_rate(ctx.view)?;
             if rate != PARITY_RATE {
                 entry["TransferRate"] = Value::from(rate);
             }
@@ -145,11 +146,13 @@ impl Transactor for EscrowCreateTransactor {
             let page = add_to_owner_dir(ctx.view, &dst_id, &escrow_key)?;
             entry["DestinationNode"] = Value::from(format!("{page:016X}"));
         }
-        if let Some(iou) = &iou {
-            if iou.issuer != src_id && iou.issuer != dst_id {
-                let page = add_to_owner_dir(ctx.view, &iou.issuer, &escrow_key)?;
-                entry["IssuerNode"] = Value::from(format!("{page:016X}"));
-            }
+        // MPT issuances track locked units directly, without an issuer directory link.
+        if let Some(TokenAmount::Iou(iou)) = &token
+            && iou.issuer != src_id
+            && iou.issuer != dst_id
+        {
+            let page = add_to_owner_dir(ctx.view, &iou.issuer, &escrow_key)?;
+            entry["IssuerNode"] = Value::from(format!("{page:016X}"));
         }
 
         let bytes = serde_json::to_vec(&entry).map_err(|_| TransactionResult::TefInternal)?;
@@ -160,8 +163,8 @@ impl Transactor for EscrowCreateTransactor {
             helpers::set_balance(&mut src_account, balance - drops);
             helpers::adjust_owner_count(&mut src_account, 1);
             update_entry(ctx.view, src_key, &src_account)?;
-        } else if let Some(iou) = &iou {
-            iou.lock(ctx, &src_id)?;
+        } else if let Some(token) = &token {
+            token.lock(ctx, &src_id)?;
             escrow::adjust_owner_count(ctx.view, &src_id, 1)?;
         }
         // The created escrow threads both its owner and its destination.

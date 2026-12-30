@@ -564,3 +564,5 @@ fn iou_finish_keeps_credential_expiration_but_leaves_the_escrow_pending() {
     assert_eq!(holder_balance(&ledger, RECEIVER), "0");
     assert_eq!(entry(&ledger, &sender_key)["OwnerCount"], 2);
 }
+
+mod mpt;

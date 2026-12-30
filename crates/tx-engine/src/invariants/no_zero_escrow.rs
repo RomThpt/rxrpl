@@ -9,7 +9,8 @@ const MAX_XRP_DROPS: u64 = 100_000_000_000_000_000;
 /// Invariant: Escrow entries must have a positive amount within valid range.
 ///
 /// Every Escrow created or modified must have a positive amount. XRP is capped
-/// by the total drops supply, while issued currencies use the IOU range.
+/// by the total drops supply. IOUs use their decimal range and MPTs use
+/// positive signed 64-bit units.
 pub struct NoZeroEscrow;
 
 impl InvariantCheck for NoZeroEscrow {
@@ -27,6 +28,13 @@ impl InvariantCheck for NoZeroEscrow {
         for (key, data) in changes.inserts.iter().chain(changes.updates.iter()) {
             if let Ok(obj) = serde_json::from_slice::<Value>(data) {
                 if obj.get("LedgerEntryType").and_then(|v| v.as_str()) != Some("Escrow") {
+                    continue;
+                }
+
+                if crate::helpers::MptAmount::parse(&obj["Amount"])
+                    .map_err(|_| format!("Escrow at {key} has invalid MPT Amount"))?
+                    .is_some()
+                {
                     continue;
                 }
 
@@ -130,6 +138,29 @@ mod tests {
             escrow_bytes(&MAX_XRP_DROPS.to_string()),
         );
         assert!(check.check(&changes, 100, 100, None).is_ok());
+    }
+
+    #[test]
+    fn mpt_escrow_requires_a_valid_issuance_id_and_positive_integral_units() {
+        let id = "11".repeat(24);
+        for (issuance, value, valid) in [
+            (id.as_str(), "9223372036854775807", true),
+            (&id, "9223372036854775808", false),
+            (&id, "0", false),
+            (&id, "-1", false),
+            (&id, "1.5", false),
+            ("AB", "1", false),
+        ] {
+            let mut changes = empty_changes();
+            let entry = serde_json::json!({
+                "LedgerEntryType": "Escrow",
+                "Amount": {"mpt_issuance_id": issuance, "value": value},
+            });
+            changes
+                .inserts
+                .insert(Hash256::ZERO, serde_json::to_vec(&entry).unwrap());
+            assert_eq!(NoZeroEscrow.check(&changes, 100, 100, None).is_ok(), valid);
+        }
     }
 
     #[test]

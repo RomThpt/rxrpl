@@ -1,4 +1,5 @@
-use rxrpl_protocol::TransactionResult;
+use rxrpl_primitives::{AccountId, Hash256};
+use rxrpl_protocol::{TransactionResult, keylet};
 use serde_json::Value;
 
 /// Extract an IOU Amount object from a transaction.
@@ -12,6 +13,38 @@ pub fn get_iou_amount(tx: &Value) -> Option<(&str, &str, &str)> {
     let issuer = amount.get("issuer")?.as_str()?;
     let value = amount.get("value")?.as_str()?;
     Some((currency, issuer, value))
+}
+
+/// Positive integral MPT amount used by payments and escrows. The wire ID
+/// contains the issuance sequence and issuer, not the issuance ledger key.
+pub(crate) struct MptAmount {
+    pub issuance_id: [u8; 24],
+    pub issuance_key: Hash256,
+    pub issuer: AccountId,
+    pub value: u64,
+}
+
+impl MptAmount {
+    pub fn parse(amount: &Value) -> Result<Option<Self>, TransactionResult> {
+        let Some(id) = amount.get("mpt_issuance_id") else {
+            return Ok(None);
+        };
+        let id = id.as_str().ok_or(TransactionResult::TemBadAmount)?;
+        let mut issuance_id = [0; 24];
+        hex::decode_to_slice(id, &mut issuance_id).map_err(|_| TransactionResult::TemBadAmount)?;
+        let sequence = u32::from_be_bytes(issuance_id[..4].try_into().unwrap());
+        let issuer = AccountId::from_slice(&issuance_id[4..])
+            .map_err(|_| TransactionResult::TemBadAmount)?;
+        let value = get_u64_str_field(amount, "value")
+            .filter(|v| *v > 0 && *v <= i64::MAX as u64)
+            .ok_or(TransactionResult::TemBadAmount)?;
+        Ok(Some(Self {
+            issuance_id,
+            issuance_key: keylet::mptoken_issuance(&issuer, sequence),
+            issuer,
+            value,
+        }))
+    }
 }
 
 /// Access an array field from a transaction JSON.

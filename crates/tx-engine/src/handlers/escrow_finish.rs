@@ -3,7 +3,7 @@ use rxrpl_protocol::flags::account_root::LSF_DEPOSIT_AUTH;
 use rxrpl_protocol::{TransactionResult, keylet};
 
 use super::escrow::{
-    self, IouAmount, account_field, adjust_owner_count, apply_escrow, escrow_key, read_entry,
+    self, TokenAmount, account_field, adjust_owner_count, apply_escrow, escrow_key, read_entry,
     token_escrow, unlink_escrow, unlink_issuer, update_entry,
 };
 use super::payment::{authorized_payment_credentials, payment_credential_ids};
@@ -41,10 +41,9 @@ impl Transactor for EscrowFinishTransactor {
             let key = escrow_key(ctx.tx)?;
             let entry = read_entry(ctx.view, &key)?.ok_or(TransactionResult::TecNoTarget)?;
             if !entry["Amount"].is_string() {
-                let amount = IouAmount::parse(&entry)?;
+                let amount = TokenAmount::parse(&entry, ctx.rules)?;
                 let dest = account_field(&entry, "Destination")?;
-                amount.require_auth(ctx.view, ctx.rules, &dest)?;
-                amount.check_deep_freeze(ctx.view, &dest)?;
+                amount.check_unlock(ctx.view, ctx.rules, &dest, false)?;
             }
         }
         Ok(())
@@ -112,11 +111,11 @@ impl Transactor for EscrowFinishTransactor {
             if !token_escrow(ctx.rules) {
                 return Err(TransactionResult::TemDisabled);
             }
-            let amount = IouAmount::parse(&entry)?;
+            let amount = TokenAmount::parse(&entry, ctx.rules)?;
             let locked_rate =
                 helpers::get_u32_field(&entry, "TransferRate").unwrap_or(escrow::PARITY_RATE);
             amount.unlock(ctx, locked_rate, &owner, &dest, false)?;
-            unlink_issuer(ctx.view, &key, &entry, &amount.issuer)?;
+            unlink_issuer(ctx.view, &key, &entry, amount.issuer())?;
             // Finish explicitly updates the destination even if its XRP and
             // owner count did not change.
             let dest_account =

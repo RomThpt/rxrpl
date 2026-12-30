@@ -12,12 +12,14 @@ use rxrpl_protocol::{TransactionResult, keylet};
 use serde_json::{Value, json};
 
 use crate::amount_helpers::add_stamount_iou;
-use crate::helpers;
+use crate::helpers::{self, MptAmount};
 use crate::owner_dir::{
     add_to_owner_dir, remove_from_owner_dir_page, remove_from_owner_dir_page_keep_root,
 };
 use crate::transactor::ApplyContext;
 use crate::view::{apply_view::ApplyView, read_view::ReadView};
+
+mod mpt;
 
 pub(super) const PARITY_RATE: u32 = 1_000_000_000;
 pub(super) const LSF_ALLOW_TRUST_LINE_LOCKING: u32 = 0x4000_0000;
@@ -158,6 +160,98 @@ fn unlink(
         remove_from_owner_dir_page_keep_root(view, owner, page, key)
     } else {
         remove_from_owner_dir_page(view, owner, page, key)
+    }
+}
+
+pub(super) enum TokenAmount {
+    Iou(IouAmount),
+    Mpt(MptAmount),
+}
+
+impl TokenAmount {
+    pub fn parse(entry: &Value, rules: &Rules) -> Result<Self, TransactionResult> {
+        let amount = &entry["Amount"];
+        if amount.get("mpt_issuance_id").is_some() && !rules.enabled(&feature_id("MPTokensV1")) {
+            return Err(TransactionResult::TemDisabled);
+        }
+        match MptAmount::parse(amount)? {
+            Some(mpt) => Ok(Self::Mpt(mpt)),
+            None => IouAmount::parse(entry).map(Self::Iou),
+        }
+    }
+
+    pub fn current_rate(&self, view: &dyn ReadView) -> Result<u32, TransactionResult> {
+        match self {
+            Self::Iou(iou) => iou.current_rate(view),
+            Self::Mpt(mpt) => mpt.current_rate(view),
+        }
+    }
+
+    pub fn check_lock(
+        &self,
+        view: &dyn ReadView,
+        rules: &Rules,
+        owner: &AccountId,
+        destination: &AccountId,
+    ) -> Result<(), TransactionResult> {
+        match self {
+            Self::Iou(iou) => iou.check_lock(view, rules, owner, destination),
+            Self::Mpt(mpt) => mpt.check_lock(view, rules, owner, destination),
+        }
+    }
+
+    pub fn lock(
+        &self,
+        ctx: &mut ApplyContext<'_>,
+        owner: &AccountId,
+    ) -> Result<(), TransactionResult> {
+        match self {
+            Self::Iou(iou) => iou.lock(ctx, owner),
+            Self::Mpt(mpt) => mpt.lock(ctx.view, owner),
+        }
+    }
+
+    pub fn check_unlock(
+        &self,
+        view: &dyn ReadView,
+        rules: &Rules,
+        receiver: &AccountId,
+        is_cancel: bool,
+    ) -> Result<(), TransactionResult> {
+        match self {
+            Self::Iou(iou) => {
+                if is_cancel && *receiver == iou.issuer {
+                    return Err(TransactionResult::TecInternalError);
+                }
+                iou.require_auth(view, rules, receiver)?;
+                if !is_cancel {
+                    iou.check_deep_freeze(view, receiver)?;
+                }
+                Ok(())
+            }
+            Self::Mpt(mpt) => mpt.check_unlock(view, rules, receiver, is_cancel),
+        }
+    }
+
+    pub fn unlock(
+        &self,
+        ctx: &mut ApplyContext<'_>,
+        locked_rate: u32,
+        sender: &AccountId,
+        receiver: &AccountId,
+        is_cancel: bool,
+    ) -> Result<(), TransactionResult> {
+        match self {
+            Self::Iou(iou) => iou.unlock(ctx, locked_rate, sender, receiver, is_cancel),
+            Self::Mpt(mpt) => mpt.unlock(ctx, locked_rate, sender, receiver),
+        }
+    }
+
+    pub fn issuer(&self) -> &AccountId {
+        match self {
+            Self::Iou(iou) => &iou.issuer,
+            Self::Mpt(mpt) => &mpt.issuer,
+        }
     }
 }
 

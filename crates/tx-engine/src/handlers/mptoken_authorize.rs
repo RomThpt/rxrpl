@@ -31,6 +31,29 @@ pub(crate) fn parse_issuance_id(tx: &Value) -> Result<(Hash256, Vec<u8>), Transa
     Ok((keylet::mptoken_issuance(&issuer, seq), bytes))
 }
 
+/// Insert an empty holding. Each caller checks its transaction-specific
+/// reserve requirement and adjusts the holder's owner count.
+pub(super) fn create_mptoken(
+    view: &mut dyn crate::view::ApplyView,
+    key: &Hash256,
+    holder: &AccountId,
+    issuance_id: &str,
+) -> Result<(), TransactionResult> {
+    let owner_node = crate::owner_dir::add_to_owner_dir(view, holder, key)?;
+    let token = serde_json::json!({
+        "LedgerEntryType": "MPToken",
+        "Account": rxrpl_codec::address::classic::encode_account_id(holder),
+        "MPTokenIssuanceID": issuance_id,
+        "Flags": 0,
+        "OwnerNode": format!("{owner_node:016X}"),
+        "PreviousTxnID": Hash256::ZERO.to_string(),
+        "PreviousTxnLgrSeq": 0,
+    });
+    let bytes = serde_json::to_vec(&token).map_err(|_| TransactionResult::TefInternal)?;
+    view.insert(*key, bytes)
+        .map_err(|_| TransactionResult::TefInternal)
+}
+
 impl Transactor for MPTokenAuthorizeTransactor {
     fn preflight(&self, ctx: &PreflightContext<'_>) -> Result<(), TransactionResult> {
         if !ctx.rules.enabled(&feature_id("MPTokensV1")) {
@@ -154,26 +177,8 @@ impl Transactor for MPTokenAuthorizeTransactor {
                     return Err(TransactionResult::TecInsufficientReserve);
                 }
 
-                // Create MPToken entry (holder opt-in). MPTAmount defaults to 0
-                // and is omitted; rippled sets sfFlags to 0 and records the
-                // owner-directory page in the SoeRequired sfOwnerNode.
                 let mptoken_key = keylet::mptoken(issuance_key.as_bytes(), holder_id);
-                let owner_node =
-                    crate::owner_dir::add_to_owner_dir(ctx.view, holder_id, &mptoken_key)?;
-                let mptoken = serde_json::json!({
-                    "LedgerEntryType": "MPToken",
-                    "Account": account_str,
-                    "MPTokenIssuanceID": issuance_id_hex,
-                    "Flags": 0,
-                    "OwnerNode": format!("{owner_node:016X}"),
-                    "PreviousTxnID": "0000000000000000000000000000000000000000000000000000000000000000",
-                    "PreviousTxnLgrSeq": 0,
-                });
-                let mptoken_data =
-                    serde_json::to_vec(&mptoken).map_err(|_| TransactionResult::TefInternal)?;
-                ctx.view
-                    .insert(mptoken_key, mptoken_data)
-                    .map_err(|_| TransactionResult::TefInternal)?;
+                create_mptoken(ctx.view, &mptoken_key, holder_id, &issuance_id_hex)?;
 
                 helpers::adjust_owner_count(&mut acct, 1);
 
