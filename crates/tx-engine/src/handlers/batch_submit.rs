@@ -138,6 +138,20 @@ pub(crate) fn check_contents(
         if crate::TxEngine::is_pseudo_transaction(&kind) {
             return Err(Ter::TemInvalidInnerBatch);
         }
+        // A disabled child invalidates the parent before its fee and sequence
+        // are consumed. V1_1 also enables the original five NFT operations.
+        if matches!(
+            kind,
+            TransactionType::NFTokenMint
+                | TransactionType::NFTokenBurn
+                | TransactionType::NFTokenCreateOffer
+                | TransactionType::NFTokenAcceptOffer
+                | TransactionType::NFTokenCancelOffer
+        ) && !ctx.rules.enabled(&feature_id("NonFungibleTokensV1_1"))
+            && !ctx.rules.enabled(&feature_id("NonFungibleTokensV1"))
+        {
+            return Err(Ter::TemInvalidInnerBatch);
+        }
         let handler = registry.get(&kind).ok_or(Ter::TemInvalidInnerBatch)?;
         let input = handler_input(inner);
         let inner_ctx = PreflightContext { tx: &input, ..*ctx };
