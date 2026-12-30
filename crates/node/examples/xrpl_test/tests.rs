@@ -18,7 +18,7 @@ fn execute(data: &Value) -> Value {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("test.json");
     fs::write(&file, data.to_string()).unwrap();
-    report(&file, &TxEngine::new(registry()))
+    report(&file, &TxEngine::new(registry()), &Scopes::default())
 }
 
 #[test]
@@ -101,20 +101,169 @@ fn dependency_provides_ledger_but_never_counts_as_an_assertion() {
         json!({"depends_on":"parent","steps":data["steps"]}).to_string(),
     )
     .unwrap();
-    assert_eq!(report(&file, &engine)["status"], "blocked");
+    let scopes = Scopes::default();
+    assert_eq!(report(&file, &engine, &scopes)["status"], "blocked");
     fs::write(
         &parent,
         json!({"env":data["env"],"steps":[{"op":"close"}]}).to_string(),
     )
     .unwrap();
-    let row = report(&file, &engine);
+    let row = report(&file, &engine, &scopes);
     assert_eq!(row["status"], "passed", "{row}");
     assert_eq!(row["checked"], 1);
     fs::copy(&file, &parent).unwrap();
     assert!(
-        report(&file, &engine)["detail"]
+        report(&file, &engine, &scopes)["detail"]
             .as_str()
             .unwrap()
             .contains("cyclic")
     );
+}
+
+fn write_scoped(dir: &Path, name: &str, data: &Value, mut plan: Value) -> Value {
+    let bytes = serde_json::to_vec(data).unwrap();
+    plan["sha256"] = json!(hex::encode(rxrpl_crypto::sha256(&bytes)));
+    fs::write(dir.join(name), bytes).unwrap();
+    plan
+}
+
+#[test]
+fn restored_environment_requires_exact_source_and_target_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let suite = dir.path().join("Suite");
+    fs::create_dir(&suite).unwrap();
+    let child = suite.join("child.json");
+    let parent = suite.join("parent.json");
+    let data = fixture();
+    let engine = TxEngine::new(registry());
+    let scopes: Scopes = serde_json::from_value(json!({
+        "Suite/parent.json": write_scoped(&suite, "parent.json", &data, json!({})),
+        "Suite/child.json": write_scoped(&suite, "child.json", &json!({"steps": data["steps"]}),
+            json!({"env_from": "parent"}))
+    }))
+    .unwrap();
+    assert_eq!(
+        report(&child, &engine, &Scopes::default())["status"],
+        "invalid"
+    );
+    let row = report(&child, &engine, &scopes);
+    assert_eq!(row["status"], "passed", "{row}");
+    assert_eq!(row["checked"], 1);
+    assert_eq!(row["restored_scopes"], 1);
+    fs::rename(&parent, suite.join("moved.json")).unwrap();
+    assert_eq!(report(&child, &engine, &scopes)["status"], "invalid");
+    fs::write(&parent, format!("{data}\n")).unwrap();
+    assert!(
+        report(&child, &engine, &scopes)["detail"]
+            .as_str()
+            .unwrap()
+            .contains("changed: Suite/parent")
+    );
+    fs::write(&child, data.to_string()).unwrap();
+    assert!(
+        report(&child, &engine, &scopes)["detail"]
+            .as_str()
+            .unwrap()
+            .contains("changed: Suite/child")
+    );
+}
+
+#[test]
+fn replay_checks_each_side_of_a_reset_and_keeps_failed_dependencies_blocking() {
+    let dir = tempfile::tempdir().unwrap();
+    let suite = dir.path().join("Suite");
+    fs::create_dir(&suite).unwrap();
+    let child = suite.join("child.json");
+    let engine = TxEngine::new(registry());
+    let mut parent = fixture();
+    let mut data = fixture();
+    let tx = data["steps"][0].clone();
+    data["steps"] = json!([tx, {"op":"close"}, tx]);
+    for (failure, expected, checked) in [
+        ("none", "passed", 2),
+        ("first", "diverged", 0),
+        ("last", "diverged", 1),
+        ("parent", "blocked", 0),
+    ] {
+        parent["steps"][0]["expect_ter"] = if failure == "parent" {
+            json!("tesSUCCESS")
+        } else {
+            tx["expect_ter"].clone()
+        };
+        for (i, label) in [(0, "first"), (2, "last")] {
+            data["steps"][i]["expect_ter"] = if failure == label {
+                json!("tesSUCCESS")
+            } else {
+                tx["expect_ter"].clone()
+            };
+        }
+        let scopes: Scopes = serde_json::from_value(json!({
+            "Suite/parent.json": write_scoped(&suite, "parent.json", &parent, json!({})),
+            "Suite/child.json": write_scoped(&suite, "child.json", &data, json!({"after":"parent", "reset_before":3})),
+        })).unwrap();
+        let row = report(&child, &engine, &scopes);
+        assert_eq!(row["status"], expected, "{row}");
+        assert_eq!(row["checked"], checked, "{row}");
+        assert_eq!(row["restored_scopes"], 1);
+    }
+}
+
+#[test]
+fn fresh_setup_can_read_only_the_independently_recorded_preamble() {
+    let dir = tempfile::tempdir().unwrap();
+    let suite = dir.path().join("Suite");
+    fs::create_dir(&suite).unwrap();
+    let child = suite.join("child.json");
+    let engine = TxEngine::new(registry());
+    let mut parent = fixture();
+    let mut data = fixture();
+    data["steps"][0]["ledger_seq"] = json!(4);
+    data["steps"][0]["parent_close_time"] = json!(10);
+    for (op, expected) in [
+        ("close", "passed"),
+        ("tx", "invalid"),
+        ("modify_state", "invalid"),
+    ] {
+        parent["steps"] = json!([parent["steps"][0], {"op":op}]);
+        let scopes: Scopes = serde_json::from_value(json!({
+            "Suite/parent.json": write_scoped(&suite, "parent.json", &parent, json!({"reset_before":2})),
+            "Suite/child.json": write_scoped(&suite, "child.json", &data, json!({"setup_from":"parent"})),
+        })).unwrap();
+        let row = report(&child, &engine, &scopes);
+        assert_eq!(row["status"], expected, "{row}");
+    }
+}
+
+#[test]
+fn restored_inputs_cannot_turn_into_setup_only_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let suite = dir.path().join("BookDirs");
+    fs::create_dir(&suite).unwrap();
+    let file = suite.join("default.json");
+    fs::write(&file, r#"{"steps":[]}"#).unwrap();
+    let engine = TxEngine::new(registry());
+    assert_eq!(
+        report(&file, &engine, &Scopes::default())["status"],
+        "no_transactions"
+    );
+    assert_eq!(
+        report(&file, &engine, &Scopes::recorded())["status"],
+        "invalid"
+    );
+}
+
+#[test]
+fn amendment_override_only_applies_before_the_fresh_environment() {
+    let data = fixture();
+    let scopes = Scopes::default();
+    let plan =
+        serde_json::from_value(json!({"sha256":"", "initial_without":"TicketBatch"})).unwrap();
+    let initial = scopes
+        .initial(Path::new("test.json"), &plan, data.get("env"))
+        .unwrap()
+        .unwrap();
+    let fresh = scopes::fresh(data.get("env")).unwrap();
+    let id = rxrpl_amendment::feature_id("TicketBatch");
+    assert!(!initial.rules.enabled(&id));
+    assert!(fresh.rules.enabled(&id));
 }

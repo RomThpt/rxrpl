@@ -1,0 +1,71 @@
+{
+  "BookDirs/default.json": {
+    "initial_without": "PermissionedDEX",
+    "reset_before": 251,
+    "sha256": "4daf2378d21357e3dddc205e868b1198632949410ce35f8f78dc84258b2dbff9"
+  },
+  "Credentials/Create_for_subject..json": {
+    "env_from": "Create_for_themself.",
+    "sha256": "b6975893413b2542ef5cafdf9e1f60fa29ed3ec5d9360ff7711ba3230d29b3f6"
+  },
+  "Credentials/Create_for_themself..json": {
+    "reset_before": 5,
+    "sha256": "e301f7614837868cfab4a98cbeae7544b07ee3e1e660e05d06ff337953ae8d6f"
+  },
+  "Credentials/CredentialsAccept_fail,_expired_credentials..json": {
+    "reset_before": 5,
+    "sha256": "3d27777fe39fcb477be0932b23e612a12c01e8ee16610465664baad200398470"
+  },
+  "Credentials/CredentialsAccept_fail,_invalid_Issuer_account..json": {
+    "sha256": "b1cf8afdda1f4a2fbca1cd6cd0d0e96b2a6c2c4089b8c4d861bbe78eb983a4ff"
+  },
+  "Credentials/CredentialsAccept_fail,_invalid_credentialType_param..json": {
+    "after": "CredentialsAccept_fail,_invalid_Issuer_account.",
+    "reset_before": 2,
+    "sha256": "ced0024a243ccbb22865f0ea386a27ca2918dfb511ac4a0c16f7af7040c103b7"
+  },
+  "Credentials/CredentialsAccept_fail,_issuer_doesn't_exist..json": {
+    "reset_before": 266,
+    "setup_from": "CredentialsAccept_fail,_expired_credentials.",
+    "sha256": "7fa9e72b9a8777b8881e346fc67e6dc86e593a5da2a9f9a8546d7f89dfe1ea75"
+  },
+  "Credentials/CredentialsAccept_fail,_not_enough_reserve..json": {
+    "after": "CredentialsAccept_fail,_invalid_credentialType_param.",
+    "reset_before": 5,
+    "sha256": "b446bac15186bc8f3c77dbb117a9e6ab6f541a2c2b9fc0dc08280b15ec6c5fca"
+  },
+  "Credentials/Credentials_fail,_directory_full.json": {
+    "reset_before": 10,
+    "sha256": "44e09f5d270d66cef59f98135b2dd166feb4006a5ed78ca8e7043feb8cd2b155"
+  },
+  "Credentials/Credentials_fail,_not_enough_reserve..json": {
+    "after": "Credentials_fail,_subject_doesn't_exist.",
+    "reset_before": 3,
+    "sha256": "6a8f7d354bb57a7a6b51342b048e9257721d3b5b393890dcb309e888e855ab85"
+  },
+  "Credentials/Credentials_fail,_subject_doesn't_exist..json": {
+    "reset_before": 2,
+    "setup_from": "Credentials_fail,_directory_full",
+    "sha256": "14e09563822978c9937b008341bd6b64bc7dd7f7b832c1235b9c36fd55b67857"
+  },
+  "Credentials/Delete_by_issuer.json": {
+    "reset_before": 5,
+    "sha256": "199816f304a69d327db20645a4c664fdecb96aac0c6d475709f6d946e8f9b8f7"
+  },
+  "Vault/XRP_delete_empty_vault.json": {
+    "after": "XRP_fail_to_delete_because_wrong_owner",
+    "reset_before": 2,
+    "sha256": "737a0964f7fc581992e7b9a2225ed579ba0a92d87d1c635ab7e4b8e20c4ada0f"
+  },
+  "Vault/XRP_fail_to_delete_because_wrong_owner.json": {
+    "sha256": "0892de17c6e3d0fd8e493dd8462837da2b39e4e36da609125eded589a589e7f1"
+  },
+  "Vault/XRP_fail_to_deposit_more_than_assets_held.json": {
+    "after": "default",
+    "sha256": "a998114f8a8f43d09c284fa5ee5c04c3256df8d33fa6866d442ef1adc26b8648"
+  },
+  "Vault/default.json": {
+    "env_from": "XRP_delete_empty_vault",
+    "sha256": "38187121be2a89c547a8d2a06a5fa26bc490d092486f45179f8a6c3b2027c34b"
+  }
+}
