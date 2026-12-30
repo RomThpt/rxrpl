@@ -388,20 +388,97 @@ async fn validators_returns_empty_domains_when_unattached() {
 // -- peers handler tests --
 
 #[tokio::test]
-async fn peers_returns_shape() {
+async fn peers_without_overlay_is_empty() {
     let ctx = test_ctx_with_ledger();
-    let params = json!({});
-
-    let result = rxrpl_rpc_server::handlers::peers(params, &ctx)
+    let result = rxrpl_rpc_server::handlers::peers(json!({}), &ctx)
         .await
         .unwrap();
+    assert_eq!(result, json!({"peers": [], "peer_count": 0, "cluster": {}}));
+}
 
-    // Required fields per rippled `peers` response contract.
-    assert!(result["peers"].is_array(), "peers must be an array");
-    assert!(
-        result["peer_count"].is_u64() || result["peer_count"].is_number(),
-        "peer_count must be numeric"
-    );
+#[tokio::test]
+async fn peers_tracks_connections_replacements_and_disconnects() {
+    use rxrpl_codec::address::base58::base58check_decode;
+    use rxrpl_overlay::{PeerInfo, PeerSet, peer_set::PeerSoftware};
+    use rxrpl_primitives::Hash256;
+    use rxrpl_rpc_server::handlers::peers;
+    use std::time::{Duration, Instant};
+
+    fn peer(id: u8, address: &str, inbound: bool) -> PeerInfo {
+        PeerInfo {
+            node_id: Hash256::new([id; 32]),
+            address: address.into(),
+            inbound,
+            public_key: Vec::new(),
+            connected_at: Instant::now() - Duration::from_secs(10),
+            ledger_seq: 42.into(),
+            reputation: Default::default(),
+            scoring: Default::default(),
+            rate_limiter: Default::default(),
+            software: PeerSoftware::Unknown,
+        }
+    }
+
+    let mut ctx = test_ctx_with_ledger();
+    let set = Arc::new(PeerSet::new(4, 0, 4));
+    ctx.attach_peer_set(Arc::clone(&set));
+    let key = "n9LXMXFTeVL6o9fxdFHfeVZWf6YzWCBzt7YyeK1HV7wZ4ZFRNgUV";
+    let mut inbound = peer(1, "[::1]:45000", true);
+    inbound.public_key = base58check_decode(key).unwrap()[1..].to_vec();
+    inbound.software = PeerSoftware::parse("rippled-2.6.2");
+    inbound.reputation.record_ping_latency(37);
+    let inbound_id = inbound.node_id;
+    let outbound = peer(2, "127.0.0.1:51235", false);
+    let outbound_id = outbound.node_id;
+    assert!(set.add(Arc::new(inbound)));
+    assert!(set.add(Arc::new(outbound)));
+
+    let result = peers(json!({}), &ctx).await.unwrap();
+    let rows = result["peers"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(result["peer_count"], rows.len());
+    assert_eq!(ctx.peer_count(), rows.len());
+    let inbound = rows
+        .iter()
+        .find(|row| row["address"] == "[::1]:45000")
+        .unwrap();
+    assert_eq!(inbound["public_key"], key);
+    assert_eq!(inbound["inbound"], true);
+    assert_eq!(inbound["version"], "rippled-2.6.2");
+    assert_eq!(inbound["latency"], 37);
+    assert!(inbound["uptime"].as_u64().unwrap() >= 10);
+    let outbound = rows
+        .iter()
+        .find(|row| row["address"] == "127.0.0.1:51235")
+        .unwrap();
+    // Only address and uptime are available. The sequence is not a ledger hash.
+    assert!(outbound["uptime"].as_u64().unwrap() >= 10);
+    assert_eq!(outbound.as_object().unwrap().len(), 2);
+
+    set.remove(&inbound_id).unwrap();
+    assert!(set.add(Arc::new(peer(2, "127.0.0.1:51236", false))));
+    let result = peers(json!({}), &ctx).await.unwrap();
+    assert_eq!(result["peer_count"], 1);
+    assert_eq!(result["peers"].as_array().unwrap().len(), 1);
+    assert_eq!(result["peers"][0]["address"], "127.0.0.1:51236");
+
+    set.remove(&outbound_id).unwrap();
+    let result = peers(json!({}), &ctx).await.unwrap();
+    assert_eq!(result, json!({"peers": [], "peer_count": 0, "cluster": {}}));
+}
+
+#[tokio::test]
+async fn peers_requires_admin() {
+    use rxrpl_rpc_server::role::{ConnectionRole, RequestContext};
+    use rxrpl_rpc_server::{RpcServerError, router};
+
+    let ctx = test_ctx_with_ledger();
+    let request = RequestContext {
+        role: ConnectionRole::Public,
+        api_version: Default::default(),
+    };
+    let result = router::dispatch("peers", json!({}), &ctx, &request).await;
+    assert!(matches!(result, Err(RpcServerError::NoPermission(_))));
 }
 
 // -- validators handler tests --

@@ -485,6 +485,14 @@ impl ServerContext {
         self.peer_set.as_ref().map(|s| s.len()).unwrap_or(0)
     }
 
+    /// Snapshot established connections without holding overlay locks during serialization.
+    pub(crate) fn connected_peers(&self) -> Vec<Arc<rxrpl_overlay::PeerInfo>> {
+        self.peer_set
+            .as_ref()
+            .map(|set| set.all_peers())
+            .unwrap_or_default()
+    }
+
     /// Attach a shared last-close snapshot (populated by Node on each
     /// `close_consensus_round`). Same Arc::get_mut constraint as
     /// `attach_validator_list_status`.

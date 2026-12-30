@@ -27,7 +27,7 @@ pub struct PeerSet {
     inbound_count: AtomicUsize,
 }
 
-/// Software identity of a remote peer (parsed from `User-Agent` header).
+/// Software identity of a remote peer (parsed from `User-Agent` or `Server`).
 ///
 /// Used for telemetry and (in the future) protocol-version-specific behavior.
 /// The wire layer is unified on rippled format and does not branch on this.
@@ -37,14 +37,14 @@ pub enum PeerSoftware {
     Rxrpl(String),
     /// A rippled node. Carries the version string.
     Rippled(String),
-    /// Anything else. Carries the raw `User-Agent` value.
+    /// Anything else. Carries the raw header value.
     Other(String),
-    /// Peer did not advertise a `User-Agent`.
+    /// Peer did not advertise its software.
     Unknown,
 }
 
 impl PeerSoftware {
-    /// Parse a raw `User-Agent` header value (e.g. `rippled-2.5.0` or `rxrpl/0.1.0`).
+    /// Parse a software header value (e.g. `rippled-2.5.0` or `rxrpl/0.1.0`).
     pub fn parse(ua: &str) -> Self {
         let trimmed = ua.trim();
         if trimmed.is_empty() {
@@ -63,6 +63,16 @@ impl PeerSoftware {
             PeerSoftware::Rippled(rest.to_string())
         } else {
             PeerSoftware::Other(trimmed.to_string())
+        }
+    }
+
+    /// Version reported by the crawl endpoint and the peers RPC.
+    pub fn version(&self) -> Option<String> {
+        match self {
+            Self::Rxrpl(v) => Some(format!("rxrpl-{v}")),
+            Self::Rippled(v) => Some(format!("rippled-{v}")),
+            Self::Other(s) => Some(s.clone()),
+            Self::Unknown => None,
         }
     }
 }
@@ -88,8 +98,16 @@ pub struct PeerInfo {
     pub scoring: PeerScore,
     /// Per-peer message rate limiter.
     pub rate_limiter: PeerRateLimiter,
-    /// Peer's software identity from the handshake `User-Agent` header.
+    /// Peer's software identity from the handshake.
     pub software: PeerSoftware,
+}
+
+impl PeerInfo {
+    /// Base58 NodePublic from the handshake, when a node key is available.
+    pub fn public_key_base58(&self) -> Option<String> {
+        (self.public_key.len() == 33 && matches!(self.public_key[0], 0x02 | 0x03 | 0xED))
+            .then(|| crate::handshake::encode_node_public_key(&self.public_key))
+    }
 }
 
 impl PeerSet {
