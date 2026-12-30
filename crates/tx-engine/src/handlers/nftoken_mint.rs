@@ -114,6 +114,14 @@ impl Transactor for NFTokenMintTransactor {
                 return Err(TransactionResult::TecNoPermission);
             }
         }
+        if ctx.tx.get("Amount").is_some() {
+            if helpers::get_u32_field(ctx.tx, "Expiration")
+                .is_some_and(|exp| exp <= ctx.view.parent_close_time())
+            {
+                return Err(TransactionResult::TecExpired);
+            }
+            super::nftoken_create_offer::check_offer_destination(ctx)?;
+        }
         Ok(())
     }
 
@@ -338,6 +346,49 @@ mod tests {
             .put_state(key, serde_json::to_vec(&account).unwrap())
             .unwrap();
         ledger
+    }
+
+    #[test]
+    fn mint_offer_checks_expiry_and_destination_after_issuer() {
+        let mut ledger = setup_ledger();
+        ledger.header.parent_close_time = 100;
+        let dest = "rPT1Sjq2YGrBMTttX4GZHjKu9dyfzbpAYe";
+        let key = keylet::account(&decode_account_id(dest).unwrap());
+        let enabled = Rules::from_enabled(["NFTokenMintOffer", "DisallowIncoming"].map(feature_id));
+        let disabled = Rules::from_enabled([feature_id("NFTokenMintOffer")]);
+        let check = |ledger: &Ledger, tx: &Value, rules: &Rules| {
+            NFTokenMintTransactor.preclaim(&PreclaimContext {
+                tx,
+                view: &LedgerView::new(ledger),
+                rules,
+            })
+        };
+        let mut tx = json!({"Account":MINTER,"TransactionType":"NFTokenMint","Amount":"1","Destination":dest,"Expiration":100});
+        assert_eq!(
+            check(&ledger, &tx, &enabled),
+            Err(TransactionResult::TecExpired)
+        );
+        let mut delegated = tx.clone();
+        delegated["Issuer"] = json!(dest);
+        assert_eq!(
+            check(&ledger, &delegated, &enabled),
+            Err(TransactionResult::TecNoIssuer)
+        );
+        tx["Expiration"] = json!(101);
+        for rules in [&enabled, &disabled] {
+            assert_eq!(check(&ledger, &tx, rules), Err(TransactionResult::TecNoDst));
+        }
+        for (flags, result) in [
+            (0x0400_0000, Err(TransactionResult::TecNoPermission)),
+            (0, Ok(())),
+        ] {
+            let root = json!({"Account":dest,"LedgerEntryType":"AccountRoot","Flags":flags});
+            ledger
+                .put_state(key, serde_json::to_vec(&root).unwrap())
+                .unwrap();
+            assert_eq!(check(&ledger, &tx, &enabled), result);
+            assert_eq!(check(&ledger, &tx, &disabled), Ok(()));
+        }
     }
 
     #[test]
