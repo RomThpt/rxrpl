@@ -9,13 +9,19 @@ use crate::context::ServerContext;
 use crate::error::RpcServerError;
 
 pub async fn tx(params: Value, ctx: &Arc<ServerContext>) -> Result<Value, RpcServerError> {
+    if params.get("transaction").is_some() && params.get("ctid").is_some() {
+        return Err(RpcServerError::InvalidParams(
+            "'transaction' and 'ctid' are mutually exclusive".into(),
+        ));
+    }
+
     let hash_str = params
         .get("transaction")
         .and_then(|v| v.as_str())
         .ok_or_else(|| RpcServerError::InvalidParams("missing 'transaction' field".into()))?;
 
-    let hash = Hash256::from_str(hash_str)
-        .map_err(|_| RpcServerError::InvalidParams("malformed 'transaction' hash".into()))?;
+    // xrpld doTxJson returns rpcNOT_IMPL when the transaction hash fails to parse.
+    let hash = Hash256::from_str(hash_str).map_err(|_| RpcServerError::NotImplemented)?;
 
     // In reporting mode, query the ledger store directly
     if ctx.reporting_mode {
