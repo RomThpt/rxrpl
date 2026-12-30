@@ -13,8 +13,6 @@ const LSF_DEFAULT_RIPPLE: u32 = 0x0080_0000;
 const LSF_DEPOSIT_AUTH: u32 = 0x0100_0000;
 const LSF_LOW_RESERVE: u32 = 0x0001_0000;
 const LSF_HIGH_RESERVE: u32 = 0x0002_0000;
-const LSF_LOW_NO_RIPPLE: u32 = 0x0010_0000;
-const LSF_HIGH_NO_RIPPLE: u32 = 0x0020_0000;
 const LSF_AMM_NODE: u32 = 0x0100_0000;
 
 const VOTE_WEIGHT_SCALE_FACTOR: u32 = 100_000;
@@ -356,7 +354,7 @@ fn send_leg(
 }
 
 enum LineKind {
-    /// LP-token line: holder side carries Reserve | NoRipple, holder owner +1.
+    /// LP-token line: reserve on the holder side with the holder's ripple default.
     Lp,
     /// AMM↔issuer pool line: AMM side carries lsfAMMNode | Reserve (no NoRipple),
     /// owner count handled by the caller (on the AMM account).
@@ -410,17 +408,8 @@ fn create_iou_line(
         (issuer_page, holder_page)
     };
 
-    // The reserve flag falls on the holder side. For an LP line the holder side
-    // also carries NoRipple; for an AMM pool line it carries lsfAMMNode and no
-    // NoRipple.
     let flags = match kind {
-        LineKind::Lp => {
-            if holder_is_low {
-                LSF_LOW_RESERVE | LSF_LOW_NO_RIPPLE
-            } else {
-                LSF_HIGH_RESERVE | LSF_HIGH_NO_RIPPLE
-            }
-        }
+        LineKind::Lp => amm_helpers::new_lp_line_flags(ctx.view, holder, holder_is_low)?,
         LineKind::AmmPool => {
             LSF_AMM_NODE
                 | if holder_is_low {
