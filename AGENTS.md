@@ -79,6 +79,9 @@ recorder sometimes changed testcase names after constructing a new Env.
 `scopes.json` pins the affected inputs and sources by SHA-256. It records
 boundaries from xrpld 2.6.2 in `Credentials_test.cpp`, `Vault_test.cpp`
 and `BookDirs_test.cpp`. A dependency must pass before its state is used.
+The standard JTx fee vote takes effect at open ledger 258 and every 256
+ledgers thereafter. Only the restored run supplies the five custom voting
+targets from `TxQ_test.cpp`, in drops. An Env reset restores genesis fees.
 Independent scopes may reuse a recorded configuration or a fresh suffix
 of funding and close steps. No state comes from transaction assertions.
 Compare `files_using_restored_scopes` and per-file `restored_scopes` with

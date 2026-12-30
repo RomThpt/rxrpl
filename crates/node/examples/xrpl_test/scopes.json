@@ -52,6 +52,46 @@
     "reset_before": 5,
     "sha256": "199816f304a69d327db20645a4c664fdecb96aac0c6d475709f6d946e8f9b8f7"
   },
+  "TxQMetaInfo/Re-execute_preflight.json": {
+    "fee_vote": {
+      "base_fee": 10,
+      "reserve_base": 1000,
+      "reserve_increment": 50
+    },
+    "sha256": "1430e3ae836903161f690263fab5952198767e1d0bef5675015e2e3336243514"
+  },
+  "TxQMetaInfo/Zero_reference_fee.json": {
+    "fee_vote": {
+      "base_fee": 0,
+      "reserve_base": 0,
+      "reserve_increment": 0
+    },
+    "sha256": "2b379d4cb5a08f4aa0aaed8df5508f98646e2f197324153c16d34de1b6927d8c"
+  },
+  "TxQPosNegFlows/In-flight_balance_checks.json": {
+    "fee_vote": {
+      "base_fee": 10,
+      "reserve_base": 200,
+      "reserve_increment": 50
+    },
+    "sha256": "3cdfede47be9651b8cc2af01107a5f1a1203038e59191251114ce86d8d6bb30e"
+  },
+  "TxQPosNegFlows/multi_tx_per_account.json": {
+    "fee_vote": {
+      "base_fee": 10,
+      "reserve_base": 200,
+      "reserve_increment": 50
+    },
+    "sha256": "5a3fa0c87a22857c863915d65df311029739d8cdc72976637fc03d293d304203"
+  },
+  "TxQPosNegFlows/unexpected_balance_change.json": {
+    "fee_vote": {
+      "base_fee": 10,
+      "reserve_base": 200,
+      "reserve_increment": 50
+    },
+    "sha256": "ac87003a2bd6f36ab7e4e24d7c0139aae9a421521cb00b980cd9375a7ac25b2d"
+  },
   "Vault/XRP_delete_empty_vault.json": {
     "after": "XRP_fail_to_delete_because_wrong_owner",
     "reset_before": 2,
