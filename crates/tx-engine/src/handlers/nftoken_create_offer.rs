@@ -16,6 +16,24 @@ use crate::transactor::{ApplyContext, PreclaimContext, PreflightContext, Transac
 
 const LSF_DISALLOW_INCOMING_NFTOKEN_OFFER: u32 = 0x0400_0000;
 
+/// Both standalone offers and offers attached to a mint use this check.
+pub(super) fn check_offer_destination(ctx: &PreclaimContext<'_>) -> Result<(), TransactionResult> {
+    let Some(dest) = helpers::get_str_field(ctx.tx, "Destination") else {
+        return Ok(());
+    };
+    let (_, destination) =
+        helpers::read_account_by_address(ctx.view, dest).map_err(|err| match err {
+            TransactionResult::TerNoAccount => TransactionResult::TecNoDst,
+            other => other,
+        })?;
+    if ctx.rules.enabled(&feature_id("DisallowIncoming"))
+        && helpers::get_flags(&destination) & LSF_DISALLOW_INCOMING_NFTOKEN_OFFER != 0
+    {
+        return Err(TransactionResult::TecNoPermission);
+    }
+    Ok(())
+}
+
 fn token_id(tx: &Value) -> Result<Hash256, TransactionResult> {
     helpers::get_str_field(tx, "NFTokenID")
         .and_then(|id| id.parse().ok())
@@ -198,16 +216,7 @@ impl Transactor for NFTokenCreateOfferTransactor {
             }
         }
 
-        if let Some(dest) = helpers::get_str_field(ctx.tx, "Destination") {
-            let (_, destination) =
-                helpers::read_account_by_address(ctx.view, dest).map_err(|err| match err {
-                    TransactionResult::TerNoAccount => TransactionResult::TecNoDst,
-                    other => other,
-                })?;
-            if helpers::get_flags(&destination) & LSF_DISALLOW_INCOMING_NFTOKEN_OFFER != 0 {
-                return Err(TransactionResult::TecNoPermission);
-            }
-        }
+        check_offer_destination(ctx)?;
         if let Some(owner) = owner {
             let (_, owner) =
                 helpers::read_account_by_address(ctx.view, owner).map_err(|err| match err {
@@ -487,7 +496,7 @@ mod tests {
     #[test]
     fn sell_offer_destination_must_exist_and_permit_offers() {
         let fees = FeeSettings::default();
-        let rules = Rules::new();
+        let rules = Rules::from_enabled([feature_id("DisallowIncoming")]);
         let tx = serde_json::json!({
             "TransactionType": "NFTokenCreateOffer",
             "Account": ACCOUNT,
