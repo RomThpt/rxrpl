@@ -91,13 +91,14 @@ impl Transactor for CredentialAcceptTransactor {
             &hex::decode(credential_type).map_err(|_| TransactionResult::TemMalformed)?,
         );
 
-        // Owner-reserve gate (rippled doApply, checked BEFORE expiration): the
-        // credential's reserve transfers to the subject on accept, so the subject
-        // must afford one more owned object. CLAIMED tec.
+        // Check the subject's pre-fee balance before expiration. On acceptance
+        // the subject takes over the issuer's reserve for this credential.
+        let prior_balance =
+            helpers::get_balance(&subject_acct).saturating_add(helpers::get_fee(ctx.tx));
         let reserve = ctx
             .fees
             .account_reserve(helpers::get_owner_count(&subject_acct) + 1);
-        if helpers::get_balance(&subject_acct) < reserve {
+        if prior_balance < reserve {
             return Err(TransactionResult::TecInsufficientReserve);
         }
 
@@ -154,7 +155,9 @@ impl Transactor for CredentialAcceptTransactor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::TxEngine;
     use crate::fees::FeeSettings;
+    use crate::registry::TransactorRegistry;
     use crate::transactor::{ApplyContext, PreclaimContext, PreflightContext};
     use crate::view::ledger_view::LedgerView;
     use crate::view::read_view::ReadView;
@@ -441,6 +444,56 @@ mod tests {
             serde_json::from_slice(&sandbox.read(&keylet::account(&bob_id)).unwrap()).unwrap();
         assert_eq!(issuer["OwnerCount"].as_u64().unwrap(), 0);
         assert_eq!(subject["OwnerCount"].as_u64().unwrap(), 1);
+    }
+
+    #[test]
+    fn engine_accept_transfers_reserve_at_the_pre_fee_threshold() {
+        let mut registry = TransactorRegistry::new();
+        crate::handlers::register_phase_c2(&mut registry);
+        let engine = TxEngine::new_without_sig_check(registry);
+        let fees = FeeSettings::default();
+        let reserve = fees.account_reserve(1);
+        let issuer_id = decode_account_id(ALICE).unwrap();
+        let subject_id = decode_account_id(BOB).unwrap();
+        let cred_key = keylet::credential(&subject_id, &issuer_id, b"KYC");
+        let tx = serde_json::json!({
+            "TransactionType": "CredentialAccept", "Account": BOB, "Issuer": ALICE,
+            "CredentialType": "4B5943", "Fee": "12", "Sequence": 1,
+        });
+
+        for (balance, expected) in [
+            (reserve - 1, TransactionResult::TecInsufficientReserve),
+            (reserve, TransactionResult::TesSuccess),
+        ] {
+            let mut ledger = setup_with_credential(false);
+            ledger
+                .put_state(
+                    keylet::account(&subject_id),
+                    serde_json::to_vec(&account(BOB, balance, 0)).unwrap(),
+                )
+                .unwrap();
+            let drops = ledger.header.drops;
+            assert_eq!(
+                engine.apply(&tx, &mut ledger, &rules(), &fees).unwrap(),
+                expected
+            );
+            ledger.close(0, 0).unwrap();
+            assert_eq!(ledger.header.drops, drops - 12);
+
+            let accepted = expected == TransactionResult::TesSuccess;
+            let view = LedgerView::new(&ledger);
+            let (_, subject) = helpers::read_account_by_address(&view, BOB).unwrap();
+            assert_eq!(helpers::get_balance(&subject), balance - 12);
+            assert_eq!(helpers::get_sequence(&subject), 2);
+            assert_eq!(helpers::get_owner_count(&subject), u32::from(accepted));
+            let (_, issuer) = helpers::read_account_by_address(&view, ALICE).unwrap();
+            assert_eq!(helpers::get_balance(&issuer), 100_000_000);
+            assert_eq!(helpers::get_sequence(&issuer), 1);
+            assert_eq!(helpers::get_owner_count(&issuer), u32::from(!accepted));
+            let cred: serde_json::Value =
+                serde_json::from_slice(&view.read(&cred_key).unwrap()).unwrap();
+            assert_eq!(helpers::get_flags(&cred) & LSF_ACCEPTED != 0, accepted);
+        }
     }
 
     #[test]

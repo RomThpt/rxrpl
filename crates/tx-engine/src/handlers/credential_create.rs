@@ -96,13 +96,13 @@ impl Transactor for CredentialCreateTransactor {
             }
         }
 
-        // Owner-reserve gate (rippled doApply): the issuer must afford the reserve
-        // for one more owned object. The engine consumed the fee centrally before
-        // apply, so `get_balance` is rippled's post-fee balance. CLAIMED tec.
+        // The engine has already charged the issuer. Restore the fee only for
+        // the reserve comparison, which uses rippled's mPriorBalance.
+        let prior_balance = helpers::get_balance(&account).saturating_add(helpers::get_fee(ctx.tx));
         let reserve = ctx
             .fees
             .account_reserve(helpers::get_owner_count(&account) + 1);
-        if helpers::get_balance(&account) < reserve {
+        if prior_balance < reserve {
             return Err(TransactionResult::TecInsufficientReserve);
         }
 
@@ -158,7 +158,9 @@ impl Transactor for CredentialCreateTransactor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::TxEngine;
     use crate::fees::FeeSettings;
+    use crate::registry::TransactorRegistry;
     use crate::transactor::{ApplyContext, PreclaimContext, PreflightContext};
     use crate::view::ledger_view::LedgerView;
     use crate::view::read_view::ReadView;
@@ -177,8 +179,12 @@ mod tests {
     }
 
     fn setup_two_accounts() -> Ledger {
+        setup_balances(100_000_000, 50_000_000)
+    }
+
+    fn setup_balances(issuer: u64, subject: u64) -> Ledger {
         let mut ledger = Ledger::genesis();
-        for (addr, balance) in [(ALICE, 100_000_000u64), (BOB, 50_000_000)] {
+        for (addr, balance) in [(ALICE, issuer), (BOB, subject)] {
             let id = decode_account_id(addr).unwrap();
             let key = keylet::account(&id);
             let account = serde_json::json!({
@@ -508,24 +514,64 @@ mod tests {
     }
 
     #[test]
+    fn engine_create_uses_issuer_balance_before_fee() {
+        let mut registry = TransactorRegistry::new();
+        crate::handlers::register_phase_c2(&mut registry);
+        let engine = TxEngine::new_without_sig_check(registry);
+        // Fees from rippled 2.6.2 CredentialsAccept fail, not enough reserve.
+        let fees = FeeSettings {
+            base_fee: 10,
+            reserve_base: 200_000_000,
+            reserve_increment: 50_000_000,
+        };
+        let reserve = fees.account_reserve(1);
+        let issuer_id = decode_account_id(ALICE).unwrap();
+        let subject_id = decode_account_id(BOB).unwrap();
+        let cred_key = keylet::credential(&subject_id, &issuer_id, b"KYC");
+        let tx = serde_json::json!({
+            "TransactionType": "CredentialCreate", "Account": ALICE, "Subject": BOB,
+            "CredentialType": "4B5943", "Fee": "10", "Sequence": 1,
+        });
+
+        for (balance, expected) in [
+            (reserve - 1, TransactionResult::TecInsufficientReserve),
+            (reserve, TransactionResult::TesSuccess),
+        ] {
+            let mut ledger = setup_balances(balance, fees.reserve_base);
+            let drops = ledger.header.drops;
+            assert_eq!(
+                engine.apply(&tx, &mut ledger, &rules(), &fees).unwrap(),
+                expected
+            );
+            ledger.close(0, 0).unwrap();
+            assert_eq!(ledger.header.drops, drops - 10);
+
+            let created = expected == TransactionResult::TesSuccess;
+            let view = LedgerView::new(&ledger);
+            let (_, issuer) = helpers::read_account_by_address(&view, ALICE).unwrap();
+            assert_eq!(helpers::get_balance(&issuer), balance - 10);
+            assert_eq!(helpers::get_sequence(&issuer), 2);
+            assert_eq!(helpers::get_owner_count(&issuer), u32::from(created));
+            let (_, subject) = helpers::read_account_by_address(&view, BOB).unwrap();
+            assert_eq!(helpers::get_balance(&subject), fees.reserve_base);
+            assert_eq!(helpers::get_sequence(&subject), 1);
+            assert_eq!(helpers::get_owner_count(&subject), 0);
+            assert_eq!(view.exists(&cred_key), created);
+            for id in [issuer_id, subject_id] {
+                assert_eq!(view.exists(&keylet::owner_dir(&id)), created);
+            }
+            if created {
+                let cred: serde_json::Value =
+                    serde_json::from_slice(&view.read(&cred_key).unwrap()).unwrap();
+                assert_eq!(helpers::get_flags(&cred) & LSF_ACCEPTED, 0);
+            }
+        }
+    }
+
+    #[test]
     fn apply_insufficient_reserve() {
         // Issuer balance below accountReserve(1) (= 12 XRP at default fees).
-        let mut ledger = Ledger::genesis();
-        for (addr, balance) in [(ALICE, 5_000_000u64), (BOB, 50_000_000)] {
-            let id = decode_account_id(addr).unwrap();
-            let key = keylet::account(&id);
-            let account = serde_json::json!({
-                "LedgerEntryType": "AccountRoot",
-                "Account": addr,
-                "Balance": balance.to_string(),
-                "Sequence": 1,
-                "OwnerCount": 0,
-                "Flags": 0,
-            });
-            ledger
-                .put_state(key, serde_json::to_vec(&account).unwrap())
-                .unwrap();
-        }
+        let ledger = setup_balances(5_000_000, 50_000_000);
         let fees = FeeSettings::default();
         let view = LedgerView::with_fees(&ledger, fees.clone());
         let mut sandbox = Sandbox::new(&view);
