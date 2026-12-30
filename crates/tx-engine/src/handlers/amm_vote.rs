@@ -9,6 +9,7 @@ use crate::helpers;
 use crate::transactor::{ApplyContext, PreclaimContext, PreflightContext, Transactor};
 use crate::view::read_view::ReadView;
 
+const TF_UNIVERSAL: u32 = 0x8000_0000 | 0x4000_0000; // tfFullyCanonicalSig and tfInnerBatchTxn
 const MAX_VOTE_SLOTS: usize = 8;
 const VOTE_WEIGHT_SCALE_FACTOR: i64 = 100_000;
 const AUCTION_SLOT_DISCOUNTED_FEE_FRACTION: i64 = 10;
@@ -25,6 +26,10 @@ impl Transactor for AMMVoteTransactor {
 
         amm_helpers::validate_asset(asset)?;
         amm_helpers::validate_asset(asset2)?;
+
+        if helpers::get_flags(ctx.tx) & !TF_UNIVERSAL != 0 {
+            return Err(TransactionResult::TemInvalidFlag);
+        }
 
         let trading_fee =
             helpers::get_u32_field(ctx.tx, "TradingFee").ok_or(TransactionResult::TemMalformed)?;
@@ -716,6 +721,51 @@ mod tests {
         sandbox
             .update(key, serde_json::to_vec(&line).unwrap())
             .unwrap();
+    }
+
+    fn preflight_vote(tx: &Value) -> Result<(), TransactionResult> {
+        AMMVoteTransactor.preflight(&PreflightContext {
+            tx,
+            rules: &Rules::from_enabled([feature_id("AMM"), feature_id("fixUniversalNumber")]),
+            fees: &FeeSettings::default(),
+        })
+    }
+
+    #[test]
+    fn invalid_fee_vote_checks_flags_between_assets_and_fee() {
+        // xrpl-test, rippled 2.6.2 app/AMM/Invalid_Fee_Vote.json, step 13.
+        let blob = hex::decode(concat!(
+            "1200261503E82200020000240000000768400000000000000A73210388935426E0D0808331",
+            "4842EDFBB2D517BD47699F9A4527318A8E10468C97C0527447304502210097A5C0A5E48142",
+            "2379B0E07F13A26351DE345CA2F97670B381B6DECF41826DE702203DE1ECF9BCBB02B9FFEC",
+            "067E5224A2559779C229FEBFEDD6FFB6F966DAF6E3548114AE123A8556F3CF91154711376A",
+            "FB0F894F832B3D031800000000000000000000000000000000000000000418000000000000",
+            "00000000000055534400000000005C488AAC5813270850685FFD89F4A4A8F4CD4C83",
+        ))
+        .unwrap();
+        let mut tx = rxrpl_codec::binary::decode(&blob).unwrap();
+        assert_eq!(rxrpl_codec::binary::encode(&tx).unwrap(), blob);
+        rxrpl_protocol::tx::verify_signature(&tx).unwrap();
+        assert_eq!(tx["Flags"], 0x0002_0000);
+        assert_eq!(tx["TradingFee"], 1000);
+        assert_eq!(preflight_vote(&tx), Err(TransactionResult::TemInvalidFlag));
+
+        tx["TradingFee"] = 1001.into();
+        assert_eq!(preflight_vote(&tx), Err(TransactionResult::TemInvalidFlag));
+        tx["Asset2"] = serde_json::json!({"currency": "USD"});
+        assert_eq!(preflight_vote(&tx), Err(TransactionResult::TemBadIssuer));
+    }
+
+    #[test]
+    fn vote_accepts_only_universal_flags() {
+        let mut tx = vote_tx(BOB);
+        assert_eq!(preflight_vote(&tx), Ok(()));
+        for flags in [0u32, 0x8000_0000, 0x4000_0000, 0xC000_0000] {
+            tx["Flags"] = flags.into();
+            assert_eq!(preflight_vote(&tx), Ok(()));
+            tx["Flags"] = (flags | 1).into();
+            assert_eq!(preflight_vote(&tx), Err(TransactionResult::TemInvalidFlag));
+        }
     }
 
     #[test]
