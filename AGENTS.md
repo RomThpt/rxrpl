@@ -57,6 +57,10 @@ the command ran: verify all four match flags and `failed == 0` for every ledger.
 
 Use the `rippled-2.6.2` directory from XRPL-Commons/xrpl-test at
 `2acf16e6ef7420fc93aa0e87f6a28e99ca6ee69c` with Git LFS objects present.
+The example selects xrpld 2.6.2 STNumber serialization for the entire
+synchronous replay. This release uses 16 significant digits even with
+SingleAssetVault enabled. The node retains the newer wire precision.
+Do not use the example to certify transaction blobs from a newer release.
 
 ```sh
 cargo test -p rxrpl-node --example xrpl_test

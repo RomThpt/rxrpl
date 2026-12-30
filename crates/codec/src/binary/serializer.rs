@@ -552,20 +552,7 @@ impl BinarySerializer {
     }
 
     fn serialize_number(&mut self, value: &Value) -> Result<(), CodecError> {
-        // STNumber is `int64 mantissa || int32 exponent` (12 bytes), using
-        // rippled's large-mantissa Number normalization. Zero is all-zero.
-        let value_str = value
-            .as_str()
-            .ok_or_else(|| CodecError::UnsupportedType("expected string for Number".to_string()))?;
-        let iou = rxrpl_amount::iou::IOUAmount::from_decimal_string(value_str)
-            .map_err(|_| CodecError::UnsupportedType("invalid Number value".to_string()))?;
-        let (mantissa, exponent) = if iou.is_zero() {
-            (0i64, 0i32)
-        } else {
-            let n = rxrpl_amount::number::Number::from_iou(&iou);
-            let m = n.mantissa() as i64;
-            (if n.negative() { -m } else { m }, n.exponent())
-        };
+        let (mantissa, exponent) = super::stnumber::parts(value)?;
         self.write_bytes(&mantissa.to_be_bytes());
         self.write_bytes(&exponent.to_be_bytes());
         Ok(())
@@ -846,8 +833,8 @@ mod tests {
         let mut s = BinarySerializer::new();
         s.serialize_number(&Value::String("0".to_string())).unwrap();
         let bytes = s.into_bytes();
-        // STNumber zero = int64(0) || int32(0) = 12 zero bytes.
-        assert_eq!(bytes, vec![0u8; 12]);
+        // Number{} has the lowest signed exponent in both versions.
+        assert_eq!(hex::encode_upper(bytes), "000000000000000080000000");
     }
 
     #[test]
