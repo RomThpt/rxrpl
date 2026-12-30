@@ -71,15 +71,25 @@ impl Transactor for VaultDepositTransactor {
         let vault: serde_json::Value =
             serde_json::from_slice(&vault_bytes).map_err(|_| TransactionResult::TefInternal)?;
 
-        // XRP vaults verify the depositor can cover Amount + fee; IOU balance
-        // sufficiency is enforced when the holding is debited.
+        // Both releases route XRP through xrpLiquid before accountHolds
+        // considers shFULL_BALANCE. Preclaim sees the balance before fees.
         if vault_is_xrp(&vault) {
             let amount = helpers::get_u64_str_field(ctx.tx, "Amount")
                 .ok_or(TransactionResult::TemBadAmount)?;
-            let fee = helpers::get_fee(ctx.tx);
-            let balance = helpers::get_balance(&depositor_acct);
-            if balance < amount + fee {
-                return Err(TransactionResult::TecUnfundedPayment);
+            let exempt = if ctx.rules.is_xrpld_2_6() {
+                depositor_acct.get("AMMID").is_some()
+            } else {
+                super::escrow::is_pseudo_account(&depositor_acct)
+            };
+            let reserve = if exempt {
+                0
+            } else {
+                ctx.view
+                    .fees()
+                    .account_reserve(helpers::get_owner_count(&depositor_acct))
+            };
+            if helpers::get_balance(&depositor_acct).saturating_sub(reserve) < amount {
+                return Err(TransactionResult::TecInsufficientFunds);
             }
         }
 
@@ -184,7 +194,8 @@ impl Transactor for VaultDepositTransactor {
             )
             .map_err(|_| TransactionResult::TefInternal)?;
 
-        // Debit the depositor after accounting for any new share holding.
+        // accountSend checks the post-fee balance at transfer time. With
+        // zero reserve, the fee can leave less XRP than preclaim observed.
         let depositor_key = keylet::account(&depositor_id);
         let depositor_bytes = ctx
             .view
@@ -197,7 +208,7 @@ impl Transactor for VaultDepositTransactor {
             &mut depositor_acct,
             balance
                 .checked_sub(assets_deposited as u64)
-                .ok_or(TransactionResult::TecUnfundedPayment)?,
+                .ok_or(TransactionResult::TecFailedProcessing)?,
         );
         ctx.view
             .update(
@@ -384,6 +395,7 @@ mod tests {
     use crate::view::ledger_view::LedgerView;
     use crate::view::read_view::ReadView;
     use crate::view::sandbox::Sandbox;
+    use crate::{TransactorRegistry, TxEngine};
     use rxrpl_amendment::Rules;
     use rxrpl_ledger::Ledger;
 
@@ -469,6 +481,101 @@ mod tests {
             )
             .unwrap();
         (ledger, vault_key)
+    }
+
+    #[test]
+    fn xrp_preclaim_uses_liquid_balance_before_charging_the_fee() {
+        let mut registry = TransactorRegistry::new();
+        crate::handlers::register_phase_d1(&mut registry);
+        let engine = TxEngine::new_without_sig_check(registry);
+        let owner = decode_account_id(OWNER).unwrap();
+        let pseudo = decode_account_id(PSEUDO).unwrap();
+        let issuance = keylet::mptoken_issuance(&pseudo, 1);
+        let holding = keylet::mptoken(issuance.as_bytes(), &owner);
+        let balance = 100_000_000;
+        let fees = FeeSettings::default();
+        let liquid = balance - fees.account_reserve(3);
+
+        for rules in [Rules::new().with_xrpld_2_6(), Rules::new()] {
+            for (reserve_free, amount, expected) in [
+                (false, liquid, TransactionResult::TesSuccess),
+                (false, liquid + 1, TransactionResult::TecInsufficientFunds),
+                (false, balance, TransactionResult::TecInsufficientFunds),
+                (false, balance + 1, TransactionResult::TecInsufficientFunds),
+                (true, balance - 10, TransactionResult::TesSuccess),
+                (true, balance, TransactionResult::TecFailedProcessing),
+                (true, balance + 1, TransactionResult::TecInsufficientFunds),
+            ] {
+                let (mut ledger, vault) = setup();
+                let mut fees = fees.clone();
+                if reserve_free {
+                    fees.reserve_base = 0;
+                    fees.reserve_increment = 0;
+                }
+                let tx = serde_json::json!({
+                    "TransactionType": "VaultDeposit", "Account": OWNER,
+                    "VaultID": hex::encode_upper(vault.as_bytes()),
+                    "Amount": amount.to_string(), "Sequence": 4, "Fee": "10",
+                });
+                let before = [vault, keylet::account(&pseudo), issuance, holding]
+                    .map(|key| (key, ledger.get_state(&key).unwrap().to_vec()));
+                let drops = ledger.header.drops;
+                assert_eq!(
+                    engine.apply(&tx, &mut ledger, &rules, &fees).unwrap(),
+                    expected,
+                    "amount={amount}, fees={fees:?}, rules={rules:?}"
+                );
+                ledger.close(0, 0).unwrap();
+                assert_eq!(ledger.header.drops, drops - 10);
+                let view = LedgerView::new(&ledger);
+                let (_, account) = helpers::read_account_by_address(&view, OWNER).unwrap();
+                assert_eq!(helpers::get_sequence(&account), 5);
+                assert_eq!(helpers::get_owner_count(&account), 3);
+                if expected == TransactionResult::TesSuccess {
+                    assert_eq!(helpers::get_balance(&account), balance - 10 - amount);
+                } else {
+                    assert_eq!(helpers::get_balance(&account), balance - 10);
+                    for (key, bytes) in before {
+                        assert_eq!(ledger.get_state(&key).unwrap(), bytes);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn xrp_reserve_exemption_expands_from_amms_to_all_pseudo_accounts() {
+        let (mut ledger, vault) = setup();
+        let key = keylet::account(&decode_account_id(OWNER).unwrap());
+        let tx = serde_json::json!({
+            "TransactionType": "VaultDeposit", "Account": OWNER,
+            "VaultID": hex::encode_upper(vault.as_bytes()),
+            "Amount": "100000000", "Sequence": 4, "Fee": "10",
+        });
+        let original: serde_json::Value =
+            serde_json::from_slice(ledger.get_state(&key).unwrap()).unwrap();
+        for field in ["AMMID", "VaultID", "LoanBrokerID"] {
+            let mut account = original.clone();
+            account[field] = serde_json::json!("01".repeat(32));
+            ledger
+                .put_state(key, serde_json::to_vec(&account).unwrap())
+                .unwrap();
+            let view = LedgerView::new(&ledger);
+            let check = |rules: &Rules| {
+                VaultDepositTransactor.preclaim(&PreclaimContext {
+                    tx: &tx,
+                    view: &view,
+                    rules,
+                })
+            };
+            assert_eq!(check(&Rules::new()), Ok(()));
+            let legacy = if field == "AMMID" {
+                Ok(())
+            } else {
+                Err(TransactionResult::TecInsufficientFunds)
+            };
+            assert_eq!(check(&Rules::new().with_xrpld_2_6()), legacy);
+        }
     }
 
     #[test]
