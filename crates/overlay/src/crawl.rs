@@ -12,7 +12,7 @@ use serde_json::{Map, Value, json};
 
 use crate::handshake::encode_node_public_key;
 use crate::identity::NodeIdentity;
-use crate::peer_set::{PeerInfo, PeerSoftware};
+use crate::peer_set::PeerInfo;
 
 /// Server-level fields for the crawl response that only the node layer knows
 /// (the overlay has no view of the ledger window or process uptime).
@@ -97,7 +97,7 @@ fn peer_entry(peer: &PeerInfo) -> Value {
         "uptime".into(),
         json!(peer.connected_at.elapsed().as_secs()),
     );
-    if let Some(version) = software_version(&peer.software) {
+    if let Some(version) = peer.software.version() {
         entry.insert("version".into(), json!(version));
     }
     // Only outbound peers carry a routable listening port (the address we
@@ -118,15 +118,6 @@ fn split_address(address: &str) -> (&str, Option<u16>) {
     }
 }
 
-fn software_version(software: &PeerSoftware) -> Option<String> {
-    match software {
-        PeerSoftware::Rxrpl(v) => Some(format!("rxrpl-{v}")),
-        PeerSoftware::Rippled(v) => Some(format!("rippled-{v}")),
-        PeerSoftware::Other(s) => Some(s.clone()),
-        PeerSoftware::Unknown => None,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -134,6 +125,7 @@ mod tests {
     use std::time::Instant;
 
     use crate::peer_score::PeerScore;
+    use crate::peer_set::PeerSoftware;
     use crate::reputation::PeerReputation;
     use rxrpl_primitives::Hash256;
 

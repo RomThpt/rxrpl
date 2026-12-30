@@ -170,6 +170,15 @@ fn verify_peer_http_headers(
     Ok((peer_node_id, software, peer_pubkey))
 }
 
+// rippled uses Server on an upgrade response. rxrpl sends User-Agent
+// in both directions.
+fn response_software(headers: &[(String, String)], user_agent: PeerSoftware) -> PeerSoftware {
+    http::get_header(headers, "Server")
+        .filter(|value| !value.trim().is_empty())
+        .map(PeerSoftware::parse)
+        .unwrap_or(user_agent)
+}
+
 /// Perform outbound HTTP upgrade handshake (rippled-compatible).
 ///
 /// Sends an HTTP upgrade request over the raw TLS stream, reads the 101 response,
@@ -225,8 +234,9 @@ pub async fn handshake_outbound_http(
     }
 
     // Verify peer identity from response headers
-    let (peer_node_id, software, public_key) =
+    let (peer_node_id, user_agent, public_key) =
         verify_peer_http_headers(&resp_headers, &cookie, identity, network_id)?;
+    let software = response_software(&resp_headers, user_agent);
 
     let framed = Framed::new(stream, PeerCodec);
     Ok((peer_node_id, software, public_key, framed))
@@ -311,6 +321,21 @@ mod tests {
     use super::*;
     use crate::tls;
     use tokio::net::TcpListener;
+
+    #[test]
+    fn outbound_version_uses_server_then_user_agent() {
+        let server = [("Server".into(), "rippled-2.6.2".into())];
+        let user_agent = PeerSoftware::parse("rxrpl/0.1.0");
+        assert_eq!(
+            response_software(&server, user_agent.clone()),
+            PeerSoftware::Rippled("2.6.2".into())
+        );
+        assert_eq!(response_software(&[], user_agent.clone()), user_agent);
+        assert_eq!(
+            response_software(&[], PeerSoftware::Unknown),
+            PeerSoftware::Unknown
+        );
+    }
 
     #[tokio::test]
     async fn http_handshake_success() {
