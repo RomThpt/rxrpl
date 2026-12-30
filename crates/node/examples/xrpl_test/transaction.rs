@@ -36,9 +36,22 @@ pub fn check(engine: &TxEngine, env: &mut Env, step: &Value) -> Result<(), Failu
         return Err(Failure::Invalid("trailing bytes in tx_blob".into()));
     }
     let kind = tx["TransactionType"].as_str().unwrap_or("unknown");
-    let (result, pending) = engine
-        .apply_open(&tx, &mut env.ledger, &env.rules, &env.fees)
-        .map_err(|e| Failure::Diverged(format!("{kind} expected {expected}, engine error {e}")))?;
+    let (result, pending) = if rxrpl_protocol::tx::check_batch_submission(
+        &tx,
+        env.rules.enabled(&rxrpl_amendment::feature_id("Batch")),
+    )
+    .is_err()
+    {
+        // JTx Env maps a submit error with no engine_result to this local
+        // code. No fee is charged and no children are scheduled for close.
+        (rxrpl_protocol::TransactionResult::TelEnvRpcFailed, None)
+    } else {
+        engine
+            .apply_open(&tx, &mut env.ledger, &env.rules, &env.fees)
+            .map_err(|e| {
+                Failure::Diverged(format!("{kind} expected {expected}, engine error {e}"))
+            })?
+    };
     if let Some(batch) = pending {
         env.pending_batches.push(batch);
     }

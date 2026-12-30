@@ -88,3 +88,27 @@ fn dependency_provides_ledger_but_never_counts_as_an_assertion() {
             .contains("cyclic")
     );
 }
+
+#[test]
+fn signed_inner_submit_uses_rpc_failure_only_after_batch_activation() {
+    // xrpl-test 2acf16e6, app/Batch/enabled, step 7.
+    let mut data = fixture();
+    data["steps"][0]["tx_blob"] = json!(concat!(
+        "120000224000000024000000076140000000000F424068400000000000000A73210388935426",
+        "E0D08083314842EDFBB2D517BD47699F9A4527318A8E10468C97C0527447304502210084D2C6",
+        "D7750E8535EC9284DDD62EE9AA41633F219056095A8172205768BA46230220778A452B7F4D1D",
+        "B7606D4A1078FD87E249B7B843236EA391EEF5632A8C93C2478114AE123A8556F3CF91154711",
+        "376AFB0F894F832B3D8314F51DFC2A09D62CBBA1DFBDD4691DAC96AD98B90F",
+    ));
+    data["steps"][0]["expect_ter"] = json!("temINVALID_FLAG");
+    let row = execute(&data);
+    assert_eq!(row["status"], "passed", "{row}");
+    data["env"]["amendments_enabled"] = json!(["Batch"]);
+    let row = execute(&data);
+    assert_eq!(row["status"], "diverged", "{row}");
+    data["steps"][0]["expect_ter"] = json!("telENV_RPC_FAILED");
+    let row = execute(&data);
+    assert_eq!(row["status"], "passed", "{row}");
+    data["steps"][0]["post_state"]["accounts"][0]["sequence"] = json!(2);
+    assert_eq!(execute(&data)["status"], "diverged");
+}

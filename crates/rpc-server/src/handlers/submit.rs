@@ -87,6 +87,14 @@ pub async fn submit(params: Value, ctx: &Arc<ServerContext>) -> Result<Value, Rp
         .as_ref()
         .ok_or_else(|| RpcServerError::Internal("no fee settings available".into()))?;
 
+    let mut ledger = ledger.write().await;
+    let rules = rxrpl_tx_engine::rules_for_ledger(&ledger);
+    rxrpl_protocol::tx::check_batch_submission(
+        &tx_json,
+        rules.enabled(&rxrpl_amendment::feature_id("Batch")),
+    )
+    .map_err(RpcServerError::InvalidTransaction)?;
+
     // --- Fee escalation gate ---
     // Compute the minimum fee required given current queue utilization.
     let fee_drops = tx_json
@@ -129,9 +137,6 @@ pub async fn submit(params: Value, ctx: &Arc<ServerContext>) -> Result<Value, Rp
             }));
         }
     }
-
-    let mut ledger = ledger.write().await;
-    let rules = rxrpl_tx_engine::rules_for_ledger(&ledger);
 
     let result = match engine.apply(&tx_json, &mut ledger, &rules, fees) {
         Ok(r) => r,
