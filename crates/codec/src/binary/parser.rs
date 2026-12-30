@@ -4,6 +4,18 @@ use super::definitions;
 use super::field_id;
 use crate::error::CodecError;
 
+enum WireIssue<'a> {
+    Xrp,
+    Iou {
+        currency: &'a [u8],
+        issuer: &'a [u8],
+    },
+    Mpt {
+        issuer: &'a [u8],
+        sequence: u32,
+    },
+}
+
 /// Binary parser for XRPL objects.
 pub struct BinaryParser<'a> {
     data: &'a [u8],
@@ -230,18 +242,19 @@ impl<'a> BinaryParser<'a> {
             23 => {
                 self.read_bytes(28)?;
             } // UInt224
-            24 | 26 => {
-                // Issue, Currency: 20-byte code + optional issuer
-                let currency_bytes = self.read_bytes(20)?;
-                let is_xrp = currency_bytes.iter().all(|&b| b == 0);
-                if !is_xrp && type_code == 24 {
-                    self.read_bytes(20)?;
-                }
+            24 => {
+                self.read_issue()?;
             }
             25 => {
-                // XChainBridge: nested STObject
-                self.skip_field(14)?;
+                // XChainBridge contains two inline (VL AccountID, STIssue) pairs.
+                for _ in 0..2 {
+                    self.skip_field(8)?;
+                    self.read_issue()?;
+                }
             }
+            26 => {
+                self.read_bytes(20)?;
+            } // Currency
             27 => {
                 self.read_bytes(48)?;
             } // UInt384
@@ -591,23 +604,43 @@ impl<'a> BinaryParser<'a> {
         Ok(Value::Object(map))
     }
 
-    fn parse_issue(&mut self) -> Result<Value, CodecError> {
-        let currency_bytes = self.read_bytes(20)?;
-        let currency = decode_currency_code(currency_bytes);
-
-        let mut map = Map::new();
-        map.insert("currency".to_string(), Value::String(currency.clone()));
-
-        // XRP issues don't have an issuer
-        if currency != "XRP" && !currency_bytes.iter().all(|&b| b == 0) {
-            let issuer_bytes = self.read_bytes(20)?;
-            let account_id = rxrpl_primitives::AccountId::from_slice(issuer_bytes)
-                .map_err(|e| CodecError::InvalidAddress(e.to_string()))?;
-            let address = crate::address::encode_account_id(&account_id);
-            map.insert("issuer".to_string(), Value::String(address));
+    fn read_issue(&mut self) -> Result<WireIssue<'a>, CodecError> {
+        let first = self.read_bytes(20)?;
+        if first == [0; 20] {
+            return Ok(WireIssue::Xrp);
         }
+        let second = self.read_bytes(20)?;
+        if second == super::MPT_ISSUE_MARKER {
+            Ok(WireIssue::Mpt {
+                issuer: first,
+                sequence: self.read_u32()?,
+            })
+        } else {
+            Ok(WireIssue::Iou {
+                currency: first,
+                issuer: second,
+            })
+        }
+    }
 
-        Ok(Value::Object(map))
+    fn parse_issue(&mut self) -> Result<Value, CodecError> {
+        match self.read_issue()? {
+            WireIssue::Xrp => Ok(serde_json::json!({"currency": "XRP"})),
+            WireIssue::Iou { currency, issuer } => {
+                let account = rxrpl_primitives::AccountId::from_slice(issuer)
+                    .map_err(|e| CodecError::InvalidAddress(e.to_string()))?;
+                Ok(serde_json::json!({
+                    "currency": decode_currency_code(currency),
+                    "issuer": crate::address::encode_account_id(&account)
+                }))
+            }
+            WireIssue::Mpt { issuer, sequence } => {
+                let mut id = [0; 24];
+                id[..4].copy_from_slice(&sequence.to_le_bytes());
+                id[4..].copy_from_slice(issuer);
+                Ok(serde_json::json!({"mpt_issuance_id": hex::encode_upper(id)}))
+            }
+        }
     }
 }
 

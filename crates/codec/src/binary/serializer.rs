@@ -244,16 +244,7 @@ impl BinarySerializer {
             self.write_u64(serialized);
         } else if let Some(obj) = value.as_object() {
             if let Some(id) = obj.get("mpt_issuance_id") {
-                let id = id.as_str().ok_or_else(|| {
-                    CodecError::UnsupportedType("MPT issuance ID must be a hex string".to_string())
-                })?;
-                let id = hex::decode(id).map_err(|e| CodecError::Hex(e.to_string()))?;
-                if id.len() != 24 {
-                    return Err(CodecError::InvalidLength {
-                        expected: 24,
-                        got: id.len(),
-                    });
-                }
+                let id = parse_mpt_issuance_id(id)?;
                 let value_str = obj.get("value").and_then(Value::as_str).ok_or_else(|| {
                     CodecError::UnsupportedType("MPT amount missing value".to_string())
                 })?;
@@ -535,6 +526,27 @@ impl BinarySerializer {
             .as_object()
             .ok_or_else(|| CodecError::UnsupportedType("expected object for Issue".to_string()))?;
 
+        if let Some(id) = obj.get("mpt_issuance_id") {
+            if obj.contains_key("currency") || obj.contains_key("issuer") {
+                return Err(CodecError::UnsupportedType(
+                    "MPT Issue cannot include currency or issuer".to_string(),
+                ));
+            }
+            let id = parse_mpt_issuance_id(id)?;
+            let issuer = &id[4..];
+            if issuer == [0; 20] {
+                return Err(CodecError::InvalidAddress(
+                    "MPT issuer would encode as XRP".to_string(),
+                ));
+            }
+            // xrpld 2.6.2 STIssue::add loads the ID prefix as a little-endian
+            // integer before writing it in network order after noAccount().
+            self.write_bytes(issuer);
+            self.write_bytes(&super::MPT_ISSUE_MARKER);
+            self.write_u32(u32::from_le_bytes(id[..4].try_into().unwrap()));
+            return Ok(());
+        }
+
         let currency = obj
             .get("currency")
             .and_then(|v| v.as_str())
@@ -577,6 +589,19 @@ impl BinarySerializer {
         })?;
         self.serialize_currency_code(s)
     }
+}
+
+fn parse_mpt_issuance_id(value: &Value) -> Result<[u8; 24], CodecError> {
+    let id = value.as_str().ok_or_else(|| {
+        CodecError::UnsupportedType("MPT issuance ID must be a hex string".to_string())
+    })?;
+    let bytes = hex::decode(id).map_err(|e| CodecError::Hex(e.to_string()))?;
+    bytes
+        .try_into()
+        .map_err(|bytes: Vec<u8>| CodecError::InvalidLength {
+            expected: 24,
+            got: bytes.len(),
+        })
 }
 
 /// Parse a decimal string into (mantissa, exponent) where value = mantissa * 10^exponent.
@@ -761,6 +786,114 @@ mod tests {
         assert_eq!(bytes.len(), 8);
         // Should have the positive bit set
         assert!(bytes[0] & 0x40 != 0);
+    }
+
+    #[test]
+    fn vault_create_mpt_issue_round_trips_signed_blob() {
+        // xrpl-test 2acf16e6, rippled-2.6.2/app/Vault/MPT_shares_to_a_vault.json, step 12.
+        let blob = hex::decode(concat!(
+            "1200412400000005684000000002FAF080",
+            "732102F8FB2BBECB8D1088BF88065A1A7E6ED0175D7EBED5AA9F72847CE8C0CB43DC91",
+            "744630440220172788BD7B6518987739F787B13451046B406AED7301752022C80FC19A230832",
+            "022077FDE9EF55FC93B82C810C8232AE160580F2D23F2C5D7C2805AFF9442CC586E7",
+            "8114634F00EE1F96A8BBF9CE76BC172AEA81E2C1B825",
+            "03185E7AE0F677CFC3478DD710CD900EE92B99AB5B7A",
+            "0000000000000000000000000000000000000001",
+            "04000000",
+        ))
+        .unwrap();
+        let tx = crate::binary::decode(&blob).unwrap();
+        assert_eq!(tx["TransactionType"], "VaultCreate");
+        assert_eq!(
+            tx["Asset"],
+            serde_json::json!({"mpt_issuance_id": "000000045E7AE0F677CFC3478DD710CD900EE92B99AB5B7A"})
+        );
+        assert_eq!(crate::binary::encode(&tx).unwrap(), blob);
+    }
+
+    #[test]
+    fn issue_wire_forms_keep_adjacent_fields_aligned() {
+        use crate::binary::{decode, encode, extract_field};
+        let tx = serde_json::json!({
+            "LockingChainIssue": {"currency": "XRP"},
+            "IssuingChainIssue": {"currency": "USD", "issuer": "r9cZ5oHbdL4Z9Maj6TdnfAos35nVzYuNds"},
+            "Asset": {"mpt_issuance_id": "012345675E7AE0F677CFC3478DD710CD900EE92B99AB5B7A"},
+            "Asset2": {"currency": "XRP"}
+        });
+        let blob = hex::decode(concat!(
+            "0118",
+            "0000000000000000000000000000000000000000",
+            "0218",
+            "0000000000000000000000005553440000000000",
+            "5E7AE0F677CFC3478DD710CD900EE92B99AB5B7A",
+            "0318",
+            "5E7AE0F677CFC3478DD710CD900EE92B99AB5B7A",
+            "0000000000000000000000000000000000000001",
+            "67452301",
+            "0418",
+            "0000000000000000000000000000000000000000"
+        ))
+        .unwrap();
+        assert_eq!(encode(&tx).unwrap(), blob);
+        assert_eq!(decode(&blob).unwrap(), tx);
+        let asset = extract_field(&blob, 24, 3).unwrap().unwrap();
+        assert_eq!(asset.len(), 44);
+        assert_eq!(extract_field(&blob, 24, 4).unwrap(), Some(vec![0; 20]));
+
+        let mut unknown = vec![0, 24, 250];
+        unknown.extend_from_slice(&asset);
+        unknown.extend_from_slice(&[0x24, 0, 0, 0, 5]);
+        assert_eq!(
+            decode(&unknown).unwrap(),
+            serde_json::json!({"Sequence": 5})
+        );
+    }
+
+    #[test]
+    fn extract_field_skips_inline_bridge_issues() {
+        let value = serde_json::json!({
+            "XChainBridge": {
+                "LockingChainDoor": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
+                "LockingChainIssue": {"mpt_issuance_id": "012345675E7AE0F677CFC3478DD710CD900EE92B99AB5B7A"},
+                "IssuingChainDoor": "r9cZA1mLK5R5Am25ArfXFmqgNwjZgnfk59",
+                "IssuingChainIssue": {"currency": "XRP"}
+            },
+            "BaseAsset": "XRP"
+        });
+        let blob = crate::binary::encode(&value).unwrap();
+        assert_eq!(crate::binary::decode(&blob).unwrap(), value);
+        assert_eq!(
+            crate::binary::extract_field(&blob, 26, 1).unwrap(),
+            Some(vec![0; 20])
+        );
+    }
+
+    #[test]
+    fn mpt_issue_rejects_invalid_ids_and_truncated_fields() {
+        use crate::binary::{decode, encode, extract_field};
+        for id in [
+            Value::Null,
+            serde_json::json!(42),
+            "AB".into(),
+            "FF".repeat(25).into(),
+            "GG".repeat(24).into(),
+            "00".repeat(24).into(),
+        ] {
+            assert!(encode(&serde_json::json!({"Asset": {"mpt_issuance_id": id}})).is_err());
+        }
+        let id = "11".repeat(24);
+        assert!(
+            encode(&serde_json::json!({"Asset": {"mpt_issuance_id": id, "currency": "XRP"}}))
+                .is_err()
+        );
+        let blob = encode(&serde_json::json!({"Asset": {"mpt_issuance_id": id}})).unwrap();
+        for n in 2..blob.len() {
+            assert!(matches!(decode(&blob[..n]), Err(CodecError::UnexpectedEnd)));
+            assert!(matches!(
+                extract_field(&blob[..n], 24, 3),
+                Err(CodecError::UnexpectedEnd)
+            ));
+        }
     }
 
     #[test]

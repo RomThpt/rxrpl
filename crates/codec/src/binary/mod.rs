@@ -9,6 +9,9 @@ use serde_json::Value;
 use crate::error::CodecError;
 use rxrpl_crypto::hash_prefix::HashPrefix;
 
+/// rippled's noAccount() in the second 160-bit slot identifies an MPToken STIssue.
+const MPT_ISSUE_MARKER: [u8; 20] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+
 /// Encode a JSON transaction/object to XRPL binary format (hex string).
 pub fn encode(json: &Value) -> Result<Vec<u8>, CodecError> {
     let mut s = serializer::BinarySerializer::new();
