@@ -92,7 +92,7 @@ impl Transactor for VaultDepositTransactor {
             decode_account_id(depositor_str).map_err(|_| TransactionResult::TemInvalidAccountId)?;
 
         if ctx.tx.get("Amount").map(|a| a.is_object()).unwrap_or(false) {
-            return apply_iou_deposit(ctx, depositor_str, &depositor_id);
+            return apply_iou_deposit(ctx, &depositor_id);
         }
 
         let amount = helpers::get_u64_str_field(ctx.tx, "Amount")
@@ -112,11 +112,6 @@ impl Transactor for VaultDepositTransactor {
             .to_string();
         let pseudo_id =
             decode_account_id(&pseudo_str).map_err(|_| TransactionResult::TemInvalidAccountId)?;
-        let share_id = vault["ShareMPTID"]
-            .as_str()
-            .ok_or(TransactionResult::TefInternal)?
-            .to_string();
-
         let issuance_key = keylet::mptoken_issuance(&pseudo_id, 1);
         let issuance_bytes = ctx
             .view
@@ -125,6 +120,8 @@ impl Transactor for VaultDepositTransactor {
         let mut issuance: serde_json::Value =
             serde_json::from_slice(&issuance_bytes).map_err(|_| TransactionResult::TefInternal)?;
 
+        let holding =
+            super::vault_create::ensure_share_holding(ctx, &vault, &issuance_key, &depositor_id)?;
         let assets_total = num(&vault, "AssetsTotal");
         let assets_available = num(&vault, "AssetsAvailable");
         let shares_total = num(&issuance, "OutstandingAmount");
@@ -175,46 +172,7 @@ impl Transactor for VaultDepositTransactor {
             )
             .map_err(|_| TransactionResult::TefInternal)?;
 
-        // Mint the shares to the depositor's MPToken (created on first deposit).
-        let mptoken_key = keylet::mptoken(issuance_key.as_bytes(), &depositor_id);
-        let created_mptoken = !ctx.view.exists(&mptoken_key);
-        if created_mptoken {
-            // Link into the depositor's owner directory first so the page can be
-            // recorded as the SoeRequired sfOwnerNode; Flags (0) is SoeRequired.
-            let owner_node =
-                crate::owner_dir::add_to_owner_dir(ctx.view, &depositor_id, &mptoken_key)?;
-            let mptoken = serde_json::json!({
-                "LedgerEntryType": "MPToken",
-                "Account": depositor_str,
-                "MPTokenIssuanceID": share_id,
-                "Flags": 0,
-                "OwnerNode": format!("{owner_node:016X}"),
-                "MPTAmount": shares.to_string(),
-                "PreviousTxnID": "0000000000000000000000000000000000000000000000000000000000000000",
-                "PreviousTxnLgrSeq": 0,
-            });
-            ctx.view
-                .insert(
-                    mptoken_key,
-                    serde_json::to_vec(&mptoken).map_err(|_| TransactionResult::TefInternal)?,
-                )
-                .map_err(|_| TransactionResult::TefInternal)?;
-        } else {
-            let mptoken_bytes = ctx
-                .view
-                .read(&mptoken_key)
-                .ok_or(TransactionResult::TefInternal)?;
-            let mut mptoken: serde_json::Value = serde_json::from_slice(&mptoken_bytes)
-                .map_err(|_| TransactionResult::TefInternal)?;
-            let cur = num(&mptoken, "MPTAmount");
-            mptoken["MPTAmount"] = serde_json::Value::String((cur + shares).to_string());
-            ctx.view
-                .update(
-                    mptoken_key,
-                    serde_json::to_vec(&mptoken).map_err(|_| TransactionResult::TefInternal)?,
-                )
-                .map_err(|_| TransactionResult::TefInternal)?;
-        }
+        credit_shares(ctx, holding, shares)?;
 
         // Track the new total outstanding shares on the issuance.
         issuance["OutstandingAmount"] =
@@ -226,8 +184,7 @@ impl Transactor for VaultDepositTransactor {
             )
             .map_err(|_| TransactionResult::TefInternal)?;
 
-        // Debit the depositor's XRP and bump its sequence; if a new MPToken was
-        // created, account for the extra owned object.
+        // Debit the depositor after accounting for any new share holding.
         let depositor_key = keylet::account(&depositor_id);
         let depositor_bytes = ctx
             .view
@@ -242,9 +199,6 @@ impl Transactor for VaultDepositTransactor {
                 .checked_sub(assets_deposited as u64)
                 .ok_or(TransactionResult::TecUnfundedPayment)?,
         );
-        if created_mptoken {
-            helpers::adjust_owner_count(&mut depositor_acct, 1);
-        }
         ctx.view
             .update(
                 depositor_key,
@@ -257,6 +211,18 @@ impl Transactor for VaultDepositTransactor {
 }
 
 use rxrpl_amount::number::Number;
+
+fn credit_shares(
+    ctx: &mut ApplyContext<'_>,
+    key: Hash256,
+    shares: u128,
+) -> Result<(), TransactionResult> {
+    let mut holding =
+        super::escrow::read_entry(ctx.view, &key)?.ok_or(TransactionResult::TefInternal)?;
+    let amount = num(&holding, "MPTAmount") + shares;
+    holding["MPTAmount"] = amount.to_string().into();
+    super::escrow::update_entry(ctx.view, key, &holding)
+}
 
 /// Truncate a non-negative Number toward zero into a u128.
 fn num_to_u128_trunc(n: &Number) -> u128 {
@@ -277,7 +243,6 @@ fn num_to_u128_trunc(n: &Number) -> u128 {
 /// line to the pseudo-account's, and the shares are minted as MPT.
 fn apply_iou_deposit(
     ctx: &mut ApplyContext<'_>,
-    depositor_str: &str,
     depositor_id: &rxrpl_primitives::AccountId,
 ) -> Result<TransactionResult, TransactionResult> {
     let amount = ctx
@@ -316,10 +281,6 @@ fn apply_iou_deposit(
             .ok_or(TransactionResult::TefInternal)?,
     )
     .map_err(|_| TransactionResult::TemInvalidAccountId)?;
-    let share_id = vault["ShareMPTID"]
-        .as_str()
-        .ok_or(TransactionResult::TefInternal)?
-        .to_string();
     let scale = vault.get("Scale").and_then(|s| s.as_u64()).unwrap_or(6) as u32;
 
     let issuance_key = keylet::mptoken_issuance(&pseudo_id, 1);
@@ -330,6 +291,8 @@ fn apply_iou_deposit(
     let mut issuance: serde_json::Value =
         serde_json::from_slice(&issuance_bytes).map_err(|_| TransactionResult::TefInternal)?;
 
+    let holding =
+        super::vault_create::ensure_share_holding(ctx, &vault, &issuance_key, depositor_id)?;
     let assets_total = Number::from_iou(&crate::amm_helpers::parse_iou_value(
         vault
             .get("AssetsTotal")
@@ -400,69 +363,13 @@ fn apply_iou_deposit(
         &pseudo_hold.add(&assets_deposited),
     )?;
 
-    // Mint the shares to the depositor's MPToken (created on first deposit).
-    let mptoken_key = keylet::mptoken(issuance_key.as_bytes(), depositor_id);
-    let created_mptoken = !ctx.view.exists(&mptoken_key);
-    if created_mptoken {
-        // Link into the depositor's owner directory first so the page can be
-        // recorded as the SoeRequired sfOwnerNode; Flags (0) is SoeRequired.
-        let owner_node = crate::owner_dir::add_to_owner_dir(ctx.view, depositor_id, &mptoken_key)?;
-        let mptoken = serde_json::json!({
-            "LedgerEntryType": "MPToken",
-            "Account": depositor_str,
-            "MPTokenIssuanceID": share_id,
-            "Flags": 0,
-            "OwnerNode": format!("{owner_node:016X}"),
-            "MPTAmount": shares.to_string(),
-            "PreviousTxnID": "0000000000000000000000000000000000000000000000000000000000000000",
-            "PreviousTxnLgrSeq": 0,
-        });
-        ctx.view
-            .insert(
-                mptoken_key,
-                serde_json::to_vec(&mptoken).map_err(|_| TransactionResult::TefInternal)?,
-            )
-            .map_err(|_| TransactionResult::TefInternal)?;
-    } else {
-        let mptoken_bytes = ctx
-            .view
-            .read(&mptoken_key)
-            .ok_or(TransactionResult::TefInternal)?;
-        let mut mptoken: serde_json::Value =
-            serde_json::from_slice(&mptoken_bytes).map_err(|_| TransactionResult::TefInternal)?;
-        let cur = num(&mptoken, "MPTAmount");
-        mptoken["MPTAmount"] = serde_json::Value::String((cur + shares).to_string());
-        ctx.view
-            .update(
-                mptoken_key,
-                serde_json::to_vec(&mptoken).map_err(|_| TransactionResult::TefInternal)?,
-            )
-            .map_err(|_| TransactionResult::TefInternal)?;
-    }
+    credit_shares(ctx, holding, shares)?;
 
     issuance["OutstandingAmount"] = serde_json::Value::String((shares_total + shares).to_string());
     ctx.view
         .update(
             issuance_key,
             serde_json::to_vec(&issuance).map_err(|_| TransactionResult::TefInternal)?,
-        )
-        .map_err(|_| TransactionResult::TefInternal)?;
-
-    // Bump the depositor's sequence (and owner count if a new MPToken was made).
-    let depositor_key = keylet::account(depositor_id);
-    let depositor_bytes = ctx
-        .view
-        .read(&depositor_key)
-        .ok_or(TransactionResult::TerNoAccount)?;
-    let mut depositor_acct: serde_json::Value =
-        serde_json::from_slice(&depositor_bytes).map_err(|_| TransactionResult::TefInternal)?;
-    if created_mptoken {
-        helpers::adjust_owner_count(&mut depositor_acct, 1);
-    }
-    ctx.view
-        .update(
-            depositor_key,
-            serde_json::to_vec(&depositor_acct).map_err(|_| TransactionResult::TefInternal)?,
         )
         .map_err(|_| TransactionResult::TefInternal)?;
 

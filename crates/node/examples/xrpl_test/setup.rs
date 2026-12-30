@@ -74,7 +74,9 @@ impl Env {
         }
         Ok(Self {
             ledger,
-            rules: Rules::from_enabled(amendments.iter().map(|name| feature_id(name))),
+            // This runner targets the pinned rippled-2.6.2 corpus.
+            rules: Rules::from_enabled(amendments.iter().map(|name| feature_id(name)))
+                .with_xrpld_2_6(),
             fees,
             pending: Vec::new(),
             accounts: HashMap::from([("master".into(), MASTER.into())]),
@@ -203,7 +205,8 @@ impl Env {
         self.ledger = Ledger::new_open(&self.ledger);
         if !self.pending.is_empty() {
             self.rules =
-                Rules::from_enabled(self.rules.iter().copied().chain(self.pending.drain(..)));
+                Rules::from_enabled(self.rules.iter().copied().chain(self.pending.drain(..)))
+                    .with_xrpld_2_6();
         }
         Ok(())
     }
@@ -258,6 +261,7 @@ mod tests {
     #[test]
     fn amendments_activate_only_on_matching_close() {
         let mut env = env();
+        assert!(env.rules.is_xrpld_2_6());
         let ticket = feature_id("TicketBatch");
         env.setup(&json!({"op":"enable_amendment", "amendment":"TicketBatch"}))
             .unwrap();
@@ -266,6 +270,7 @@ mod tests {
         env.setup(&json!({"op":"close","ledger_seq":3,"close_time":1230}))
             .unwrap();
         assert!(env.rules.enabled(&ticket));
+        assert!(env.rules.is_xrpld_2_6());
         assert_eq!(env.rules.count(), 2);
         assert_eq!(env.ledger.header.sequence, 4);
         assert_eq!(env.ledger.header.parent_close_time, 1230);

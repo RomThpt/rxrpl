@@ -9,21 +9,32 @@ use rxrpl_primitives::Hash256;
 #[derive(Clone, Debug, Default)]
 pub struct Rules {
     enabled: HashSet<Hash256>,
+    xrpld_2_6: bool,
 }
 
 impl Rules {
     /// Create rules with no amendments enabled.
     pub fn new() -> Self {
-        Self {
-            enabled: HashSet::new(),
-        }
+        Self::default()
     }
 
     /// Create rules from a set of enabled amendment IDs.
     pub fn from_enabled(enabled: impl IntoIterator<Item = Hash256>) -> Self {
         Self {
             enabled: enabled.into_iter().collect(),
+            ..Self::default()
         }
+    }
+
+    /// Select xrpld 2.6 behaviour for offline replay. SingleAssetVault changed
+    /// between releases without changing its on-ledger amendment ID.
+    pub fn with_xrpld_2_6(mut self) -> Self {
+        self.xrpld_2_6 = true;
+        self
+    }
+
+    pub fn is_xrpld_2_6(&self) -> bool {
+        self.xrpld_2_6
     }
 
     /// Check if a specific amendment is enabled.
@@ -53,6 +64,18 @@ mod tests {
         let id = feature_id("SomeFeature");
         assert!(!rules.enabled(&id));
         assert_eq!(rules.count(), 0);
+    }
+
+    #[test]
+    fn replay_release_preserves_amendment_ids() {
+        let id = feature_id("SingleAssetVault");
+        let current = Rules::from_enabled([id]);
+        assert!(!Rules::new().is_xrpld_2_6());
+        assert!(!current.is_xrpld_2_6());
+        let replay = current.with_xrpld_2_6();
+        assert!(replay.is_xrpld_2_6());
+        assert!(replay.enabled(&id));
+        assert_eq!(replay.iter().copied().collect::<Vec<_>>(), [id]);
     }
 
     #[test]
