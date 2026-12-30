@@ -21,6 +21,7 @@ const LSF_HIGH_FREEZE: u32 = 0x0080_0000;
 const LSF_LOW_DEEP_FREEZE: u32 = 0x0200_0000;
 const LSF_HIGH_DEEP_FREEZE: u32 = 0x0400_0000;
 // AccountRoot flags.
+const LSF_REQUIRE_AUTH: u32 = 0x0004_0000;
 const LSF_DEFAULT_RIPPLE: u32 = 0x0080_0000;
 const LSF_NO_FREEZE: u32 = 0x0020_0000;
 // TrustSet transaction flags (rippled TxFlags.h).
@@ -232,8 +233,13 @@ impl Transactor for TrustSetTransactor {
             decode_account_id(account_str).map_err(|_| TransactionResult::TemMalformed)?;
         let key = keylet::account(&account_id);
 
-        if !ctx.view.exists(&key) {
-            return Err(TransactionResult::TerNoAccount);
+        let source = ctx.view.read(&key).ok_or(TransactionResult::TerNoAccount)?;
+        if helpers::get_flags(ctx.tx) & TF_SETF_AUTH != 0 {
+            let account: Value =
+                serde_json::from_slice(&source).map_err(|_| TransactionResult::TefInternal)?;
+            if helpers::get_flags(&account) & LSF_REQUIRE_AUTH == 0 {
+                return Err(TransactionResult::TefNoAuthRequired);
+            }
         }
 
         // Check issuer account exists
@@ -846,4 +852,93 @@ fn currency_to_bytes(currency: &str) -> [u8; 20] {
         }
     }
     bytes
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{FeeSettings, TransactorRegistry, TxEngine, view::ledger_view::LedgerView};
+    use rxrpl_amendment::Rules;
+    use rxrpl_ledger::Ledger;
+    use serde_json::json;
+
+    const ALICE: &str = "rG1QQv2nh2gr7RCZ1P8YYcBUKCCN633jCn";
+    const BOB: &str = "rExKpRKXNz25UAjbckCRtQsJFcSfjL9Er3";
+
+    fn account(ledger: &mut Ledger, address: &str, flags: u32) {
+        let id = decode_account_id(address).unwrap();
+        let data = json!({
+            "LedgerEntryType":"AccountRoot", "Account":address, "Sequence":10,
+            "Flags":flags, "OwnerCount":0, "Balance":"10000000000"
+        });
+        ledger
+            .put_state(keylet::account(&id), serde_json::to_vec(&data).unwrap())
+            .unwrap();
+    }
+
+    fn trust(flags: u32) -> Value {
+        json!({
+            "TransactionType":"TrustSet","Account":ALICE, "Sequence":10,"Fee":"10","Flags":flags,
+            "LimitAmount":{"currency":"USD", "issuer":BOB, "value":"1000"}
+        })
+    }
+
+    #[test]
+    fn set_auth_requires_the_source_flag_before_destination_lookup() {
+        let mut ledger = Ledger::genesis();
+        let rules = Rules::new();
+        let check = |ledger: &Ledger, flags| {
+            TrustSetTransactor.preclaim(&PreclaimContext {
+                tx: &trust(flags),
+                rules: &rules,
+                view: &LedgerView::new(ledger),
+            })
+        };
+        assert_eq!(
+            check(&ledger, TF_SETF_AUTH),
+            Err(TransactionResult::TerNoAccount)
+        );
+        account(&mut ledger, ALICE, 0);
+        assert_eq!(
+            check(&ledger, TF_SETF_AUTH),
+            Err(TransactionResult::TefNoAuthRequired)
+        );
+        assert_eq!(check(&ledger, 0), Err(TransactionResult::TecNoDst));
+        account(&mut ledger, BOB, LSF_REQUIRE_AUTH);
+        assert_eq!(
+            check(&ledger, TF_SETF_AUTH),
+            Err(TransactionResult::TefNoAuthRequired)
+        );
+        assert_eq!(check(&ledger, 0), Ok(()));
+        account(&mut ledger, ALICE, LSF_REQUIRE_AUTH);
+        assert_eq!(check(&ledger, TF_SETF_AUTH), Ok(()));
+    }
+
+    #[test]
+    fn declined_authorization_preserves_sequence_fee_and_line() {
+        let mut registry = TransactorRegistry::new();
+        registry.register(
+            rxrpl_protocol::TransactionType::TrustSet,
+            TrustSetTransactor,
+        );
+        let engine = TxEngine::new_without_sig_check(registry);
+        let mut ledger = Ledger::genesis();
+        account(&mut ledger, ALICE, LSF_DEFAULT_RIPPLE);
+        account(&mut ledger, BOB, 0);
+        let source = decode_account_id(ALICE).unwrap();
+        let peer = decode_account_id(BOB).unwrap();
+        let before = ledger
+            .get_state(&keylet::account(&source))
+            .unwrap()
+            .to_vec();
+        let line = keylet::trust_line(&source, &peer, &currency_to_bytes("USD"));
+        let tx = trust(TF_SETF_AUTH | TF_SET_NO_RIPPLE);
+        let result = engine
+            .apply(&tx, &mut ledger, &Rules::new(), &FeeSettings::default())
+            .unwrap();
+        assert_eq!(result, TransactionResult::TefNoAuthRequired);
+        assert_eq!(ledger.tx_count(), 0);
+        assert_eq!(ledger.get_state(&keylet::account(&source)).unwrap(), before);
+        assert!(!ledger.has_state(&line));
+    }
 }
