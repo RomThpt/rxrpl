@@ -946,6 +946,27 @@ fn amm_entry_flags(view: &dyn ReadView, key: &Hash256) -> Option<u32> {
     Some(crate::helpers::get_flags(&entry))
 }
 
+/// accountSend opens a new LP line with the receiving account's ripple default.
+pub(crate) fn new_lp_line_flags(
+    view: &dyn ReadView,
+    holder: &AccountId,
+    holder_is_low: bool,
+) -> Result<u32, TransactionResult> {
+    use rxrpl_protocol::flags::account_root::LSF_DEFAULT_RIPPLE;
+    let account_flags =
+        amm_entry_flags(view, &keylet::account(holder)).ok_or(TransactionResult::TefInternal)?;
+    let (reserve, no_ripple) = if holder_is_low {
+        (0x0001_0000, 0x0010_0000)
+    } else {
+        (0x0002_0000, 0x0020_0000)
+    };
+    Ok(if account_flags & LSF_DEFAULT_RIPPLE == 0 {
+        reserve | no_ripple
+    } else {
+        reserve
+    })
+}
+
 /// Compute the AMM keylet from the Asset and Asset2 fields of a transaction.
 pub fn compute_amm_key(
     asset1: &Value,
@@ -1642,6 +1663,29 @@ mod tests {
         let (out1, out2) = compute_withdraw_amounts(0, 0, 100, 0);
         assert_eq!(out1, 0);
         assert_eq!(out2, 0);
+    }
+
+    #[test]
+    fn new_lp_lines_follow_the_holder_ripple_default() {
+        use crate::view::LedgerView;
+        use rxrpl_ledger::Ledger;
+        let holder = AccountId([1; 20]);
+        let mut ledger = Ledger::genesis();
+        for (flags, low, high) in [
+            (0, 0x0011_0000, 0x0022_0000),
+            (0x0080_0000, 0x0001_0000, 0x0002_0000),
+        ] {
+            let account = serde_json::json!({"LedgerEntryType":"AccountRoot","Flags":flags});
+            ledger
+                .put_state(
+                    keylet::account(&holder),
+                    serde_json::to_vec(&account).unwrap(),
+                )
+                .unwrap();
+            let view = LedgerView::new(&ledger);
+            assert_eq!(new_lp_line_flags(&view, &holder, true), Ok(low));
+            assert_eq!(new_lp_line_flags(&view, &holder, false), Ok(high));
+        }
     }
 
     #[test]

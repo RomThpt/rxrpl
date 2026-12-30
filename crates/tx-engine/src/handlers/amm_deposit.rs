@@ -1036,7 +1036,7 @@ fn credit_lp_line(
 
 /// Create the depositor's LPToken trust line (`RippleState`) on a first deposit
 /// to an AMM. Mirrors rippled's `trustCreate` via `accountSend`: the line is
-/// linked into both owner directories, carries Reserve + NoRipple on the
+/// linked into both owner directories, uses the ripple default and reserve on the
 /// holder's side, and bumps only the holder's `OwnerCount` (the AMM, as issuer,
 /// takes no reserve).
 #[allow(clippy::too_many_arguments)]
@@ -1049,11 +1049,6 @@ fn create_lp_line(
     holder_is_low: bool,
     tl_key: rxrpl_primitives::Hash256,
 ) -> Result<(), TransactionResult> {
-    const LSF_LOW_RESERVE: u32 = 0x0001_0000;
-    const LSF_HIGH_RESERVE: u32 = 0x0002_0000;
-    const LSF_LOW_NO_RIPPLE: u32 = 0x0010_0000;
-    const LSF_HIGH_NO_RIPPLE: u32 = 0x0020_0000;
-
     let balance = if holder_is_low {
         *tokens_num
     } else {
@@ -1083,11 +1078,7 @@ fn create_lp_line(
         (amm_page, holder_page)
     };
 
-    let flags = if holder_is_low {
-        LSF_LOW_RESERVE | LSF_LOW_NO_RIPPLE
-    } else {
-        LSF_HIGH_RESERVE | LSF_HIGH_NO_RIPPLE
-    };
+    let flags = amm_helpers::new_lp_line_flags(ctx.view, holder, holder_is_low)?;
 
     let mut account_one = [0u8; 20];
     account_one[19] = 1;
