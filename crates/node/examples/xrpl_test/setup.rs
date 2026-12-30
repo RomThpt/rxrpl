@@ -16,6 +16,7 @@ pub struct Env {
     pub ledger: Ledger,
     pub rules: Rules,
     pub fees: FeeSettings,
+    pub fee_vote: FeeSettings,
     pending: Vec<Hash256>,
     accounts: HashMap<String, String>,
     setup_engine: TxEngine,
@@ -76,6 +77,9 @@ impl Env {
             ledger,
             rules: Rules::from_enabled(amendments.iter().map(|name| feature_id(name))),
             fees,
+            // JTx starts with historical reserves. Its separate [voting]
+            // section defaults to FeeSetup in xrpld 2.6.2 Config.h.
+            fee_vote: FeeSettings::default(),
             pending: Vec::new(),
             accounts: HashMap::from([("master".into(), MASTER.into())]),
             setup_engine: TxEngine::new_without_sig_check(super::registry()),
@@ -201,6 +205,11 @@ impl Env {
         }
         self.ledger.close(time, 0).map_err(|e| e.to_string())?;
         self.ledger = Ledger::new_open(&self.ledger);
+        // A flag ledger triggers the standalone vote in its successor.
+        // All transactions in that successor still pay the previous rates.
+        if seq >= 257 && seq % 256 == 1 {
+            self.fees = self.fee_vote.clone();
+        }
         if !self.pending.is_empty() {
             self.rules =
                 Rules::from_enabled(self.rules.iter().copied().chain(self.pending.drain(..)));
@@ -253,6 +262,24 @@ mod tests {
         let master = env.account(MASTER).unwrap();
         assert_eq!(master["Sequence"], 4);
         assert_eq!(master["Balance"], "99999997999999950");
+    }
+
+    #[test]
+    fn fee_vote_activates_when_the_ledger_after_the_flag_ledger_closes() {
+        let mut env = env();
+        env.fees.base_fee = 1;
+        env.ledger.header.sequence = 256;
+        env.close(&json!({"ledger_seq":256})).unwrap();
+        assert_eq!(env.ledger.header.sequence, 257);
+        assert_eq!(env.fees.base_fee, 1);
+        assert_eq!(env.fees.account_reserve(1), 250_000_000);
+        assert!(env.close(&json!({"ledger_seq":258})).is_err());
+        assert_eq!(env.fees.base_fee, 1);
+        env.close(&json!({"ledger_seq":257})).unwrap();
+        assert_eq!(env.ledger.header.sequence, 258);
+        assert_eq!(env.fees.base_fee, 10);
+        assert_eq!(env.fees.reserve_base, 10_000_000);
+        assert_eq!(env.fees.reserve_increment, 2_000_000);
     }
 
     #[test]

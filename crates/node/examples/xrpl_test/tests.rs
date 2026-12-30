@@ -128,6 +128,48 @@ fn write_scoped(dir: &Path, name: &str, data: &Value, mut plan: Value) -> Value 
 }
 
 #[test]
+fn restored_fee_vote_requires_a_pinned_initial_env_and_allows_zero_fees() {
+    let dir = tempfile::tempdir().unwrap();
+    let suite = dir.path().join("Suite");
+    fs::create_dir(&suite).unwrap();
+    let mut data = fixture();
+    data["env"]["initial_ledger_seq"] = json!(257);
+    let plan = write_scoped(
+        &suite,
+        "vote.json",
+        &data,
+        json!({
+            "fee_vote":{"base_fee":0, "reserve_base":0, "reserve_increment":0}
+        }),
+    );
+    let scopes: Scopes = serde_json::from_value(json!({"Suite/vote.json":plan})).unwrap();
+    let path = suite.join("vote.json");
+    let scope = scopes
+        .lookup(&path, &fs::read(&path).unwrap())
+        .unwrap()
+        .unwrap();
+    assert!(scope.changes_replay());
+    assert!(scopes.lookup(&path, b"changed").is_err());
+    assert!(scopes.initial(&path, scope, None).is_err());
+    let mut env = scopes
+        .initial(&path, scope, data.get("env"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(env.fees.base_fee, 10);
+    assert_eq!(env.fees.account_reserve(1), 250_000_000);
+    env.setup(&json!({"op":"close","ledger_seq":257})).unwrap();
+    assert_eq!(env.fees.base_fee, 0);
+    assert_eq!(env.fees.account_reserve(1), 0);
+    let mut reset = Env::new(&data["env"]).unwrap();
+    assert_eq!(reset.fees.account_reserve(1), 250_000_000);
+    reset
+        .setup(&json!({"op":"close","ledger_seq":257}))
+        .unwrap();
+    assert_eq!(reset.fees.account_reserve(1), 12_000_000);
+    assert_eq!(reset.fees.base_fee, 10);
+}
+
+#[test]
 fn restored_environment_requires_exact_source_and_target_bytes() {
     let dir = tempfile::tempdir().unwrap();
     let suite = dir.path().join("Suite");

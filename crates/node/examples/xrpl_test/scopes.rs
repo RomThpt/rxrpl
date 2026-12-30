@@ -1,11 +1,20 @@
 //! Environment boundaries lost when the recorder switched test case names.
 //! Only applies to the pinned xrpl-test revision 2acf16e6. See AGENTS.md.
 use super::{Env, Failure, Fixture};
+use rxrpl_tx_engine::FeeSettings;
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FeeVote {
+    base_fee: u64,
+    reserve_base: u64,
+    reserve_increment: u64,
+}
 
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -16,6 +25,7 @@ pub(super) struct Scope {
     env_from: Option<String>,
     setup_from: Option<String>,
     initial_without: Option<String>,
+    fee_vote: Option<FeeVote>,
 }
 
 impl Scope {
@@ -25,6 +35,7 @@ impl Scope {
             || self.env_from.is_some()
             || self.setup_from.is_some()
             || self.initial_without.is_some()
+            || self.fee_vote.is_some()
     }
 }
 
@@ -104,7 +115,22 @@ impl Scopes {
             features.remove(index);
             return fresh(Some(&config)).map(Some);
         }
-        recorded.map(Env::new).transpose().map_err(Failure::Invalid)
+        let mut env = recorded
+            .map(Env::new)
+            .transpose()
+            .map_err(Failure::Invalid)?;
+        // The five TxQ overrides in TxQ_test.cpp belong to the initial
+        // environment only. A recorded env_reset creates an independent Env.
+        if let Some(vote) = &scope.fee_vote {
+            env.as_mut()
+                .ok_or_else(|| Failure::Invalid("fee vote without initial env".into()))?
+                .fee_vote = FeeSettings {
+                base_fee: vote.base_fee,
+                reserve_base: vote.reserve_base,
+                reserve_increment: vote.reserve_increment,
+            };
+        }
+        Ok(env)
     }
 }
 
