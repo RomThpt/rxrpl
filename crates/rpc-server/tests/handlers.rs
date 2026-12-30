@@ -298,23 +298,55 @@ async fn ledger_current_handler() {
 #[tokio::test]
 async fn tx_not_found() {
     let ctx = test_ctx_with_ledger();
-    let hash = "0".repeat(64);
-    let params = json!({ "transaction": hash });
-
-    let result = rxrpl_rpc_server::handlers::tx(params, &ctx).await;
-    assert!(result.is_err());
+    for hash in ["0".repeat(64), "abCD".repeat(16)] {
+        let err = rxrpl_rpc_server::handlers::tx(json!({ "transaction": hash }), &ctx)
+            .await
+            .unwrap_err();
+        assert_eq!(err.token(), "txnNotFound");
+    }
 }
 
 #[tokio::test]
 async fn tx_invalid_hash() {
-    use rxrpl_rpc_server::RpcServerError;
     let ctx = test_ctx_with_ledger();
-    let params = json!({ "transaction": "not-a-hash" });
+    for hash in [
+        String::new(),
+        "NOT_A_VALID_HASH".to_string(),
+        "A".repeat(63),
+        "G".repeat(64),
+        "A".repeat(66),
+    ] {
+        let err = rxrpl_rpc_server::handlers::tx(json!({ "transaction": hash }), &ctx)
+            .await
+            .unwrap_err();
+        assert_eq!(err.token(), "notImpl", "hash {hash:?}");
+        assert_eq!(err.numeric_code(), 74);
+    }
+}
 
-    let err = rxrpl_rpc_server::handlers::tx(params, &ctx)
+#[tokio::test]
+async fn tx_missing_or_conflicting_selectors() {
+    let ctx = test_ctx_with_ledger();
+    for params in [
+        json!({}),
+        json!({ "transaction": "NOT_A_VALID_HASH", "ctid": "C000000100000000" }),
+        json!({ "transaction": "A".repeat(64), "ctid": null }),
+    ] {
+        let err = rxrpl_rpc_server::handlers::tx(params, &ctx)
+            .await
+            .unwrap_err();
+        assert_eq!(err.token(), "invalidParams");
+        assert_eq!(err.numeric_code(), 31);
+    }
+}
+
+#[tokio::test]
+async fn tx_invalid_hash_is_still_invalid_params_for_transaction_entry() {
+    let ctx = test_ctx_with_ledger();
+    let params = json!({ "tx_hash": "NOT_A_VALID_HASH", "ledger_index": 1 });
+    let err = rxrpl_rpc_server::handlers::transaction_entry(params, &ctx)
         .await
         .unwrap_err();
-    assert!(matches!(err, RpcServerError::InvalidParams(_)));
     assert_eq!(err.token(), "invalidParams");
 }
 
