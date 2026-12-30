@@ -191,6 +191,7 @@ fn assert_observed_offer(sequence: u32) {
             "SortedDirectories",
             "fixEnforceNFTokenTrustlineV2",
             "fixFrozenLPTokenTransfer",
+            "fixNFTokenNegOffer",
             "fixPreviousTxnID",
         ]
         .map(feature_id),
@@ -306,7 +307,10 @@ fn offer_amount_preflight_preserves_xrp_gifts_and_rejects_invalid_iou_amounts() 
     use TransactionResult::{TemBadAmount, TemBadCurrency, TemBadExpiration, TemMalformed};
 
     let fees = FeeSettings::default();
-    let rules = Rules::from_enabled([feature_id("fixCleanup3_4_0")]);
+    let rules = Rules::from_enabled([
+        feature_id("fixCleanup3_4_0"),
+        feature_id("fixNFTokenNegOffer"),
+    ]);
     let preflight = |tx: &Value| {
         NFTokenCreateOfferTransactor.preflight(&PreflightContext {
             tx,
@@ -342,6 +346,147 @@ fn offer_amount_preflight_preserves_xrp_gifts_and_rejects_invalid_iou_amounts() 
     assert_eq!(preflight(&tx), Err(TemBadExpiration));
     tx["Expiration"] = json!(1);
     assert_eq!(preflight(&tx), Err(TemMalformed));
+}
+
+#[test]
+fn buy_destination_requires_fix_nftoken_neg_offer() {
+    let fees = FeeSettings::default();
+    let mut tx = buy_offer();
+    tx["Amount"] = json!("1");
+    tx["Destination"] = tx["Owner"].clone();
+    for (rules, expected) in [
+        (Rules::new(), Err(TransactionResult::TemMalformed)),
+        (
+            Rules::from_enabled([feature_id("fixNFTokenNegOffer")]),
+            Ok(()),
+        ),
+    ] {
+        assert_eq!(
+            NFTokenCreateOfferTransactor.preflight(&PreflightContext {
+                tx: &tx,
+                rules: &rules,
+                fees: &fees
+            }),
+            expected
+        );
+    }
+}
+
+#[test]
+fn historical_negative_offers_fail_directly_but_can_be_crossed_before_activation() {
+    use TransactionResult::{TecInternalError, TemBadAmount, TemBadOffer, TesSuccess};
+
+    let mut registry = TransactorRegistry::new();
+    registry.register(
+        TransactionType::NFTokenCreateOffer,
+        NFTokenCreateOfferTransactor,
+    );
+    registry.register(
+        TransactionType::NFTokenAcceptOffer,
+        NFTokenAcceptOfferTransactor,
+    );
+    let engine = TxEngine::new_without_sig_check(registry);
+    let fees = FeeSettings::default();
+    let apply = |tx: &Value, ledger: &mut Ledger, rules: &Rules| {
+        engine.apply(tx, ledger, rules, &fees).unwrap()
+    };
+    let historical = Rules::from_enabled([feature_id("NonFungibleTokensV1")]);
+    let amended = Rules::from_enabled([
+        feature_id("NonFungibleTokensV1"),
+        feature_id("fixNFTokenNegOffer"),
+    ]);
+
+    for issued in [false, true] {
+        let mut ledger = Ledger::genesis();
+        for (id, count) in [(HOLDER, 1), (BUYER, u32::from(issued)), (ISSUER, 0)] {
+            put_sle(
+                &mut ledger,
+                keylet::account(&id),
+                &json!({
+                    "LedgerEntryType": "AccountRoot", "Account": encode_account_id(&id),
+                    "Balance": "100000000", "Sequence": 1, "Flags": 0, "OwnerCount": count,
+                }),
+            );
+        }
+        let mut buy = buy_offer();
+        put_token(&mut ledger, &HOLDER, &buy["NFTokenID"]);
+        if issued {
+            put_line(&mut ledger, &BUYER, &ISSUER, "USD", "100", 0);
+        }
+        let price = |value: i64| {
+            if issued {
+                json!({"currency": "USD", "issuer": encode_account_id(&ISSUER), "value": value.to_string()})
+            } else {
+                json!((value * 1_000_000).to_string())
+            }
+        };
+        buy["Amount"] = price(-1);
+        let sell = json!({
+            "TransactionType": "NFTokenCreateOffer", "Account": buy["Owner"],
+            "NFTokenID": buy["NFTokenID"], "Flags": TF_SELL_NFTOKEN,
+            "Amount": price(-2), "Fee": "12", "Sequence": 1,
+        });
+        for tx in [&sell, &buy] {
+            assert_eq!(apply(tx, &mut ledger, &amended), TemBadAmount);
+            assert_eq!(apply(tx, &mut ledger, &historical), TesSuccess);
+            let key = keylet::nftoken_offer(&account_id(&tx["Account"]), 1);
+            let offer = read_state(&LedgerView::new(&ledger), &key).unwrap();
+            assert_eq!(offer["Amount"], tx["Amount"]);
+        }
+
+        let sell_key = keylet::nftoken_offer(&HOLDER, 1);
+        let buy_key = keylet::nftoken_offer(&BUYER, 1);
+        for (sender, field, key) in [
+            (BUYER, "NFTokenSellOffer", sell_key),
+            (HOLDER, "NFTokenBuyOffer", buy_key),
+        ] {
+            let tx = json!({
+                "TransactionType": "NFTokenAcceptOffer", "Account": encode_account_id(&sender),
+                (field): key.to_string(), "Sequence": 2, "Fee": "12",
+            });
+            let mut expected = ledger.state_map.clone();
+            assert_eq!(apply(&tx, &mut ledger, &amended), TemBadOffer);
+            assert_eq!(ledger.state_map.root_hash(), expected.root_hash());
+            assert_eq!(apply(&tx, &mut ledger, &historical), TecInternalError);
+            // Only the fee payer's root may change. The NFT, offers, directories
+            // and IOU holdings must survive the failed direct acceptance.
+            let account = keylet::account(&sender);
+            let after = read_state(&LedgerView::new(&ledger), &account).unwrap();
+            assert_eq!(after["Balance"], "99999976");
+            assert_eq!(after["Sequence"], 3);
+            assert_eq!(
+                after["OwnerCount"],
+                if sender == HOLDER || issued { 2 } else { 1 }
+            );
+            expected
+                .put(account, ledger.get_state(&account).unwrap().to_vec())
+                .unwrap();
+            assert_eq!(ledger.state_map.root_hash(), expected.root_hash());
+        }
+        let brokered = json!({
+            "TransactionType": "NFTokenAcceptOffer", "Account": encode_account_id(&ISSUER),
+            "NFTokenSellOffer": sell_key.to_string(), "NFTokenBuyOffer": buy_key.to_string(),
+            "Sequence": 1, "Fee": "12",
+        });
+        assert_eq!(apply(&brokered, &mut ledger, &historical), TesSuccess);
+        let view = LedgerView::new(&ledger);
+        assert!(owns_token(
+            &view,
+            &BUYER,
+            buy["NFTokenID"].as_str().unwrap()
+        ));
+        assert!(ledger.get_state(&buy_key).is_none() && ledger.get_state(&sell_key).is_none());
+        for owner in [HOLDER, BUYER] {
+            assert_eq!(
+                read_state(&view, &keylet::account(&owner)).unwrap()["Balance"],
+                "99999976"
+            );
+        }
+        if issued {
+            let line = keylet::trust_line(&BUYER, &ISSUER, &helpers::currency_to_bytes("USD"));
+            assert_eq!(read_state(&view, &line).unwrap()["Balance"]["value"], "100");
+        }
+    }
 }
 
 #[test]
@@ -402,6 +547,11 @@ fn own_currency_buy_offer_checks_issuer_freeze_until_cleanup() {
     assert_eq!(
         check_preclaim(&ledger, &tx, &[auth, funding, "fixCleanup3_4_0"]),
         Ok(())
+    );
+    tx["Amount"]["value"] = json!("-1");
+    assert_eq!(
+        check_preclaim(&ledger, &tx, &[auth, funding, "fixCleanup3_4_0"]),
+        Err(TransactionResult::TecUnfundedOffer)
     );
 }
 

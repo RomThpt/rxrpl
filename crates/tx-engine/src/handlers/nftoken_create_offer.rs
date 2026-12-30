@@ -27,6 +27,20 @@ fn token_flags(id: &Hash256) -> u32 {
     u32::from(u16::from_be_bytes([bytes[0], bytes[1]]))
 }
 
+fn offer_iou_value(value: &str) -> Result<IOUAmount, TransactionResult> {
+    let (coefficient, exponent) = match value.split_once(['e', 'E']) {
+        Some((coefficient, exponent)) => (
+            coefficient,
+            exponent
+                .parse()
+                .map_err(|_| TransactionResult::TemBadAmount)?,
+        ),
+        None => (value, 0),
+    };
+    IOUAmount::from_scaled_decimal_string(coefficient, exponent)
+        .map_err(|_| TransactionResult::TemBadAmount)
+}
+
 pub struct NFTokenCreateOfferTransactor;
 
 impl Transactor for NFTokenCreateOfferTransactor {
@@ -34,16 +48,17 @@ impl Transactor for NFTokenCreateOfferTransactor {
         let flags = helpers::get_u32_field(ctx.tx, "Flags").unwrap_or(0);
         crate::nftoken::check_flags(ctx.tx, TF_SELL_NFTOKEN)?;
         let is_sell = flags & TF_SELL_NFTOKEN != 0;
+        let fix_negative = ctx.rules.enabled(&feature_id("fixNFTokenNegOffer"));
         let nft = token_id(ctx.tx)?;
         let amount = &ctx.tx["Amount"];
         if let Some(drops) = amount.as_str() {
             let drops = drops
                 .parse::<i64>()
                 .ok()
-                .filter(|drops| *drops >= 0)
+                .filter(|drops| *drops != i64::MIN)
                 .and_then(|drops| XrpAmount::from_drops(drops).ok())
                 .ok_or(TransactionResult::TemBadAmount)?;
-            if drops.is_zero() && !is_sell {
+            if (fix_negative && drops.is_negative()) || (drops.is_zero() && !is_sell) {
                 return Err(TransactionResult::TemBadAmount);
             }
         } else {
@@ -52,18 +67,8 @@ impl Transactor for NFTokenCreateOfferTransactor {
             else {
                 return Err(TransactionResult::TemBadAmount);
             };
-            let (coefficient, exponent) = match issue.value.split_once(['e', 'E']) {
-                Some((coefficient, exponent)) => (
-                    coefficient,
-                    exponent
-                        .parse()
-                        .map_err(|_| TransactionResult::TemBadAmount)?,
-                ),
-                None => (issue.value.as_str(), 0),
-            };
-            let value = IOUAmount::from_scaled_decimal_string(coefficient, exponent)
-                .map_err(|_| TransactionResult::TemBadAmount)?;
-            if value.is_negative() {
+            let value = offer_iou_value(&issue.value)?;
+            if fix_negative && value.is_negative() {
                 return Err(TransactionResult::TemBadAmount);
             }
             if ctx.rules.enabled(&feature_id("fixCleanup3_4_0"))
@@ -83,7 +88,12 @@ impl Transactor for NFTokenCreateOfferTransactor {
         let account = helpers::get_account(ctx.tx)?;
         let owner = helpers::get_str_field(ctx.tx, "Owner");
         let destination = helpers::get_str_field(ctx.tx, "Destination");
-        if owner.is_some() == is_sell || owner == Some(account) || destination == Some(account) {
+        // The same amendment allowed buyers to designate a broker.
+        if owner.is_some() == is_sell
+            || owner == Some(account)
+            || destination == Some(account)
+            || (!is_sell && destination.is_some() && !fix_negative)
+        {
             return Err(TransactionResult::TemMalformed);
         }
 
@@ -183,7 +193,9 @@ impl Transactor for NFTokenCreateOfferTransactor {
                 // Before v1_2 the funding check used accountHolds. Issuers
                 // have no positive balance on a line to themselves.
                 Some(issue) if issue.issuer == account => {
+                    // accountFunds returns the offered amount for the issuer.
                     ctx.rules.enabled(&feature_id("fixNonFungibleTokensV1_2"))
+                        && offer_iou_value(&issue.value)? > IOUAmount::ZERO
                 }
                 Some(issue) => {
                     NFTokenAcceptOfferTransactor::iou_funds(ctx.view, ctx.rules, &account, issue)?

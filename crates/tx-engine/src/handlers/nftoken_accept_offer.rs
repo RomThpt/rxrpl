@@ -1,3 +1,5 @@
+use std::cmp::Ordering;
+
 use rxrpl_amendment::feature::feature_id;
 use rxrpl_amount::{IOUAmount, number::Number};
 use rxrpl_codec::address::classic::decode_account_id;
@@ -57,10 +59,10 @@ fn iou_value(amount: &IssuedAmount) -> Result<IOUAmount, TransactionResult> {
     IOUAmount::from_decimal_string(&amount.value).map_err(|_| TransactionResult::TecInternalError)
 }
 
-fn amount_is_positive(amount: &Amount) -> Result<bool, TransactionResult> {
+fn amount_sign(amount: &Amount) -> Result<Ordering, TransactionResult> {
     Ok(match amount {
-        Amount::Xrp(drops) => drops.drops() > 0,
-        Amount::Issued(issue) => iou_value(issue)? > IOUAmount::ZERO,
+        Amount::Xrp(drops) => drops.cmp(&XrpAmount::ZERO),
+        Amount::Issued(issue) => iou_value(issue)?.cmp(&IOUAmount::ZERO),
     })
 }
 
@@ -209,7 +211,10 @@ impl Transactor for NFTokenAcceptOfferTransactor {
                 return Err(TransactionResult::TemMalformed);
             }
             let fee = parse_amount(fee).map_err(|_| TransactionResult::TemMalformed)?;
-            if !amount_is_positive(&fee).map_err(|_| TransactionResult::TemMalformed)? {
+            if !amount_sign(&fee)
+                .map_err(|_| TransactionResult::TemMalformed)?
+                .is_gt()
+            {
                 return Err(TransactionResult::TemMalformed);
             }
             if ctx.rules.enabled(&feature_id("fixCleanup3_4_0"))
@@ -303,14 +308,8 @@ impl NFTokenAcceptOfferTransactor {
             return Err(TransactionResult::TecExpired);
         }
         let amount = parse_amount(&offer["Amount"])?;
-        if ctx.rules.enabled(&feature_id("fixNFTokenNegOffer")) {
-            let negative = match &amount {
-                Amount::Xrp(drops) => drops.is_negative(),
-                Amount::Issued(issue) => iou_value(issue)?.is_negative(),
-            };
-            if negative {
-                return Err(TransactionResult::TemBadOffer);
-            }
+        if ctx.rules.enabled(&feature_id("fixNFTokenNegOffer")) && amount_sign(&amount)?.is_lt() {
+            return Err(TransactionResult::TemBadOffer);
         }
         Ok(Some((offer, amount)))
     }
@@ -791,7 +790,9 @@ impl NFTokenAcceptOfferTransactor {
             subtract_amount(ctx, &mut amount, &fee)?;
         }
 
-        if amount_is_positive(&amount)? {
+        // Historical direct offers send every nonzero price through pay(),
+        // which rejects negative payments. Brokers pay only a positive remainder.
+        if amount_sign(&amount)?.is_ne() {
             let transfer_fee = nftoken_id
                 .get(4..8)
                 .and_then(|fee| u32::from_str_radix(fee, 16).ok())
@@ -800,12 +801,12 @@ impl NFTokenAcceptOfferTransactor {
                 issuer_from_nftoken_id(nftoken_id).ok_or(TransactionResult::TecInternalError)?;
             if transfer_fee != 0 && issuer != seller && issuer != buyer {
                 let cut = royalty(ctx, &amount, transfer_fee)?;
-                if brokered || amount_is_positive(&cut)? {
+                if brokered || amount_sign(&cut)?.is_ne() {
                     Self::pay(ctx, buyer, &issuer, &cut)?;
                     subtract_amount(ctx, &mut amount, &cut)?;
                 }
             }
-            if !brokered || amount_is_positive(&amount)? {
+            if !brokered || amount_sign(&amount)?.is_gt() {
                 Self::pay(ctx, buyer, seller, &amount)?;
             }
         }
@@ -862,16 +863,18 @@ fn royalty(
         .map_err(|_| TransactionResult::TecInternalError)?;
     match amount {
         Amount::Xrp(drops) => {
-            let cut = if drops.is_zero() {
+            // STAmount multiplies magnitudes, then restores the sign.
+            let magnitude = drops.drops().abs();
+            let cut = if magnitude == 0 {
                 0
             } else if ctx.rules.enabled(&feature_id("fixUniversalNumber")) {
-                Number::from_int(drops.drops())
+                Number::from_int(magnitude)
                     .mul(&Number::from_iou(&rate))
                     .to_i64()
             } else {
                 // Legacy multiply normalizes the XRP operand, keeps the
                 // intermediate mantissa, then truncates fractional drops.
-                let mut mantissa = i128::from(drops.drops());
+                let mut mantissa = i128::from(magnitude);
                 let mut exponent = rate.exponent() + 14;
                 while mantissa < 1_000_000_000_000_000 {
                     mantissa *= 10;
@@ -880,7 +883,7 @@ fn royalty(
                 let product = mantissa * i128::from(rate.mantissa()) / 100_000_000_000_000 + 7;
                 (product / 10_i128.pow(exponent.unsigned_abs())) as i64
             };
-            Ok(Amount::Xrp(XrpAmount(cut)))
+            Ok(Amount::Xrp(XrpAmount(cut * drops.drops().signum())))
         }
         Amount::Issued(issue) => {
             let mut cut = issue.clone();
@@ -1673,6 +1676,28 @@ mod tests {
         };
         let result = NFTokenAcceptOfferTransactor.apply(&mut ctx2).unwrap();
         assert_eq!(result, TransactionResult::TesSuccess);
+    }
+
+    #[test]
+    fn historical_xrp_royalty_restores_the_sign_after_rounding() {
+        let ledger = Ledger::genesis();
+        let view = LedgerView::new(&ledger);
+        let fees = FeeSettings::default();
+        for (rules, expected) in [
+            (Rules::new(), -1),
+            (Rules::from_enabled([feature_id("fixUniversalNumber")]), -2),
+        ] {
+            let ctx = ApplyContext {
+                tx: &Value::Null,
+                view: &mut Sandbox::new(&view),
+                rules: &rules,
+                fees: &fees,
+            };
+            assert_eq!(
+                royalty(&ctx, &Amount::Xrp(XrpAmount(-3)), 50_000),
+                Ok(Amount::Xrp(XrpAmount(expected)))
+            );
+        }
     }
 
     #[test]
