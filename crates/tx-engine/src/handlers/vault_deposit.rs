@@ -2,10 +2,79 @@ use rxrpl_codec::address::classic::decode_account_id;
 use rxrpl_primitives::Hash256;
 use rxrpl_protocol::{TransactionResult, keylet};
 
+use super::{credentials, escrow::read_entry, vault_create::TF_VAULT_PRIVATE};
 use crate::helpers;
 use crate::transactor::{ApplyContext, PreclaimContext, PreflightContext, Transactor};
+use crate::view::read_view::ReadView;
 
 pub struct VaultDepositTransactor;
+
+#[cfg(test)]
+mod private_tests;
+
+struct DomainAccess {
+    authorized: bool,
+    expired: Vec<(Hash256, serde_json::Value)>,
+}
+
+/// Private vaults use the domain of the share issuance. Existing holdings
+/// alone never grant a non-owner permission to deposit.
+fn domain_access(
+    view: &dyn ReadView,
+    vault: &serde_json::Value,
+    depositor: &str,
+) -> Result<DomainAccess, TransactionResult> {
+    let mut access = DomainAccess {
+        authorized: true,
+        expired: Vec::new(),
+    };
+    if helpers::get_flags(vault) & TF_VAULT_PRIVATE == 0
+        || helpers::get_str_field(vault, "Owner") == Some(depositor)
+    {
+        return Ok(access);
+    }
+
+    let pseudo = decode_account_id(helpers::get_account(vault)?)
+        .map_err(|_| TransactionResult::TefInternal)?;
+    let shares = read_entry(view, &keylet::mptoken_issuance(&pseudo, 1))?
+        .ok_or(TransactionResult::TefInternal)?;
+    let domain_id = helpers::get_str_field(&shares, "DomainID")
+        .ok_or(TransactionResult::TecNoAuth)?
+        .parse::<Hash256>()
+        .map_err(|_| TransactionResult::TefInternal)?;
+    let domain = read_entry(view, &domain_id)?
+        .filter(|entry| entry["LedgerEntryType"] == "PermissionedDomain")
+        .ok_or(TransactionResult::TecObjectNotFound)?;
+    let subject =
+        decode_account_id(depositor).map_err(|_| TransactionResult::TemInvalidAccountId)?;
+    let descriptors = domain["AcceptedCredentials"]
+        .as_array()
+        .ok_or(TransactionResult::TefInternal)?;
+    access.authorized = false;
+    for wrapper in descriptors {
+        let descriptor = &wrapper["Credential"];
+        let issuer = helpers::get_str_field(descriptor, "Issuer")
+            .and_then(|s| decode_account_id(s).ok())
+            .ok_or(TransactionResult::TefInternal)?;
+        let kind = helpers::get_str_field(descriptor, "CredentialType")
+            .and_then(|s| hex::decode(s).ok())
+            .ok_or(TransactionResult::TefInternal)?;
+        let key = keylet::credential(&subject, &issuer, &kind);
+        let Some(credential) = read_entry(view, &key)? else {
+            continue;
+        };
+        if credentials::check_expired(&credential, view.parent_close_time()) {
+            access.expired.push((key, credential));
+        } else if helpers::get_flags(&credential) & credentials::LSF_ACCEPTED != 0 {
+            access.authorized = true;
+        }
+    }
+    // Let doApply remove expired matches even if another credential qualifies.
+    if !access.authorized && access.expired.is_empty() {
+        return Err(TransactionResult::TecNoAuth);
+    }
+    Ok(access)
+}
 
 /// Parse the 32-byte `VaultID` (the vault keylet itself).
 fn vault_id(tx: &serde_json::Value) -> Result<Hash256, TransactionResult> {
@@ -71,6 +140,8 @@ impl Transactor for VaultDepositTransactor {
         let vault: serde_json::Value =
             serde_json::from_slice(&vault_bytes).map_err(|_| TransactionResult::TefInternal)?;
 
+        domain_access(ctx.view, &vault, depositor_str)?;
+
         // Both releases route XRP through xrpLiquid before accountHolds
         // considers shFULL_BALANCE. Preclaim sees the balance before fees.
         if vault_is_xrp(&vault) {
@@ -101,13 +172,6 @@ impl Transactor for VaultDepositTransactor {
         let depositor_id =
             decode_account_id(depositor_str).map_err(|_| TransactionResult::TemInvalidAccountId)?;
 
-        if ctx.tx.get("Amount").map(|a| a.is_object()).unwrap_or(false) {
-            return apply_iou_deposit(ctx, &depositor_id);
-        }
-
-        let amount = helpers::get_u64_str_field(ctx.tx, "Amount")
-            .ok_or(TransactionResult::TemBadAmount)? as u128;
-
         let vault_key = vault_id(ctx.tx)?;
         let vault_bytes = ctx
             .view
@@ -115,6 +179,19 @@ impl Transactor for VaultDepositTransactor {
             .ok_or(TransactionResult::TecNoEntry)?;
         let mut vault: serde_json::Value =
             serde_json::from_slice(&vault_bytes).map_err(|_| TransactionResult::TefInternal)?;
+
+        let access = domain_access(ctx.view, &vault, depositor_str)?;
+        for (key, credential) in access.expired {
+            credentials::delete_credential(ctx.view, &key, &credential)?;
+        }
+        if !access.authorized {
+            return Err(TransactionResult::TecExpired);
+        }
+        if ctx.tx["Amount"].is_object() {
+            return apply_iou_deposit(ctx, &depositor_id, vault_key, vault);
+        }
+        let amount = helpers::get_u64_str_field(ctx.tx, "Amount")
+            .ok_or(TransactionResult::TemBadAmount)? as u128;
 
         let pseudo_str = vault["Account"]
             .as_str()
@@ -255,6 +332,8 @@ fn num_to_u128_trunc(n: &Number) -> u128 {
 fn apply_iou_deposit(
     ctx: &mut ApplyContext<'_>,
     depositor_id: &rxrpl_primitives::AccountId,
+    vault_key: Hash256,
+    mut vault: serde_json::Value,
 ) -> Result<TransactionResult, TransactionResult> {
     let amount = ctx
         .tx
@@ -277,14 +356,6 @@ fn apply_iou_deposit(
             .and_then(|v| v.as_str())
             .unwrap_or_default(),
     );
-
-    let vault_key = vault_id(ctx.tx)?;
-    let vault_bytes = ctx
-        .view
-        .read(&vault_key)
-        .ok_or(TransactionResult::TecNoEntry)?;
-    let mut vault: serde_json::Value =
-        serde_json::from_slice(&vault_bytes).map_err(|_| TransactionResult::TefInternal)?;
 
     let pseudo_id = decode_account_id(
         vault["Account"]
@@ -399,11 +470,11 @@ mod tests {
     use rxrpl_amendment::Rules;
     use rxrpl_ledger::Ledger;
 
-    const OWNER: &str = "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh";
-    const PSEUDO: &str = "rG9ckJcta51jT4iYdBiGo7du8MsKh7fzXp";
+    pub(super) const OWNER: &str = "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh";
+    pub(super) const PSEUDO: &str = "rG9ckJcta51jT4iYdBiGo7du8MsKh7fzXp";
     const SHARE_ID: &str = "00000001A62B0DE19DFAF4D7C4E59DF8927BFF79FE146246";
 
-    fn setup() -> (Ledger, Hash256) {
+    pub(super) fn setup() -> (Ledger, Hash256) {
         let mut ledger = Ledger::genesis();
         let owner_id = decode_account_id(OWNER).unwrap();
         ledger
