@@ -56,7 +56,7 @@ impl FieldDef {
 pub fn is_decimal_uint64(field_name: &str) -> bool {
     matches!(
         field_name,
-        "MaximumAmount" | "OutstandingAmount" | "MPTAmount"
+        "MaximumAmount" | "OutstandingAmount" | "MPTAmount" | "LockedAmount"
     )
 }
 
@@ -195,6 +195,25 @@ mod tests {
     fn definitions_load() {
         assert!(!DEFINITIONS.fields_by_name.is_empty());
         assert!(!DEFINITIONS.transaction_types.is_empty());
+    }
+
+    #[test]
+    fn locked_amount_uses_decimal_on_both_sides_of_the_wire() {
+        use crate::binary::{decode, encode};
+        use serde_json::json;
+
+        for value in [0_u64, 10, 125, i64::MAX as u64, u64::MAX] {
+            let amount = json!({"LockedAmount": value.to_string()});
+            let mut wire = vec![0x30, 29];
+            wire.extend_from_slice(&value.to_be_bytes());
+            assert_eq!(encode(&amount).unwrap(), wire);
+            assert_eq!(decode(&wire).unwrap(), amount);
+        }
+        assert!(encode(&json!({"LockedAmount": "A"})).is_err());
+        let node = json!({"SubjectNode": "0000000000000010"});
+        let wire = [0x30, 28, 0, 0, 0, 0, 0, 0, 0, 16];
+        assert_eq!(encode(&node).unwrap(), wire);
+        assert_eq!(decode(&wire).unwrap(), node);
     }
 
     #[test]
