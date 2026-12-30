@@ -66,9 +66,29 @@ impl Transactor for AMMCreateTransactor {
         let account_str = helpers::get_account(ctx.tx)?;
         let (_, account) = helpers::read_account_by_address(ctx.view, account_str)?;
 
-        let amm_key = amm_key_from_tx(ctx.tx)?;
+        let asset = derive_asset(ctx.tx, "Asset", "Amount")?;
+        let asset2 = derive_asset(ctx.tx, "Asset2", "Amount2")?;
+        let amm_key = amm_helpers::compute_amm_key(&asset, &asset2)?;
         if ctx.view.exists(&amm_key) {
             return Err(TransactionResult::TecDuplicate);
+        }
+
+        let creator =
+            decode_account_id(account_str).map_err(|_| TransactionResult::TemInvalidAccountId)?;
+        let issues = [
+            amm_helpers::AmmIou::read(ctx.view, &asset)?,
+            amm_helpers::AmmIou::read(ctx.view, &asset2)?,
+        ];
+        // Authorization on either asset takes precedence over freeze checks.
+        for issue in issues.iter().flatten() {
+            issue.require_auth(ctx.view, &creator)?;
+        }
+        if issues
+            .iter()
+            .flatten()
+            .any(|issue| issue.globally_frozen() || issue.individually_frozen(ctx.view, &creator))
+        {
+            return Err(TransactionResult::TecFrozen);
         }
 
         let balance = helpers::get_balance(&account);
@@ -522,6 +542,7 @@ fn derive_asset(
         .ok_or(TransactionResult::TemMalformed)
 }
 
+#[cfg(test)]
 fn amm_key_from_tx(tx: &serde_json::Value) -> Result<Hash256, TransactionResult> {
     let asset = derive_asset(tx, "Asset", "Amount")?;
     let asset2 = derive_asset(tx, "Asset2", "Amount2")?;
@@ -615,6 +636,79 @@ mod tests {
             .put_state(key, serde_json::to_vec(&account).unwrap())
             .unwrap();
         ledger
+    }
+
+    #[test]
+    fn check_both_authorizations_before_freezes() {
+        use rxrpl_protocol::flags::account_root::{LSF_GLOBAL_FREEZE, LSF_REQUIRE_AUTH};
+        use serde_json::json;
+        let holder = decode_account_id(ALICE).unwrap();
+        let issuer = decode_account_id(ISSUER).unwrap();
+        let side = u32::from(issuer > holder);
+        let auth = 0x0004_0000u32 << side;
+        let freeze = 0x0040_0000u32 << side;
+        let rules = Rules::new();
+        let usd = json!({"currency":"USD","issuer":ISSUER,"value":"10"});
+        let eur = json!({"currency":"EUR","issuer":ISSUER,"value":"20"});
+        let check = |first, second, flags, usd_flags, eur_flags| {
+            let mut ledger = setup_accounts();
+            let root = json!({"LedgerEntryType":"AccountRoot","Account":ISSUER,"Flags":flags});
+            ledger
+                .put_state(keylet::account(&issuer), serde_json::to_vec(&root).unwrap())
+                .unwrap();
+            for (currency, line_flags) in [("USD", usd_flags), ("EUR", eur_flags)] {
+                if let Some(bits) = line_flags {
+                    let line = json!({"LedgerEntryType":"RippleState","Flags":bits});
+                    let key =
+                        keylet::trust_line(&holder, &issuer, &helpers::currency_to_bytes(currency));
+                    ledger
+                        .put_state(key, serde_json::to_vec(&line).unwrap())
+                        .unwrap();
+                }
+            }
+            let tx = json!({"TransactionType":"AMMCreate","Account":ALICE,"Amount":first,"Amount2":second});
+            let view = LedgerView::new(&ledger);
+            AMMCreateTransactor.preclaim(&PreclaimContext {
+                tx: &tx,
+                view: &view,
+                rules: &rules,
+            })
+        };
+        let xrp = json!("100");
+        for (first, second) in [(&usd, &xrp), (&xrp, &usd)] {
+            assert_eq!(
+                check(first, second, LSF_REQUIRE_AUTH, None, None),
+                Err(TransactionResult::TecNoLine)
+            );
+            assert_eq!(
+                check(first, second, LSF_REQUIRE_AUTH, Some(0), None),
+                Err(TransactionResult::TecNoAuth)
+            );
+            assert_eq!(
+                check(first, second, LSF_REQUIRE_AUTH, Some(auth), None),
+                Ok(())
+            );
+            assert_eq!(
+                check(first, second, LSF_GLOBAL_FREEZE, None, None),
+                Err(TransactionResult::TecFrozen)
+            );
+            assert_eq!(
+                check(first, second, 0, Some(freeze), None),
+                Err(TransactionResult::TecFrozen)
+            );
+        }
+        assert_eq!(
+            check(&usd, &eur, LSF_REQUIRE_AUTH, Some(auth | freeze), Some(0)),
+            Err(TransactionResult::TecNoAuth)
+        );
+        assert_eq!(
+            check(&usd, &eur, LSF_REQUIRE_AUTH, Some(0), None),
+            Err(TransactionResult::TecNoAuth)
+        );
+        assert_eq!(
+            check(&eur, &usd, LSF_REQUIRE_AUTH, Some(0), None),
+            Err(TransactionResult::TecNoLine)
+        );
     }
 
     #[test]
