@@ -8,6 +8,8 @@ use serde_json::Value;
 use crate::helpers;
 use crate::transactor::{ApplyContext, PreclaimContext, PreflightContext, Transactor};
 
+const MAX_TICK_SIZE: u64 = 16;
+
 /// AccountSet flag constants.
 const ASF_REQUIRE_DEST: u32 = 1;
 const ASF_REQUIRE_AUTH: u32 = 2;
@@ -116,7 +118,7 @@ impl Transactor for AccountSetTransactor {
 
         // Validate tick size if present
         if let Some(tick) = ctx.tx.get("TickSize").and_then(|v| v.as_u64()) {
-            if tick != 0 && !(3..=15).contains(&tick) {
+            if tick != 0 && !(3..=MAX_TICK_SIZE).contains(&tick) {
                 return Err(TransactionResult::TemBadTickSize);
             }
         }
@@ -259,7 +261,7 @@ impl Transactor for AccountSetTransactor {
 
         // Apply TickSize
         if let Some(tick) = ctx.tx.get("TickSize").and_then(|v| v.as_u64()) {
-            if tick == 0 {
+            if tick == 0 || tick == MAX_TICK_SIZE {
                 obj.as_object_mut().unwrap().remove("TickSize");
             } else {
                 obj["TickSize"] = Value::from(tick);
@@ -325,6 +327,50 @@ mod tests {
             .put_state(key, serde_json::to_vec(&obj).unwrap())
             .unwrap();
         key
+    }
+
+    #[test]
+    fn tick_size_accepts_full_precision_and_clears_the_override() {
+        let address = "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh";
+        let mut ledger = Ledger::genesis();
+        let key = setup_account(&mut ledger, address);
+        let fees = crate::FeeSettings::default();
+        let rules = Rules::new();
+        let view = LedgerView::new(&ledger);
+        let mut sandbox = Sandbox::new(&view);
+        for (tick, expected) in [(3, Some(3)), (16, None), (15, Some(15)), (0, None)] {
+            let tx = serde_json::json!({"Account":address,"TickSize":tick});
+            let preflight = PreflightContext {
+                tx: &tx,
+                rules: &rules,
+                fees: &fees,
+            };
+            assert_eq!(AccountSetTransactor.preflight(&preflight), Ok(()));
+            let mut ctx = ApplyContext {
+                tx: &tx,
+                view: &mut sandbox,
+                rules: &rules,
+                fees: &fees,
+            };
+            assert_eq!(
+                AccountSetTransactor.apply(&mut ctx),
+                Ok(TransactionResult::TesSuccess)
+            );
+            let account: Value = serde_json::from_slice(&sandbox.read(&key).unwrap()).unwrap();
+            assert_eq!(account.get("TickSize").cloned(), expected.map(Value::from));
+        }
+        for tick in [1, 2, 17, 255] {
+            let tx = serde_json::json!({"Account":address,"TickSize":tick});
+            let ctx = PreflightContext {
+                tx: &tx,
+                rules: &rules,
+                fees: &fees,
+            };
+            assert_eq!(
+                AccountSetTransactor.preflight(&ctx),
+                Err(TransactionResult::TemBadTickSize)
+            );
+        }
     }
 
     #[test]
