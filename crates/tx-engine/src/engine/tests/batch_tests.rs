@@ -370,3 +370,42 @@ fn signed_batch_can_fund_a_participant_before_its_first_transaction() {
     assert_eq!(state(&ledger, account), (8_999_999_950, 6));
     assert_eq!(state(&ledger, participant), (1_000_000_000, 5));
 }
+
+#[test]
+fn disabled_core_nft_precedes_the_parent_fee_and_nonce() {
+    // Use a no-op handler to isolate amendment dispatch from each NFT type's
+    // transaction-specific validation.
+    for kind in [
+        TransactionType::NFTokenMint,
+        TransactionType::NFTokenBurn,
+        TransactionType::NFTokenCreateOffer,
+        TransactionType::NFTokenAcceptOffer,
+        TransactionType::NFTokenCancelOffer,
+    ] {
+        let mut engine = batch_engine();
+        engine.registry.register(kind, NoopTransactor);
+        let mut tx = batch(ALL);
+        tx["RawTransactions"][1]["RawTransaction"] = json!({
+            "TransactionType":kind.as_str(),"Account":GENESIS,
+            "Flags":INNER,"Sequence":3,"Fee":"0","SigningPubKey":""
+        });
+        let mut ledger = funded();
+        let fees = FeeSettings::default();
+        let disabled = Rules::from_enabled(["Batch", "DynamicNFT"].map(feature_id));
+        let result = engine.apply(&tx, &mut ledger, &disabled, &fees).unwrap();
+        assert_eq!(result, Ter::TemInvalidInnerBatch, "{}", kind.as_str());
+        assert_eq!(state(&ledger, GENESIS), (1_000_000_000, 1));
+        assert_eq!(state(&ledger, DEST), (10_000_000, 1));
+        assert_eq!(ledger.tx_count(), 0);
+
+        for amendment in ["NonFungibleTokensV1", "NonFungibleTokensV1_1"] {
+            let enabled = Rules::from_enabled(["Batch", amendment].map(feature_id));
+            let ctx = PreflightContext {
+                tx: &tx,
+                rules: &enabled,
+                fees: &fees,
+            };
+            assert_eq!(batch_submit::check_contents(&ctx, &engine.registry), Ok(40));
+        }
+    }
+}
