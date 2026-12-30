@@ -74,6 +74,17 @@ files appear separately as `no_transactions`. At least one scenario must
 contain a transaction assertion. An unresolved LFS pointer,
 unsupported setup operation or failed dependency also fails the command.
 
+For a separate diagnostic run, add `--restore-scopes` after `--full`. The
+recorder sometimes changed testcase names after constructing a new Env.
+`scopes.json` pins the affected inputs and sources by SHA-256. It records
+boundaries from xrpld 2.6.2 in `Credentials_test.cpp`, `Vault_test.cpp`
+and `BookDirs_test.cpp`. A dependency must pass before its state is used.
+Independent scopes may reuse a recorded configuration or a fresh suffix
+of funding and close steps. No state comes from transaction assertions.
+Compare `files_using_restored_scopes` and per-file `restored_scopes` with
+the default report. Keep both reports. Missing operations, invalid blobs
+and failed prerequisites still fail the gate.
+
 The runner synthesizes unsigned funding and trust operations. These can
 produce different ledger hashes and derived pseudo-account addresses.
 Investigate setup and dependencies before attributing a mismatch to a handler.

@@ -1,8 +1,10 @@
 //! Offline execution of XRPL Commons transaction fixtures.
+mod scopes;
 mod setup;
 mod transaction;
 
 use rxrpl_tx_engine::{TransactorRegistry, TxEngine, handlers};
+use scopes::{Scope, Scopes};
 use serde::Deserialize;
 use serde_json::{Value, json, value::RawValue};
 use setup::Env;
@@ -80,6 +82,14 @@ impl Failure {
 struct Progress {
     step: usize,
     checked: usize,
+    restored: usize,
+}
+
+fn sibling(file: &Path, name: &str) -> Result<PathBuf, Failure> {
+    if name.is_empty() || name.contains(['/', '\\']) || matches!(name, "." | "..") {
+        return Err(Failure::Invalid("invalid dependency name".into()));
+    }
+    Ok(file.with_file_name(format!("{name}.json")))
 }
 
 fn replay(
@@ -87,6 +97,7 @@ fn replay(
     engine: &TxEngine,
     progress: &mut Progress,
     ancestors: &mut HashSet<PathBuf>,
+    scopes: &Scopes,
 ) -> Result<Env, Failure> {
     if !ancestors.insert(file.to_owned()) {
         return Err(Failure::Invalid("cyclic depends_on".into()));
@@ -97,31 +108,33 @@ fn replay(
     }
     let fixture: Fixture =
         serde_json::from_slice(&bytes).map_err(|e| Failure::Invalid(e.to_string()))?;
+    let unchanged = Scope::default();
+    let scope = if let Some(plan) = scopes.lookup(file, &bytes)? {
+        progress.restored += usize::from(plan.changes_replay());
+        plan
+    } else {
+        &unchanged
+    };
     if ancestors.len() == 1 && setup_only(&fixture.steps) {
         return Err(Failure::NoTransactions);
     }
-    let mut env = if let Some(name) = fixture.depends_on {
-        if name.is_empty() || name.contains(['/', '\\']) || matches!(name.as_str(), "." | "..") {
-            return Err(Failure::Invalid("invalid dependency name".into()));
-        }
-        let path = file.with_file_name(format!("{name}.json"));
+    let mut env = if let Some(name) = fixture.depends_on.as_ref().or(scope.after.as_ref()) {
+        let path = sibling(file, name)?;
         let mut earlier = Progress::default();
-        Some(
-            replay(&path, engine, &mut earlier, ancestors).map_err(|err| {
-                let (kind, message) = err.detail();
-                Failure::Blocked(format!("{name} step {} ({kind}) {message}", earlier.step))
-            })?,
-        )
+        let result = replay(&path, engine, &mut earlier, ancestors, scopes);
+        progress.restored += earlier.restored;
+        Some(result.map_err(|err| {
+            let (kind, message) = err.detail();
+            Failure::Blocked(format!("{name} step {} ({kind}) {message}", earlier.step))
+        })?)
     } else {
-        fixture
-            .env
-            .as_ref()
-            .map(Env::new)
-            .transpose()
-            .map_err(Failure::Invalid)?
+        scopes.initial(file, scope, fixture.env.as_ref())?
     };
     for (index, raw) in fixture.steps.iter().enumerate() {
         progress.step = index + 1;
+        if scope.reset_before == Some(progress.step) {
+            env = Some(scopes::fresh(fixture.env.as_ref())?);
+        }
         let step: Value =
             serde_json::from_str(raw.get()).map_err(|e| Failure::Invalid(e.to_string()))?;
         let op = step["op"]
@@ -148,10 +161,10 @@ fn replay(
     env.ok_or_else(|| Failure::Invalid("no environment".into()))
 }
 
-fn report(path: &Path, engine: &TxEngine) -> Value {
+fn report(path: &Path, engine: &TxEngine, scopes: &Scopes) -> Value {
     let mut progress = Progress::default();
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        replay(path, engine, &mut progress, &mut HashSet::new())
+        replay(path, engine, &mut progress, &mut HashSet::new(), scopes)
     }));
     let (status, message) = match result {
         Err(_) => ("panic", "panic during fixture execution".into()),
@@ -159,7 +172,11 @@ fn report(path: &Path, engine: &TxEngine) -> Value {
         Ok(Ok(_)) if progress.checked == 0 => Failure::NoTransactions.detail(),
         Ok(Ok(_)) => ("passed", String::new()),
     };
-    json!({"file":path,"status":status,"step":progress.step,"checked":progress.checked,"detail":message})
+    let mut row = json!({"file":path,"status":status,"step":progress.step,"checked":progress.checked,"detail":message});
+    if progress.restored != 0 {
+        row["restored_scopes"] = json!(progress.restored);
+    }
+    row
 }
 
 fn collect(root: &Path, files: &mut Vec<PathBuf>) -> std::io::Result<()> {
@@ -191,7 +208,13 @@ fn summary(counts: &BTreeMap<String, usize>, full: bool) -> Value {
 fn run() -> Result<ExitCode, String> {
     let mut args = std::env::args_os().skip(1).peekable();
     let full = args.next_if(|s| s == "--full").is_some();
-    let usage = "usage: xrpl_test [--full] PATH";
+    let restore = args.next_if(|s| s == "--restore-scopes").is_some();
+    let scopes = if restore {
+        Scopes::recorded()
+    } else {
+        Scopes::default()
+    };
+    let usage = "usage: xrpl_test [--full] [--restore-scopes] PATH";
     let root = PathBuf::from(args.next().ok_or(usage)?);
     if args.next().is_some() || (full && !root.is_dir()) {
         return Err(usage.into());
@@ -209,8 +232,12 @@ fn run() -> Result<ExitCode, String> {
     let engine = TxEngine::new(registry());
     let mut counts = BTreeMap::<String, usize>::new();
     let mut checked = 0;
+    let mut affected = 0;
     for file in &files {
-        let mut row = report(file, &engine);
+        let mut row = report(file, &engine, &scopes);
+        if row.get("restored_scopes").is_some() {
+            affected += 1;
+        }
         if root != *file {
             row["file"] = json!(file.strip_prefix(&root).unwrap());
         }
@@ -221,6 +248,9 @@ fn run() -> Result<ExitCode, String> {
         println!("{row}");
     }
     let mut result = summary(&counts, full);
+    if restore {
+        result["files_using_restored_scopes"] = json!(affected);
+    }
     result["checked"] = json!(checked);
     println!("{result}");
     Ok(if result["ok"] == true {
