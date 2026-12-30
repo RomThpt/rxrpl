@@ -325,6 +325,18 @@ async fn rerun_path_find(
     Some(update)
 }
 
+fn error_result(error: &crate::error::RpcServerError) -> Value {
+    if matches!(error, crate::error::RpcServerError::InvalidTransaction(_)) {
+        return serde_json::json!({
+            "status":"error", "error":error.token(), "error_exception":error.human_message(),
+        });
+    }
+    serde_json::json!({
+        "status":"error", "error":error.token(),
+        "error_code":error.numeric_code(), "error_message":error.human_message(),
+    })
+}
+
 /// Format a WebSocket RPC response with optional id.
 fn ws_response(id: Option<Value>, result: Result<Value, crate::error::RpcServerError>) -> Value {
     match result {
@@ -343,12 +355,7 @@ fn ws_response(id: Option<Value>, result: Result<Value, crate::error::RpcServerE
         }
         Err(e) => {
             let mut resp = serde_json::json!({
-                "result": {
-                    "error": e.token(),
-                    "error_code": e.numeric_code(),
-                    "error_message": e.human_message(),
-                    "status": "error",
-                },
+                "result": error_result(&e),
                 "status": "error",
                 "type": "response",
             });
@@ -415,15 +422,9 @@ async fn rpc_handler(
             (StatusCode::OK, Json(response))
         }
         Err(e) => {
-            let response = serde_json::json!({
-                "result": {
-                    "status": "error",
-                    "error": e.token(),
-                    "error_code": e.numeric_code(),
-                    "error_message": e.human_message(),
-                    "request": body,
-                }
-            });
+            let mut result = error_result(&e);
+            result["request"] = body;
+            let response = serde_json::json!({"result":result});
             (StatusCode::OK, Json(response))
         }
     }
@@ -440,6 +441,22 @@ fn parse_api_version(value: &Value) -> rxrpl_rpc_api::ApiVersion {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_submission_errors_have_an_exception_and_no_engine_result() {
+        let err = crate::error::RpcServerError::InvalidTransaction("bad child");
+        let result = error_result(&err);
+        assert_eq!(
+            result,
+            serde_json::json!({
+                "status":"error", "error":"invalidTransaction", "error_exception":"fails local checks: bad child"
+            })
+        );
+        let ws = ws_response(Some(Value::from(1)), Err(err));
+        assert_eq!(ws["result"], result);
+        assert_eq!(ws["status"], "error");
+        assert_eq!(ws["id"], 1);
+    }
     use axum::body::Body;
     use axum::http::Request;
     use rxrpl_config::ServerConfig;

@@ -12,6 +12,9 @@ pub enum RpcServerError {
     #[error("Invalid parameters. {0}")]
     InvalidParams(String),
 
+    #[error("fails local checks: {0}")]
+    InvalidTransaction(&'static str),
+
     #[error("Internal error: {0}")]
     Internal(String),
 
@@ -62,6 +65,7 @@ impl RpcServerError {
         match self {
             Self::MethodNotFound(_) => "unknownCmd",
             Self::InvalidParams(_) => "invalidParams",
+            Self::InvalidTransaction(_) => "invalidTransaction",
             Self::Internal(_) => "internal",
             Self::Server(_) => "internal",
             Self::NoPermission(_) => "noPermission",
@@ -85,6 +89,8 @@ impl RpcServerError {
             Self::AccountNotFound => 19,
             Self::LedgerNotFound => 21,
             Self::InvalidParams(_) => 31,
+            // Submit.cpp sends error_exception without a numeric code.
+            Self::InvalidTransaction(_) => 1,
             Self::MethodNotFound(_) => 32,
             Self::AccountMalformed => 35,
             Self::SourceAccountMissing => 66,
@@ -112,6 +118,7 @@ impl RpcServerError {
         match self {
             Self::MethodNotFound(_) => "method_not_found",
             Self::InvalidParams(_) => "invalid_params",
+            Self::InvalidTransaction(_) => "invalid_transaction",
             Self::Internal(_) => "internal",
             Self::Server(_) => "server",
             Self::NoPermission(_) => "no_permission",

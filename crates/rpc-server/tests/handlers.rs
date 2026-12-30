@@ -130,6 +130,34 @@ async fn submit_uses_amendments_from_the_current_open_ledger() {
     );
 }
 
+#[tokio::test]
+async fn submit_rejects_malformed_raw_transaction_without_a_proposed_event() {
+    // xrpl-test 2acf16e6, app/Batch/bad_raw_txn, step 7. The signed
+    // envelope contains a child with the mandatory Sequence omitted.
+    let blob = concat!(
+        "1200472200010000240000000468400000000000003273210388935426E0D08083314842EDFB",
+        "B2D517BD47699F9A4527318A8E10468C97C05274463044022052682B417D3B57D9D2502CE6ED",
+        "D49468291D36939BA97A05915E34282B6267C702206C319AD55F36068F1ED8FDA41E80121E59",
+        "4A5ABE7E3ACBB5E8E76C01E6C9CF828114AE123A8556F3CF91154711376AFB0F894F832B3DF0",
+        "1EE02212000022C000000061400000000098968068400000000000000073008114AE123A8556",
+        "F3CF91154711376AFB0F894F832B3D8314F51DFC2A09D62CBBA1DFBDD4691DAC96AD98B90FE1",
+        "E02212000022C0000000240000000661400000000098968068400000000000000073008114AE",
+        "123A8556F3CF91154711376AFB0F894F832B3D8314F51DFC2A09D62CBBA1DFBDD4691DAC96AD",
+        "98B90FE1F1F01FE023732102691AC5AE1C4C333AE5DF8A93BDC495F0EEBFC6DB0DA7EB6EF808",
+        "F3AFC006E3FE74473045022100F17919B6C947D489A176AC2B8DD8160D349A319ED93B06E16F",
+        "F47BF71E9D15A202206396017B23916D054C441FF198D6DE4C2E7DA6BF89E9B8429D47CF22E5",
+        "62267A8114F51DFC2A09D62CBBA1DFBDD4691DAC96AD98B90FE1F1",
+    );
+    let ctx = test_ctx_with_ledger();
+    let mut events = ctx.event_sender().subscribe();
+    let reply = rxrpl_rpc_server::handlers::submit(json!({"tx_blob":blob}), &ctx).await;
+    assert_eq!(reply.unwrap_err().token(), "invalidTransaction");
+    assert!(matches!(
+        events.try_recv(),
+        Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+    ));
+}
+
 // -- account_info tests --
 
 #[tokio::test]
