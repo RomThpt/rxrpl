@@ -473,14 +473,20 @@ fn batch_submit_roundtrip() {
     let json = serde_json::json!({
         "TransactionType": "BatchSubmit",
         "Account": "rN7n3473SaZBCG4dFL83w7p1W9cgZB6xkk",
-        "Fee": "12",
+        "Fee": "40",
+        "Flags": 65536,
         "RawTransactions": [
-            {"RawTransaction": {"InnerTx": {"TransactionType": "Payment", "Destination": "rGWrZyQqhTp9Xu7G5iFQmGeFSGnR3EUj3M", "Amount": "1000000"}}}
+            {"RawTransaction": {"TransactionType": "Payment", "Account": "rN7n3473SaZBCG4dFL83w7p1W9cgZB6xkk",
+                "Destination": "rGWrZyQqhTp9Xu7G5iFQmGeFSGnR3EUj3M", "Amount": "1000000", "Fee":"0",
+                "Sequence": 2, "Flags": 1073741824, "SigningPubKey":""}},
+            {"RawTransaction": {"TransactionType": "AccountSet", "Account": "rN7n3473SaZBCG4dFL83w7p1W9cgZB6xkk",
+                "Fee":"0", "Sequence":3, "Flags":1073741824, "SigningPubKey":""}}
         ]
     });
     let tx = rxrpl_protocol::tx::BatchSubmit::from_json(&json).unwrap();
-    assert_eq!(tx.raw_transactions.len(), 1);
+    assert_eq!(tx.raw_transactions.len(), 2);
     let rt = tx.to_json().unwrap();
+    assert_eq!(rt["RawTransactions"], json["RawTransactions"]);
     assert_eq!(rt["TransactionType"], "BatchSubmit");
     for name in ["Batch", "BatchSubmit"] {
         use rxrpl_protocol::{TransactionType, tx::TransactionKind};

@@ -16,6 +16,7 @@ pub struct Env {
     pub ledger: Ledger,
     pub rules: Rules,
     pub fees: FeeSettings,
+    pub pending_batches: Vec<rxrpl_tx_engine::engine::PendingBatch>,
     pending: Vec<Hash256>,
     accounts: HashMap<String, String>,
     setup_engine: TxEngine,
@@ -76,6 +77,7 @@ impl Env {
             ledger,
             rules: Rules::from_enabled(amendments.iter().map(|name| feature_id(name))),
             fees,
+            pending_batches: Vec::new(),
             pending: Vec::new(),
             accounts: HashMap::from([("master".into(), MASTER.into())]),
             setup_engine: TxEngine::new_without_sig_check(super::registry()),
@@ -198,6 +200,11 @@ impl Env {
                 .is_none()
         {
             return Err("ledger sequence or close time overflow".into());
+        }
+        for batch in self.pending_batches.drain(..) {
+            self.setup_engine
+                .execute_pending(batch, &mut self.ledger)
+                .map_err(|e| e.to_string())?;
         }
         self.ledger.close(time, 0).map_err(|e| e.to_string())?;
         self.ledger = Ledger::new_open(&self.ledger);

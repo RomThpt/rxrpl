@@ -1,3 +1,9 @@
+mod authorization;
+mod batch;
+
+use crate::handlers::batch_submit;
+pub use batch::PendingBatch;
+
 use std::collections::BTreeSet;
 
 use rxrpl_amendment::Rules;
@@ -195,7 +201,7 @@ impl TxEngine {
     /// Check if a transaction type is a pseudo-transaction.
     ///
     /// Pseudo-transactions bypass signature verification and fee deduction.
-    fn is_pseudo_transaction(tx_type: &TransactionType) -> bool {
+    pub(crate) fn is_pseudo_transaction(tx_type: &TransactionType) -> bool {
         matches!(
             tx_type,
             TransactionType::EnableAmendment | TransactionType::SetFee | TransactionType::UNLModify
@@ -212,7 +218,7 @@ impl TxEngine {
         rules: &Rules,
         fees: &FeeSettings,
     ) -> Result<TransactionResult, TxEngineError> {
-        self.apply_inner(tx, ledger, rules, fees, false)
+        self.apply_closed(tx, ledger, rules, fees, false)
     }
 
     /// Apply under rippled's `tapRETRY` semantics. A retryable `tec` is normally
@@ -225,7 +231,7 @@ impl TxEngine {
         rules: &Rules,
         fees: &FeeSettings,
     ) -> Result<TransactionResult, TxEngineError> {
-        self.apply_inner(tx, ledger, rules, fees, true)
+        self.apply_closed(tx, ledger, rules, fees, true)
     }
 
     fn apply_inner(
@@ -235,7 +241,14 @@ impl TxEngine {
         rules: &Rules,
         fees: &FeeSettings,
         tap_retry: bool,
+        parent_batch: Option<Hash256>,
     ) -> Result<TransactionResult, TxEngineError> {
+        if (helpers::get_flags(tx) & batch_submit::INNER != 0) != parent_batch.is_some() {
+            return Ok(TransactionResult::TemInvalidFlag);
+        }
+        let canonical_tx = tx;
+        let input = parent_batch.map(|_| batch_submit::handler_input(tx));
+        let tx = input.as_ref().unwrap_or(tx);
         // 1. Determine transaction type
         let tx_type_str = tx
             .get("TransactionType")
@@ -258,216 +271,39 @@ impl TxEngine {
             return Ok(result);
         }
 
-        // 3. Verify signature (skip for pseudo-transactions)
-        if !is_pseudo && !self.skip_signature_verification {
-            if let Err(_e) = rxrpl_protocol::tx::verify_signature(tx) {
-                return Ok(TransactionResult::TefBadSignature);
+        // Inner transactions are authorized exclusively by the accepted
+        // parent. No external apply path supplies a parent transaction ID.
+        let requires_signature = !is_pseudo && parent_batch.is_none();
+        if requires_signature
+            && !self.skip_signature_verification
+            && rxrpl_protocol::tx::verify_signature(tx).is_err()
+        {
+            return Ok(TransactionResult::TefBadSignature);
+        }
+
+        if tx_type == TransactionType::BatchSubmit {
+            let required = match batch_submit::check_contents(&preflight_ctx, &self.registry) {
+                Ok(fee) => fee,
+                Err(result) => return Ok(result),
+            };
+            let Some(fee) = tx["Fee"].as_str().and_then(|v| v.parse::<u64>().ok()) else {
+                return Ok(TransactionResult::TemBadFee);
+            };
+            if fee < required {
+                return Ok(TransactionResult::TelInsufFeeP);
             }
         }
 
-        // 4. Calculate base fee
-        let _base_fee = transactor.calculate_base_fee(&preflight_ctx);
-
-        // 5. Preclaim (read-only ledger validation)
+        // Stateful authorization is required even if ingress already
+        // verified the cryptographic signatures.
         let view = LedgerView::with_fees(ledger, fees.clone());
-
-        // Master/regular key authorization (single-sig only): when a tx is
-        // single-signed (no Signers array), verify the SigningPubKey is
-        // authorized for the Account. Three cases match rippled:
-        //  1. Pubkey derives to Account itself → master key sign. Reject if
-        //     account has lsfDisableMaster (0x00100000) set → tefMASTER_DISABLED.
-        //  2. Pubkey derives to AccountRoot.RegularKey → regular key sign. OK.
-        //  3. Otherwise → tefBAD_AUTH.
-        // This is stateful authorization (independent of cryptographic
-        // signature verification) and must run even when crypto verify is
-        // skipped — otherwise the production node (which skips verify because
-        // signatures are checked at ingress / consensus) would never enforce
-        // lsfDisableMaster or RegularKey rotation.
-        if !is_pseudo {
-            let has_signers = tx
-                .get("Signers")
-                .and_then(|v| v.as_array())
-                .map(|a| !a.is_empty())
-                .unwrap_or(false);
-            if !has_signers {
-                if let Ok(account_str) = helpers::get_account(tx) {
-                    if let Ok(account_id) = decode_account_id(account_str) {
-                        if let Some(pubkey_hex) = tx.get("SigningPubKey").and_then(|v| v.as_str()) {
-                            if !pubkey_hex.is_empty() {
-                                if let Ok(pubkey_bytes) = hex::decode(pubkey_hex) {
-                                    let signer_id =
-                                        rxrpl_codec::address::classic::account_id_from_public_key(
-                                            &pubkey_bytes,
-                                        );
-                                    let acct_key = rxrpl_protocol::keylet::account(&account_id);
-                                    if let Some(acct_bytes) = view.read(&acct_key) {
-                                        if let Ok(acct_obj) =
-                                            serde_json::from_slice::<serde_json::Value>(&acct_bytes)
-                                        {
-                                            if signer_id == account_id {
-                                                // Master key sign — reject if disabled.
-                                                let flags = acct_obj
-                                                    .get("Flags")
-                                                    .and_then(|v| v.as_u64())
-                                                    .unwrap_or(0)
-                                                    as u32;
-                                                const LSF_DISABLE_MASTER: u32 = 0x00100000;
-                                                if flags & LSF_DISABLE_MASTER != 0 {
-                                                    return Ok(
-                                                        TransactionResult::TefMasterDisabled,
-                                                    );
-                                                }
-                                            } else {
-                                                // Pubkey doesn't derive to Account → must match
-                                                // the configured RegularKey. If no RegularKey is
-                                                // configured, this signer is unauthorized.
-                                                let reg_id = acct_obj
-                                                    .get("RegularKey")
-                                                    .and_then(|v| v.as_str())
-                                                    .and_then(|s| decode_account_id(s).ok());
-                                                if Some(signer_id) != reg_id {
-                                                    return Ok(TransactionResult::TefBadAuth);
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+        if requires_signature && let Err(result) = authorization::check(tx, &view, rules) {
+            return Ok(result);
         }
-
-        // Multi-sign stateful check: if the tx has a non-empty Signers array,
-        // the Account must have a SignerList SLE AND the sum of weights of
-        // included signers must meet the SignerList's quorum. Without this
-        // gate, rxrpl was silently accepting multi-signed txs from accounts
-        // that never registered a signer list (rippled returns
-        // tefNOT_MULTI_SIGNING / tefBAD_QUORUM).
-        // Runs regardless of skip_signature_verification — the SignerList /
-        // quorum check is stateful authorization, not cryptographic verify.
-        if !is_pseudo {
-            if let Some(signers_arr) = tx.get("Signers").and_then(|v| v.as_array()) {
-                if !signers_arr.is_empty() {
-                    if let Ok(account_str) = helpers::get_account(tx) {
-                        if let Ok(account_id) = decode_account_id(account_str) {
-                            let signer_list_key = rxrpl_protocol::keylet::signer_list(&account_id);
-                            match view.read(&signer_list_key) {
-                                None => return Ok(TransactionResult::TefNotMultiSigning),
-                                Some(bytes) => {
-                                    if let Ok(sl) =
-                                        serde_json::from_slice::<serde_json::Value>(&bytes)
-                                    {
-                                        let quorum = sl
-                                            .get("SignerQuorum")
-                                            .and_then(|v| v.as_u64())
-                                            .unwrap_or(0);
-                                        let entries = sl
-                                            .get("SignerEntries")
-                                            .and_then(|v| v.as_array())
-                                            .cloned()
-                                            .unwrap_or_default();
-                                        let mut total_weight: u64 = 0;
-                                        let mut seen: Vec<String> = Vec::new();
-                                        for s in signers_arr {
-                                            let signer_obj = s
-                                                .get("Signer")
-                                                .or(Some(s))
-                                                .cloned()
-                                                .unwrap_or(serde_json::Value::Null);
-                                            let signer_acct = signer_obj
-                                                .get("Account")
-                                                .and_then(|v| v.as_str())
-                                                .unwrap_or("");
-
-                                            // Reject duplicate signers: rippled requires the
-                                            // Signers array strictly ascending by Account with no
-                                            // repeats. Counting a repeat would inflate the weight.
-                                            if seen.iter().any(|a| a == signer_acct) {
-                                                return Ok(TransactionResult::TemInvalid);
-                                            }
-                                            seen.push(signer_acct.to_string());
-
-                                            // The signer must be a member of the SignerList.
-                                            let Some(weight) = entries.iter().find_map(|e| {
-                                                let entry = e.get("SignerEntry").or(Some(e))?;
-                                                if entry.get("Account").and_then(|v| v.as_str())
-                                                    == Some(signer_acct)
-                                                {
-                                                    entry
-                                                        .get("SignerWeight")
-                                                        .and_then(|v| v.as_u64())
-                                                } else {
-                                                    None
-                                                }
-                                            }) else {
-                                                return Ok(TransactionResult::TefBadSignature);
-                                            };
-
-                                            // Bind the signing key to the signer's account: the
-                                            // SigningPubKey must be the signer's master key
-                                            // (derives to the account) or its RegularKey. Without
-                                            // this, an attacker signs with arbitrary keys in the
-                                            // name of the list members and forges the quorum.
-                                            let Ok(signer_id_acct) = decode_account_id(signer_acct)
-                                            else {
-                                                return Ok(TransactionResult::TemInvalid);
-                                            };
-                                            let Some(pubkey_bytes) = signer_obj
-                                                .get("SigningPubKey")
-                                                .and_then(|v| v.as_str())
-                                                .and_then(|h| hex::decode(h).ok())
-                                            else {
-                                                return Ok(TransactionResult::TefBadSignature);
-                                            };
-                                            let signer_id =
-                                                rxrpl_codec::address::classic::account_id_from_public_key(
-                                                    &pubkey_bytes,
-                                                );
-                                            let signer_acct_key =
-                                                rxrpl_protocol::keylet::account(&signer_id_acct);
-                                            let authorized = match view.read(&signer_acct_key) {
-                                                // Phantom signer (account not funded): authorized
-                                                // only when the key IS the account's master key.
-                                                None => signer_id == signer_id_acct,
-                                                Some(acct_bytes) => {
-                                                    let acct_obj: serde_json::Value =
-                                                        serde_json::from_slice(&acct_bytes)
-                                                            .unwrap_or(serde_json::Value::Null);
-                                                    if signer_id == signer_id_acct {
-                                                        const LSF_DISABLE_MASTER: u32 = 0x00100000;
-                                                        let flags = acct_obj
-                                                            .get("Flags")
-                                                            .and_then(|v| v.as_u64())
-                                                            .unwrap_or(0)
-                                                            as u32;
-                                                        flags & LSF_DISABLE_MASTER == 0
-                                                    } else {
-                                                        let reg = acct_obj
-                                                            .get("RegularKey")
-                                                            .and_then(|v| v.as_str())
-                                                            .and_then(|s| {
-                                                                decode_account_id(s).ok()
-                                                            });
-                                                        Some(signer_id) == reg
-                                                    }
-                                                }
-                                            };
-                                            if !authorized {
-                                                return Ok(TransactionResult::TefBadAuth);
-                                            }
-
-                                            total_weight = total_weight.saturating_add(weight);
-                                        }
-                                        if total_weight < quorum {
-                                            return Ok(TransactionResult::TefBadQuorum);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
+        if tx_type == TransactionType::BatchSubmit {
+            for entry in batch_submit::participants(tx).map_err(TxEngineError::TransactionFailed)? {
+                if let Err(result) = authorization::check(&entry["BatchSigner"], &view, rules) {
+                    return Ok(result);
                 }
             }
         }
@@ -585,9 +421,7 @@ impl TxEngine {
         } else {
             let mut child = sandbox.child();
 
-            let handler_result = if tx_type == TransactionType::BatchSubmit {
-                self.apply_batch(tx, &mut child, rules, fees)
-            } else {
+            let handler_result = {
                 let mut apply_ctx = ApplyContext {
                     tx,
                     view: &mut child,
@@ -609,7 +443,8 @@ impl TxEngine {
                     sandbox.merge_child_changes(child_changes);
 
                     // Execute hooks on the destination account (if any)
-                    let tx_hash = rxrpl_protocol::tx::compute_tx_hash(tx).unwrap_or_default();
+                    let tx_hash =
+                        rxrpl_protocol::tx::compute_tx_hash(canonical_tx).unwrap_or_default();
                     if let Some(hook_result) =
                         crate::hooks::execute_hooks_for_tx(tx, &tx_hash, &sandbox)
                     {
@@ -691,7 +526,7 @@ impl TxEngine {
         if should_commit {
             // Record the modifying transaction on every touched entry that
             // carries PreviousTxnID, mirroring rippled, before metadata/commit.
-            let tx_hash = rxrpl_protocol::tx::compute_tx_hash(tx)
+            let tx_hash = rxrpl_protocol::tx::compute_tx_hash(canonical_tx)
                 .map_err(|e| TxEngineError::Codec(e.to_string()))?;
             let node_prev_txn = changes.stamp_previous_txn(
                 &hex::encode_upper(tx_hash.as_bytes()),
@@ -763,7 +598,10 @@ impl TxEngine {
                 force_final_fields,
                 node_delivered,
             );
-            let meta_json = meta.to_canonical_json();
+            let mut meta_json = meta.to_canonical_json();
+            if let Some(parent) = parent_batch {
+                meta_json["ParentBatchID"] = hex::encode_upper(parent.as_bytes()).into();
+            }
 
             changes.apply_to_ledger(ledger)?;
 
@@ -773,7 +611,7 @@ impl TxEngine {
             // the apply — the state is already correct, only this ledger's
             // tx_hash would differ. Tracked as separate metadata-fidelity work.
             let leaf = match (
-                rxrpl_codec::binary::encode(tx),
+                rxrpl_codec::binary::encode(canonical_tx),
                 rxrpl_codec::binary::encode(&meta_json),
             ) {
                 (Ok(tx_blob), Ok(meta_blob)) => {
@@ -797,101 +635,6 @@ impl TxEngine {
         }
 
         Ok(result)
-    }
-
-    /// Execute inner transactions for a BatchSubmit atomically.
-    ///
-    /// Each inner transaction goes through preflight, preclaim, fee deduction,
-    /// and apply within the same sandbox. If any inner tx fails, the entire
-    /// batch is rolled back.
-    fn apply_batch(
-        &self,
-        batch_tx: &Value,
-        sandbox: &mut crate::view::sandbox::Sandbox<'_>,
-        rules: &Rules,
-        fees: &FeeSettings,
-    ) -> Result<TransactionResult, TransactionResult> {
-        use crate::handlers::batch_submit::extract_inner_txs;
-        use crate::transactor::PreclaimContext;
-
-        let inner_txs = extract_inner_txs(batch_tx)?;
-
-        for inner_tx in inner_txs {
-            let inner_type_str = inner_tx
-                .get("TransactionType")
-                .and_then(|v| v.as_str())
-                .ok_or(TransactionResult::TemMalformed)?;
-
-            let inner_type = TransactionType::from_name(inner_type_str)
-                .map_err(|_| TransactionResult::TemMalformed)?;
-
-            let transactor = self
-                .registry
-                .get(&inner_type)
-                .ok_or(TransactionResult::TemMalformed)?;
-
-            // Preflight
-            let preflight_ctx = crate::transactor::PreflightContext {
-                tx: inner_tx,
-                rules,
-                fees,
-            };
-            transactor.preflight(&preflight_ctx)?;
-
-            // Preclaim against current sandbox state (sees prior inner tx mutations)
-            let preclaim_ctx = PreclaimContext {
-                tx: inner_tx,
-                view: sandbox as &dyn ReadView,
-                rules,
-            };
-            transactor.preclaim(&preclaim_ctx)?;
-
-            // Fee deduction for inner transaction
-            let fee_drops = helpers::get_fee(inner_tx);
-            if fee_drops > 0 {
-                let account_str =
-                    helpers::get_account(inner_tx).map_err(|_| TransactionResult::TemMalformed)?;
-                let account_id = decode_account_id(account_str)
-                    .map_err(|_| TransactionResult::TemInvalidAccountId)?;
-                let account_key = keylet::account(&account_id);
-
-                let account_bytes = sandbox
-                    .read(&account_key)
-                    .ok_or(TransactionResult::TerNoAccount)?;
-                let mut account_obj: Value = serde_json::from_slice(&account_bytes)
-                    .map_err(|_| TransactionResult::TefInternal)?;
-
-                let balance = helpers::get_balance(&account_obj);
-                if balance < fee_drops {
-                    return Err(TransactionResult::TerInsufFee);
-                }
-                helpers::set_balance(&mut account_obj, balance - fee_drops);
-
-                let updated =
-                    serde_json::to_vec(&account_obj).map_err(|_| TransactionResult::TefInternal)?;
-                sandbox
-                    .update(account_key, updated)
-                    .map_err(|_| TransactionResult::TefInternal)?;
-
-                sandbox.destroy_drops(fee_drops);
-            }
-
-            // Apply inner transaction
-            let mut apply_ctx = ApplyContext {
-                tx: inner_tx,
-                view: sandbox,
-                rules,
-                fees,
-            };
-            let inner_result = transactor.apply(&mut apply_ctx)?;
-
-            // Only TesSuccess is acceptable for atomic batch
-            if inner_result != TransactionResult::TesSuccess {
-                return Err(inner_result);
-            }
-        }
-
-        Ok(TransactionResult::TesSuccess)
     }
 }
 
@@ -2100,181 +1843,7 @@ mod tests {
     const GENESIS: &str = "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh";
     const DEST: &str = "rPT1Sjq2YGrBMTttX4GZHjKu9dyfzbpAYe";
 
-    #[test]
-    fn batch_submit_single_payment() {
-        let engine = batch_engine();
-        let mut ledger = setup_two_accounts(GENESIS, 1_000_000_000, DEST, 10_000_000);
-        let rules = Rules::new();
-        let fees = FeeSettings::default();
-
-        let tx = serde_json::json!({
-            "TransactionType": "BatchSubmit",
-            "Account": GENESIS,
-            "Fee": "10",
-            "Sequence": 1,
-            "RawTransactions": [{
-                "RawTransaction": {
-                    "InnerTx": {
-                        "TransactionType": "Payment",
-                        "Account": GENESIS,
-                        "Destination": DEST,
-                        "Amount": "5000000",
-                        "Fee": "12",
-                        "Sequence": 1,
-                    }
-                }
-            }],
-        });
-
-        let result = engine.apply(&tx, &mut ledger, &rules, &fees).unwrap();
-        assert_eq!(result, TransactionResult::TesSuccess);
-
-        // Check balances: genesis lost outer fee (10) + inner fee (12) + payment (5M)
-        let gid = decode_account_id(GENESIS).unwrap();
-        let gdata = ledger.get_state(&keylet::account(&gid)).unwrap();
-        let gobj: Value = rxrpl_ledger::sle_codec::decode_state(gdata).unwrap();
-        let genesis_balance: u64 = gobj["Balance"].as_str().unwrap().parse().unwrap();
-        assert_eq!(genesis_balance, 1_000_000_000 - 10 - 12 - 5_000_000);
-
-        // Dest gained 5M
-        let did = decode_account_id(DEST).unwrap();
-        let ddata = ledger.get_state(&keylet::account(&did)).unwrap();
-        let dobj: Value = rxrpl_ledger::sle_codec::decode_state(ddata).unwrap();
-        let dest_balance: u64 = dobj["Balance"].as_str().unwrap().parse().unwrap();
-        assert_eq!(dest_balance, 10_000_000 + 5_000_000);
-    }
-
-    #[test]
-    fn batch_submit_multiple_payments() {
-        let engine = batch_engine();
-        let mut ledger = setup_two_accounts(GENESIS, 1_000_000_000, DEST, 10_000_000);
-        let rules = Rules::new();
-        let fees = FeeSettings::default();
-
-        let tx = serde_json::json!({
-            "TransactionType": "BatchSubmit",
-            "Account": GENESIS,
-            "Fee": "20",
-            "Sequence": 1,
-            "RawTransactions": [
-                {
-                    "RawTransaction": {
-                        "InnerTx": {
-                            "TransactionType": "Payment",
-                            "Account": GENESIS,
-                            "Destination": DEST,
-                            "Amount": "1000000",
-                            "Fee": "12",
-                            "Sequence": 1,
-                        }
-                    }
-                },
-                {
-                    "RawTransaction": {
-                        "InnerTx": {
-                            "TransactionType": "Payment",
-                            "Account": GENESIS,
-                            "Destination": DEST,
-                            "Amount": "2000000",
-                            "Fee": "12",
-                            "Sequence": 2,
-                        }
-                    }
-                },
-            ],
-        });
-
-        let result = engine.apply(&tx, &mut ledger, &rules, &fees).unwrap();
-        assert_eq!(result, TransactionResult::TesSuccess);
-
-        // Genesis: -20 (outer fee) -12 -1M -12 -2M
-        let gid = decode_account_id(GENESIS).unwrap();
-        let gdata = ledger.get_state(&keylet::account(&gid)).unwrap();
-        let gobj: Value = rxrpl_ledger::sle_codec::decode_state(gdata).unwrap();
-        let genesis_balance: u64 = gobj["Balance"].as_str().unwrap().parse().unwrap();
-        assert_eq!(
-            genesis_balance,
-            1_000_000_000 - 20 - 12 - 1_000_000 - 12 - 2_000_000
-        );
-
-        // Dest: +1M +2M
-        let did = decode_account_id(DEST).unwrap();
-        let ddata = ledger.get_state(&keylet::account(&did)).unwrap();
-        let dobj: Value = rxrpl_ledger::sle_codec::decode_state(ddata).unwrap();
-        let dest_balance: u64 = dobj["Balance"].as_str().unwrap().parse().unwrap();
-        assert_eq!(dest_balance, 10_000_000 + 1_000_000 + 2_000_000);
-    }
-
-    #[test]
-    fn batch_submit_inner_failure_rolls_back() {
-        let engine = batch_engine();
-        // Give dest only 1 XRP so it exists but second payment from dest will fail
-        let mut ledger = setup_two_accounts(GENESIS, 1_000_000_000, DEST, 1_000_000);
-        let rules = Rules::new();
-        let fees = FeeSettings::default();
-
-        let tx = serde_json::json!({
-            "TransactionType": "BatchSubmit",
-            "Account": GENESIS,
-            "Fee": "20",
-            "Sequence": 1,
-            "RawTransactions": [
-                {
-                    "RawTransaction": {
-                        "InnerTx": {
-                            "TransactionType": "Payment",
-                            "Account": GENESIS,
-                            "Destination": DEST,
-                            "Amount": "5000000",
-                            "Fee": "12",
-                            "Sequence": 1,
-                        }
-                    }
-                },
-                {
-                    "RawTransaction": {
-                        "InnerTx": {
-                            "TransactionType": "Payment",
-                            "Account": DEST,
-                            "Destination": GENESIS,
-                            "Amount": "999999999999",
-                            "Fee": "12",
-                            "Sequence": 1,
-                        }
-                    }
-                },
-            ],
-        });
-
-        let result = engine.apply(&tx, &mut ledger, &rules, &fees).unwrap();
-        // Inner tx failure => batch fails, but outer fee is still claimed (tec)
-        assert!(result != TransactionResult::TesSuccess);
-
-        // Genesis balance: only outer fee deducted (child sandbox rolled back)
-        let gid = decode_account_id(GENESIS).unwrap();
-        let gdata = ledger.get_state(&keylet::account(&gid)).unwrap();
-        let gobj: Value = rxrpl_ledger::sle_codec::decode_state(gdata).unwrap();
-        let genesis_balance: u64 = gobj["Balance"].as_str().unwrap().parse().unwrap();
-        assert_eq!(genesis_balance, 1_000_000_000 - 20);
-    }
-
-    #[test]
-    fn batch_submit_empty_rejected() {
-        let engine = batch_engine();
-        let mut ledger = setup_ledger_with_account(GENESIS, 1_000_000_000);
-        let rules = Rules::new();
-        let fees = FeeSettings::default();
-
-        let tx = serde_json::json!({
-            "TransactionType": "BatchSubmit",
-            "Account": GENESIS,
-            "Fee": "10",
-            "RawTransactions": [],
-        });
-
-        let result = engine.apply(&tx, &mut ledger, &rules, &fees).unwrap();
-        assert_eq!(result, TransactionResult::TemMalformed);
-    }
+    mod batch_tests;
 
     // ---- Sequence check tests (rippled checkSeqProxy parity) ----
 
@@ -2516,7 +2085,8 @@ mod tests {
         let engine = test_engine_with(TransactionType::AccountSet, NoopTransactor);
         let (rules, fees) = (Rules::new(), FeeSettings::default());
         let result = engine.apply(&tx, &mut ledger, &rules, &fees).unwrap();
-        assert_eq!(result, TransactionResult::TefBadAuth);
+        assert_eq!(result, TransactionResult::TefBadSignature);
+        assert_eq!(ledger.tx_count(), 0);
     }
 
     #[test]

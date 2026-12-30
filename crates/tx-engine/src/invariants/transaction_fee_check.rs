@@ -32,34 +32,6 @@ impl InvariantCheck for TransactionFeeCheck {
             .parse()
             .map_err(|_| format!("transaction has invalid Fee: {fee_str}"))?;
 
-        // For BatchSubmit, inner fees are destroyed on success but not on failure.
-        // Accept either outer_fee alone (batch failed) or outer_fee + inner_fees (batch succeeded).
-        if matches!(
-            tx.get("TransactionType").and_then(|v| v.as_str()),
-            Some("Batch" | "BatchSubmit")
-        ) {
-            let mut total_with_inner = total_fee;
-            if let Some(raw_txs) = tx.get("RawTransactions").and_then(|v| v.as_array()) {
-                for raw in raw_txs {
-                    if let Some(inner_fee_str) = raw
-                        .pointer("/RawTransaction/InnerTx/Fee")
-                        .and_then(|v| v.as_str())
-                    {
-                        let inner_fee: u64 = inner_fee_str.parse().unwrap_or(0);
-                        total_with_inner += inner_fee;
-                    }
-                }
-            }
-            // Valid: outer_fee only (batch failed) or outer + inner fees (batch succeeded)
-            if changes.destroyed_drops != total_fee && changes.destroyed_drops != total_with_inner {
-                return Err(format!(
-                    "destroyed_drops ({}) != outer Fee ({total_fee}) or total ({total_with_inner})",
-                    changes.destroyed_drops
-                ));
-            }
-            return Ok(());
-        }
-
         if changes.destroyed_drops != total_fee {
             return Err(format!(
                 "destroyed_drops ({}) != Fee ({total_fee})",
@@ -87,20 +59,20 @@ mod tests {
     }
 
     #[test]
-    fn both_batch_spellings_check_the_same_total() {
+    fn only_the_outer_fee_can_be_destroyed_by_a_batch() {
         for name in ["Batch", "BatchSubmit"] {
             let tx = serde_json::json!({
                 "TransactionType":name, "Fee":"12",
-                "RawTransactions":[{"RawTransaction":{"InnerTx":{"Fee":"3"}}}]
+                "RawTransactions":[{"RawTransaction":{"Fee":"3"}}]
             });
             assert!(
                 TransactionFeeCheck
-                    .check(&empty_changes(15), 100, 85, Some(&tx))
+                    .check(&empty_changes(12), 100, 88, Some(&tx))
                     .is_ok()
             );
             assert!(
                 TransactionFeeCheck
-                    .check(&empty_changes(16), 100, 84, Some(&tx))
+                    .check(&empty_changes(15), 100, 85, Some(&tx))
                     .is_err()
             );
         }

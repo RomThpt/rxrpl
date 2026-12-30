@@ -36,9 +36,12 @@ pub fn check(engine: &TxEngine, env: &mut Env, step: &Value) -> Result<(), Failu
         return Err(Failure::Invalid("trailing bytes in tx_blob".into()));
     }
     let kind = tx["TransactionType"].as_str().unwrap_or("unknown");
-    let result = engine
-        .apply(&tx, &mut env.ledger, &env.rules, &env.fees)
+    let (result, pending) = engine
+        .apply_open(&tx, &mut env.ledger, &env.rules, &env.fees)
         .map_err(|e| Failure::Diverged(format!("{kind} expected {expected}, engine error {e}")))?;
+    if let Some(batch) = pending {
+        env.pending_batches.push(batch);
+    }
     if result.as_str() != expected {
         return Err(Failure::Diverged(format!(
             "{kind} expected {expected}, got {}",
