@@ -29,9 +29,13 @@ impl Transactor for MPTokenIssuanceDestroyTransactor {
         let issuance_bytes = ctx
             .view
             .read(&issuance_key)
-            .ok_or(TransactionResult::TecNoEntry)?;
+            .ok_or(TransactionResult::TecObjectNotFound)?;
         let issuance: Value =
             serde_json::from_slice(&issuance_bytes).map_err(|_| TransactionResult::TefInternal)?;
+
+        if issuance["LedgerEntryType"] != "MPTokenIssuance" {
+            return Err(TransactionResult::TecObjectNotFound);
+        }
 
         // Issuer must match Account
         let issuer = issuance["Issuer"]
@@ -41,10 +45,14 @@ impl Transactor for MPTokenIssuanceDestroyTransactor {
             return Err(TransactionResult::TecNoPermission);
         }
 
-        // OutstandingAmount must be "0"
-        let outstanding = issuance["OutstandingAmount"].as_str().unwrap_or("0");
-        if outstanding != "0" {
-            return Err(TransactionResult::TecNoPermission);
+        // OutstandingAmount is required. Only LockedAmount may be absent.
+        let amount = |field| {
+            helpers::get_u64_str_field(&issuance, field).ok_or(TransactionResult::TefInternal)
+        };
+        if amount("OutstandingAmount")? != 0
+            || (issuance.get("LockedAmount").is_some() && amount("LockedAmount")? != 0)
+        {
+            return Err(TransactionResult::TecHasObligations);
         }
 
         Ok(())
@@ -87,11 +95,10 @@ impl Transactor for MPTokenIssuanceDestroyTransactor {
 mod tests {
     use super::*;
     use crate::fees::FeeSettings;
-    use crate::transactor::{ApplyContext, PreclaimContext, PreflightContext};
+    use crate::transactor::{PreclaimContext, PreflightContext};
     use crate::view::ledger_view::LedgerView;
-    use crate::view::read_view::ReadView;
-    use crate::view::sandbox::Sandbox;
     use rxrpl_amendment::Rules;
+    use rxrpl_codec::binary;
     use rxrpl_ledger::Ledger;
 
     const ISSUER: &str = "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh";
@@ -111,33 +118,44 @@ mod tests {
                 "Flags": 0,
             });
             ledger
-                .put_state(key, serde_json::to_vec(&account).unwrap())
+                .put_state(key, binary::encode(&account).unwrap())
                 .unwrap();
         }
         ledger
     }
 
-    fn setup_with_issuance() -> (Ledger, Hash256) {
+    fn setup_with_issuance(outstanding: u64, locked: Option<u64>) -> (Ledger, Hash256) {
         let mut ledger = setup_accounts();
         let issuer_id = decode_account_id(ISSUER).unwrap();
         let issuance_key = keylet::mptoken_issuance(&issuer_id, 1);
-        let entry = serde_json::json!({
+        let mut entry = serde_json::json!({
             "LedgerEntryType": "MPTokenIssuance",
             "Issuer": ISSUER,
             "Sequence": 1,
-            "MaximumAmount": "1000000",
+            "OwnerNode": "0000000000000000",
             "TransferFee": 0,
             "AssetScale": 2,
-            "OutstandingAmount": "0",
+            "OutstandingAmount": outstanding.to_string(),
             "Flags": 0,
         });
+        if let Some(locked) = locked {
+            entry["LockedAmount"] = locked.to_string().into();
+        }
         ledger
-            .put_state(issuance_key, serde_json::to_vec(&entry).unwrap())
+            .put_state(issuance_key, binary::encode(&entry).unwrap())
+            .unwrap();
+        let directory = keylet::owner_dir(&issuer_id);
+        let page = serde_json::json!({
+            "LedgerEntryType": "DirectoryNode", "Owner": ISSUER, "Flags": 0,
+            "RootIndex": directory.to_string(), "Indexes": [issuance_key.to_string()],
+        });
+        ledger
+            .put_state(directory, binary::encode(&page).unwrap())
             .unwrap();
         (ledger, issuance_key)
     }
 
-    fn issuance_id_hex(_key: &Hash256) -> String {
+    fn issuance_id_hex() -> String {
         // 192-bit MPTokenIssuanceID = sequence (4 BE) || issuer (20). The test
         // fixtures all create the issuance at (ISSUER, seq=1).
         let issuer = decode_account_id(ISSUER).unwrap();
@@ -147,87 +165,71 @@ mod tests {
     }
 
     #[test]
-    fn destroy_issuance_success() {
-        let (ledger, issuance_key) = setup_with_issuance();
+    fn destroy_requires_zero_outstanding_and_locked_supply() {
         let fees = FeeSettings::default();
-        let view = LedgerView::with_fees(&ledger, fees.clone());
-        let mut sandbox = Sandbox::new(&view);
-        let rules = Rules::new();
-        let tx = serde_json::json!({
-            "TransactionType": "MPTokenIssuanceDestroy",
-            "Account": ISSUER,
-            "MPTokenIssuanceID": issuance_id_hex(&issuance_key),
-            "Fee": "12",
-            "Sequence": 1,
-        });
-
-        let mut ctx = ApplyContext {
-            tx: &tx,
-            view: &mut sandbox,
-            rules: &rules,
-            fees: &fees,
-        };
-
-        let result = MPTokenIssuanceDestroyTransactor.apply(&mut ctx).unwrap();
-        assert_eq!(result, TransactionResult::TesSuccess);
-
-        // Verify issuance erased
-        assert!(sandbox.read(&issuance_key).is_none());
-
-        // Verify owner count decremented
-        let issuer_id = decode_account_id(ISSUER).unwrap();
-        let acct_key = keylet::account(&issuer_id);
-        let acct_bytes = sandbox.read(&acct_key).unwrap();
-        let acct: Value = serde_json::from_slice(&acct_bytes).unwrap();
-        assert_eq!(acct["OwnerCount"].as_u64().unwrap(), 0);
-    }
-
-    #[test]
-    fn reject_outstanding_supply() {
-        let mut ledger = setup_accounts();
-        let issuer_id = decode_account_id(ISSUER).unwrap();
-        let issuance_key = keylet::mptoken_issuance(&issuer_id, 1);
-        let entry = serde_json::json!({
-            "LedgerEntryType": "MPTokenIssuance",
-            "Issuer": ISSUER,
-            "Sequence": 1,
-            "OutstandingAmount": "500",
-            "Flags": 0,
-        });
-        ledger
-            .put_state(issuance_key, serde_json::to_vec(&entry).unwrap())
-            .unwrap();
-
-        let fees = FeeSettings::default();
-        let view = LedgerView::with_fees(&ledger, fees.clone());
-        let rules = Rules::new();
-        let tx = serde_json::json!({
-            "TransactionType": "MPTokenIssuanceDestroy",
-            "Account": ISSUER,
-            "MPTokenIssuanceID": issuance_id_hex(&issuance_key),
-            "Fee": "12",
-        });
-        let ctx = PreclaimContext {
-            tx: &tx,
-            view: &view,
-            rules: &rules,
-        };
-        assert_eq!(
-            MPTokenIssuanceDestroyTransactor.preclaim(&ctx),
-            Err(TransactionResult::TecNoPermission)
+        let rules = Rules::from_enabled(
+            ["MPTokensV1", "TokenEscrow"].map(rxrpl_amendment::feature::feature_id),
         );
+        let mut registry = crate::TransactorRegistry::new();
+        crate::handlers::register_phase_c3(&mut registry);
+        let engine = crate::TxEngine::new_without_sig_check(registry);
+        let issuer = decode_account_id(ISSUER).unwrap();
+        let directory = keylet::owner_dir(&issuer);
+        let tx = serde_json::json!({
+            "TransactionType": "MPTokenIssuanceDestroy",
+            "Account": ISSUER,
+            "MPTokenIssuanceID": issuance_id_hex(),
+            "Fee": "12",
+            "Sequence": 1,
+        });
+
+        for (outstanding, locked, expected) in [
+            // EscrowToken/MPT_Destroy step 21: all remaining units are locked.
+            (10, Some(10), TransactionResult::TecHasObligations),
+            (500, None, TransactionResult::TecHasObligations),
+            (0, Some(10), TransactionResult::TecHasObligations),
+            (
+                0,
+                Some(i64::MAX as u64),
+                TransactionResult::TecHasObligations,
+            ),
+            (0, None, TransactionResult::TesSuccess),
+            (0, Some(0), TransactionResult::TesSuccess),
+        ] {
+            let (mut ledger, key) = setup_with_issuance(outstanding, locked);
+            let before = ledger.get_state(&key).unwrap().to_vec();
+            let page = ledger.get_state(&directory).unwrap().to_vec();
+            let result = engine.apply(&tx, &mut ledger, &rules, &fees).unwrap();
+            assert_eq!(
+                result, expected,
+                "outstanding={outstanding} locked={locked:?}"
+            );
+            let deleted = expected == TransactionResult::TesSuccess;
+            if deleted {
+                assert!(!ledger.has_state(&key));
+                assert!(!ledger.has_state(&directory));
+            } else {
+                assert_eq!(ledger.get_state(&key), Some(before.as_slice()));
+                assert_eq!(ledger.get_state(&directory), Some(page.as_slice()));
+            }
+            let account =
+                binary::decode(ledger.get_state(&keylet::account(&issuer)).unwrap()).unwrap();
+            assert_eq!(helpers::get_owner_count(&account), u32::from(!deleted));
+            assert_eq!(helpers::get_balance(&account), 100_000_000 - 12);
+            assert_eq!(helpers::get_sequence(&account), 2);
+        }
     }
 
     #[test]
     fn reject_wrong_issuer() {
-        let (ledger, issuance_key) = setup_with_issuance();
+        let (ledger, _) = setup_with_issuance(10, Some(10));
         let fees = FeeSettings::default();
         let view = LedgerView::with_fees(&ledger, fees.clone());
         let rules = Rules::new();
         let tx = serde_json::json!({
             "TransactionType": "MPTokenIssuanceDestroy",
             "Account": HOLDER,
-            "MPTokenIssuanceID": issuance_id_hex(&issuance_key),
+            "MPTokenIssuanceID": issuance_id_hex(),
             "Fee": "12",
         });
         let ctx = PreclaimContext {
@@ -280,8 +282,40 @@ mod tests {
         };
         assert_eq!(
             MPTokenIssuanceDestroyTransactor.preclaim(&ctx),
-            Err(TransactionResult::TecNoEntry)
+            Err(TransactionResult::TecObjectNotFound)
         );
+    }
+
+    #[test]
+    fn preclaim_rejects_non_issuance_and_missing_required_supply() {
+        let tx = serde_json::json!({
+            "TransactionType": "MPTokenIssuanceDestroy",
+            "Account": ISSUER,
+            "MPTokenIssuanceID": issuance_id_hex(),
+            "Fee": "12",
+        });
+        let rules = Rules::new();
+        let key = parse_issuance_id(&tx).unwrap();
+        for (kind, expected) in [
+            ("MPToken", TransactionResult::TecObjectNotFound),
+            ("MPTokenIssuance", TransactionResult::TefInternal),
+        ] {
+            let mut ledger = setup_accounts();
+            let entry = serde_json::json!({"LedgerEntryType": kind, "Issuer": ISSUER});
+            ledger
+                .put_state(key, binary::encode(&entry).unwrap())
+                .unwrap();
+            let view = LedgerView::new(&ledger);
+            let ctx = PreclaimContext {
+                tx: &tx,
+                view: &view,
+                rules: &rules,
+            };
+            assert_eq!(
+                MPTokenIssuanceDestroyTransactor.preclaim(&ctx),
+                Err(expected)
+            );
+        }
     }
 
     #[test]
@@ -299,7 +333,17 @@ mod tests {
             rules: &rules,
             fees: &fees,
         };
-        // preflight passes (only checks presence), but parse will fail in preclaim
         assert_eq!(MPTokenIssuanceDestroyTransactor.preflight(&ctx), Ok(()));
+        let ledger = setup_accounts();
+        let view = LedgerView::new(&ledger);
+        let ctx = PreclaimContext {
+            tx: &tx,
+            view: &view,
+            rules: &rules,
+        };
+        assert_eq!(
+            MPTokenIssuanceDestroyTransactor.preclaim(&ctx),
+            Err(TransactionResult::TemMalformed)
+        );
     }
 }
