@@ -1,22 +1,13 @@
 use rxrpl_codec::address::classic::decode_account_id;
-use rxrpl_primitives::Hash256;
 use rxrpl_protocol::{TransactionResult, keylet};
 
+use super::payment_channel_claim::{
+    channel_expired, close_channel, parse_channel, settle_expiration,
+};
 use crate::helpers;
 use crate::transactor::{ApplyContext, PreclaimContext, PreflightContext, Transactor};
 
 pub struct PaymentChannelFundTransactor;
-
-fn parse_channel(tx: &serde_json::Value) -> Result<Hash256, TransactionResult> {
-    let hex_str = helpers::get_str_field(tx, "Channel").ok_or(TransactionResult::TemMalformed)?;
-    let bytes = hex::decode(hex_str).map_err(|_| TransactionResult::TemMalformed)?;
-    if bytes.len() != 32 {
-        return Err(TransactionResult::TemMalformed);
-    }
-    let mut arr = [0u8; 32];
-    arr.copy_from_slice(&bytes);
-    Ok(Hash256::new(arr))
-}
 
 impl Transactor for PaymentChannelFundTransactor {
     fn preflight(&self, ctx: &PreflightContext<'_>) -> Result<(), TransactionResult> {
@@ -40,6 +31,11 @@ impl Transactor for PaymentChannelFundTransactor {
         let channel: serde_json::Value =
             serde_json::from_slice(&ch_bytes).map_err(|_| TransactionResult::TefInternal)?;
 
+        let now = ctx.view.parent_close_time();
+        if channel_expired(&channel, now) {
+            return Ok(());
+        }
+
         // tx Account must be channel source
         let account_str = helpers::get_account(ctx.tx)?;
         let ch_src = channel["Account"]
@@ -47,6 +43,11 @@ impl Transactor for PaymentChannelFundTransactor {
             .ok_or(TransactionResult::TefInternal)?;
         if account_str != ch_src {
             return Err(TransactionResult::TecNoPermission);
+        }
+        if let Some(expiration) = helpers::get_u32_field(ctx.tx, "Expiration")
+            && expiration < settle_expiration(&channel, now)?
+        {
+            return Err(TransactionResult::TemBadExpiration);
         }
 
         // Check sufficient balance
@@ -73,6 +74,9 @@ impl Transactor for PaymentChannelFundTransactor {
             .ok_or(TransactionResult::TecNoEntry)?;
         let mut channel: serde_json::Value =
             serde_json::from_slice(&ch_bytes).map_err(|_| TransactionResult::TefInternal)?;
+        if channel_expired(&channel, ctx.view.parent_close_time()) {
+            return close_channel(ctx, &channel_key, &channel);
+        }
 
         let ch_amount: u64 = channel["Amount"]
             .as_str()
