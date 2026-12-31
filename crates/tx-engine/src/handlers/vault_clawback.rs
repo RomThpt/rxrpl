@@ -8,10 +8,15 @@ use crate::transactor::{ApplyContext, PreclaimContext, PreflightContext, Transac
 
 pub struct VaultClawbackTransactor;
 
+mod checks;
+
+#[cfg(test)]
+mod tests;
+
 fn vault_id(tx: &serde_json::Value) -> Result<Hash256, TransactionResult> {
     let hex_str = helpers::get_str_field(tx, "VaultID").ok_or(TransactionResult::TemMalformed)?;
     let bytes = hex::decode(hex_str).map_err(|_| TransactionResult::TemMalformed)?;
-    if bytes.len() != 32 {
+    if bytes.len() != 32 || bytes.iter().all(|b| *b == 0) {
         return Err(TransactionResult::TemMalformed);
     }
     Hash256::from_slice(&bytes).map_err(|_| TransactionResult::TemMalformed)
@@ -67,19 +72,11 @@ fn num_round_even(n: &Number) -> u128 {
 
 impl Transactor for VaultClawbackTransactor {
     fn preflight(&self, ctx: &PreflightContext<'_>) -> Result<(), TransactionResult> {
-        vault_id(ctx.tx)?;
-        helpers::get_str_field(ctx.tx, "Holder").ok_or(TransactionResult::TemMalformed)?;
-        Ok(())
+        checks::preflight(ctx)
     }
 
     fn preclaim(&self, ctx: &PreclaimContext<'_>) -> Result<(), TransactionResult> {
-        let account_str = helpers::get_account(ctx.tx)?;
-        helpers::read_account_by_address(ctx.view, account_str)?;
-        let vault_key = vault_id(ctx.tx)?;
-        if ctx.view.read(&vault_key).is_none() {
-            return Err(TransactionResult::TecNoEntry);
-        }
-        Ok(())
+        checks::preclaim(ctx)
     }
 
     fn apply(&self, ctx: &mut ApplyContext<'_>) -> Result<TransactionResult, TransactionResult> {
