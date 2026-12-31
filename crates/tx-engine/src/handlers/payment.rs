@@ -251,7 +251,13 @@ impl Transactor for PaymentTransactor {
         }
 
         let amount = helpers::get_xrp_amount(ctx.tx).ok_or(TransactionResult::TemBadAmount)?;
-        let fee = helpers::get_fee(ctx.tx);
+        // xrpld 2.6.2 includes the fee in the minimum required funds even
+        // under delegation. V1_1 requires only the payer to cover it.
+        let fee = if ctx.rules.is_xrpld_2_6() {
+            helpers::get_fee(ctx.tx)
+        } else {
+            helpers::source_fee(ctx.tx)
+        };
 
         // Check source has sufficient balance for amount + fee
         let src_balance = helpers::get_balance(&src_account);
@@ -515,15 +521,12 @@ impl Transactor for PaymentTransactor {
             serde_json::from_slice(&src_bytes).map_err(|_| TransactionResult::TefInternal)?;
 
         let src_balance = helpers::get_balance(&src_account);
-        // rippled Payment::doApply (XRP): the source must retain its owner reserve
-        // after sending the amount — `mPriorBalance < saDstAmount +
-        // accountReserve(ownerCount)` yields tecUNFUNDED_PAYMENT (fee charged, no
-        // transfer). `mPriorBalance` is the balance BEFORE the fee, so add the fee
-        // back to this post-fee working balance. Without this the transfer went
-        // through and drove the source below its reserve.
+        // The owner can spend the final part of its reserve on the fee.
+        // Restore only the debit actually made to that account. Preclaim
+        // checked the fee floor separately from this reserve floor.
         let owner_count = helpers::get_owner_count(&src_account);
         let reserve = ctx.fees.account_reserve(owner_count);
-        let prior_balance = src_balance.saturating_add(helpers::get_fee(ctx.tx));
+        let prior_balance = src_balance.saturating_add(helpers::source_fee(ctx.tx));
         if prior_balance < amount.saturating_add(reserve) {
             return Err(TransactionResult::TecUnfundedPayment);
         }

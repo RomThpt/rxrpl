@@ -149,7 +149,7 @@ impl Transactor for MPTokenAuthorizeTransactor {
                 // The first two objects are exempt. Use the pre-fee balance
                 // and the owner count after consuming any ticket.
                 let prior_balance =
-                    helpers::get_balance(&acct).saturating_add(helpers::get_fee(ctx.tx));
+                    helpers::get_balance(&acct).saturating_add(helpers::source_fee(ctx.tx));
                 if owner_count >= 2 && prior_balance < ctx.fees.account_reserve(owner_count + 1) {
                     return Err(TransactionResult::TecInsufficientReserve);
                 }

@@ -389,7 +389,7 @@ impl IouAmount {
         let receiver_account =
             read_entry(ctx.view, &receiver_key)?.ok_or(TransactionResult::TefInternal)?;
         let pre_fee_balance =
-            helpers::get_balance(&receiver_account).saturating_add(helpers::get_fee(ctx.tx));
+            helpers::get_balance(&receiver_account).saturating_add(helpers::source_fee(ctx.tx));
         if pre_fee_balance
             < ctx
                 .fees

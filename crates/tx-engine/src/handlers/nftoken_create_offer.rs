@@ -255,7 +255,7 @@ impl Transactor for NFTokenCreateOfferTransactor {
         // The engine has already deducted the fee. The reserve check uses
         // the balance before the fee and the owner count after ticket consumption.
         let owner_count = helpers::get_owner_count(&acct);
-        let prior_balance = helpers::get_balance(&acct).saturating_add(helpers::get_fee(ctx.tx));
+        let prior_balance = helpers::get_balance(&acct).saturating_add(helpers::source_fee(ctx.tx));
 
         // A new NFTokenOffer adds one owned object to the creator's reserve.
         if prior_balance < ctx.fees.account_reserve(owner_count + 1) {

@@ -61,7 +61,7 @@ impl Transactor for TicketCreateTransactor {
         // A spent ticket is already reflected in OwnerCount. Add the fee back
         // to test the reserve against the balance before the fee was charged.
         let owner_count = helpers::get_owner_count(&acct);
-        let prior_balance = helpers::get_balance(&acct).saturating_add(helpers::get_fee(ctx.tx));
+        let prior_balance = helpers::get_balance(&acct).saturating_add(helpers::source_fee(ctx.tx));
         if prior_balance < ctx.fees.account_reserve(owner_count.wrapping_add(count)) {
             return Err(TransactionResult::TecInsufficientReserve);
         }

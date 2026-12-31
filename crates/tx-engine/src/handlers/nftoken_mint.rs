@@ -174,7 +174,7 @@ impl Transactor for NFTokenMintTransactor {
         let owner_count_after = helpers::get_owner_count(&minter_acct);
         if owner_count_after > owner_count_before {
             let prior_balance =
-                helpers::get_balance(&minter_acct).saturating_add(helpers::get_fee(ctx.tx));
+                helpers::get_balance(&minter_acct).saturating_add(helpers::source_fee(ctx.tx));
             if prior_balance < ctx.fees.account_reserve(owner_count_after) {
                 return Err(TransactionResult::TecInsufficientReserve);
             }

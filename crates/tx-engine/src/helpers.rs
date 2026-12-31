@@ -59,6 +59,16 @@ pub fn get_fee(tx: &Value) -> u64 {
         .unwrap_or(0)
 }
 
+/// Fee actually debited from Account. The ledger still destroys the full
+/// transaction fee when a delegate pays on behalf of the source.
+pub(crate) fn source_fee(tx: &Value) -> u64 {
+    if tx.get("Delegate").is_some() {
+        0
+    } else {
+        get_fee(tx)
+    }
+}
+
 /// Extract the "Amount" field as XRP drops (u64).
 /// Returns None if Amount is an IOU object.
 pub fn get_xrp_amount(tx: &Value) -> Option<u64> {

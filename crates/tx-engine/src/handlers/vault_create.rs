@@ -172,7 +172,7 @@ pub(super) fn ensure_share_holding(
 
     let (account_key, mut account) = helpers::read_account_by_address(ctx.view, address)?;
     let count = helpers::get_owner_count(&account);
-    let prior_balance = helpers::get_balance(&account).saturating_add(helpers::get_fee(ctx.tx));
+    let prior_balance = helpers::get_balance(&account).saturating_add(helpers::source_fee(ctx.tx));
     if count >= 2 && prior_balance < ctx.fees.account_reserve(count + 1) {
         return Err(TransactionResult::TecInsufficientReserve);
     }
@@ -296,7 +296,8 @@ impl Transactor for VaultCreateTransactor {
         let vault_node = crate::owner_dir::add_to_owner_dir(ctx.view, &account_id, &vault_key)?;
         let vault_cost = if ctx.rules.is_xrpld_2_6() { 1 } else { 2 };
         helpers::adjust_owner_count(&mut account, vault_cost);
-        let prior_balance = helpers::get_balance(&account).saturating_add(helpers::get_fee(ctx.tx));
+        let prior_balance =
+            helpers::get_balance(&account).saturating_add(helpers::source_fee(ctx.tx));
         if prior_balance < ctx.fees.account_reserve(helpers::get_owner_count(&account)) {
             return Err(TransactionResult::TecInsufficientReserve);
         }

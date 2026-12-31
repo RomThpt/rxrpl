@@ -957,7 +957,7 @@ fn check_withdraw_reserve(
     let account: serde_json::Value =
         serde_json::from_slice(&account_bytes).map_err(|_| TransactionResult::TefInternal)?;
     let balance = helpers::get_balance(&account);
-    let prior_balance = balance.saturating_add(helpers::get_fee(ctx.tx));
+    let prior_balance = balance.saturating_add(helpers::source_fee(ctx.tx));
     let owner_count = helpers::get_owner_count(&account);
     if owner_count >= 2
         && prior_balance.max(balance.saturating_add(xrp_out))
