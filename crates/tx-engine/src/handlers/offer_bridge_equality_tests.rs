@@ -11,6 +11,7 @@ const GATEWAY: &str = "r9QxhA9RghPZBbUchA9HkrmLKaWvkLXU29";
 const PARTNER: &str = "rURWUunssuDhzEtybQPTqt53zD2LuZUcFY";
 const ALICE: &str = "rG1QQv2nh2gr7RCZ1P8YYcBUKCCN633jCn";
 const BOB: &str = "rPMh7Pi9ct699iZUTWaytJUoHcJ7cgyziK";
+const CAROL: &str = "rH4KEcG9dEwGwpn6AyoWK9cZPLL4RLSmWW";
 const START: u64 = 10_000_000_000;
 const BRIDGE_XRP: u64 = 1_000_000_000;
 const FEES: FeeSettings = FeeSettings {
@@ -35,6 +36,15 @@ struct Bridge {
 
 impl Bridge {
     fn new(holders: &[&str]) -> Self {
+        let mut bridge = Self::funded(holders);
+        for &holder in holders {
+            bridge.issue(holder, "USD", "100");
+            bridge.issue(holder, "BTC", "500");
+        }
+        bridge
+    }
+
+    fn funded(holders: &[&str]) -> Self {
         let mut registry = TransactorRegistry::new();
         crate::handlers::register_phase_a(&mut registry);
         let mut bridge = Self {
@@ -66,20 +76,62 @@ impl Bridge {
                 )
                 .unwrap();
         }
-        for &holder in holders {
-            for (currency, value) in [("USD", "100"), ("BTC", "500")] {
-                bridge.apply(
-                    holder,
-                    json!({
-                        "TransactionType": "TrustSet", "LimitAmount": issued(currency, "1000"),
-                    }),
-                );
-                bridge.apply(GATEWAY, json!({
-                    "TransactionType": "Payment", "Destination": holder, "Amount": issued(currency, value),
-                }));
-            }
-        }
         bridge
+    }
+
+    fn issue(&mut self, holder: &str, currency: &str, value: &str) {
+        self.apply(
+            holder,
+            json!({
+                "TransactionType": "TrustSet", "LimitAmount": issued(currency, "1000"),
+            }),
+        );
+        self.apply(GATEWAY, json!({
+            "TransactionType": "Payment", "Destination": holder, "Amount": issued(currency, value),
+        }));
+    }
+
+    fn check_line(&self, holder: &str, currency: &str, value: &str, limit: &str) {
+        let holder_low = id(holder) < id(GATEWAY);
+        let (low, high) = if holder_low {
+            (holder, GATEWAY)
+        } else {
+            (GATEWAY, holder)
+        };
+        let key = keylet::trust_line(
+            &id(holder),
+            &id(GATEWAY),
+            &helpers::currency_to_bytes(currency),
+        );
+        let line = self.entry(key);
+        let signed = if holder_low || value == "0" {
+            value.to_owned()
+        } else {
+            format!("-{value}")
+        };
+        assert_eq!(line["Balance"]["value"], signed);
+        assert_eq!(line["LowLimit"]["issuer"], low);
+        assert_eq!(line["HighLimit"]["issuer"], high);
+        assert_eq!(
+            line["LowLimit"]["value"],
+            if holder_low { limit } else { "0" }
+        );
+        assert_eq!(
+            line["HighLimit"]["value"],
+            if holder_low { "0" } else { limit }
+        );
+        if limit == "0" {
+            assert_eq!(
+                helpers::get_flags(&line),
+                if holder_low { 0x10000 } else { 0x20000 }
+            );
+        }
+        let view = LedgerView::new(&self.ledger);
+        for account in [low, high] {
+            let entries = crate::owner_dir::collect_owner_dir_entries(&view, &id(account));
+            let key = key.to_string();
+            assert_eq!(entries.iter().filter(|entry| **entry == key).count(), 1);
+        }
     }
 
     fn entry(&self, key: Hash256) -> Value {
@@ -231,5 +283,149 @@ fn worse_bridge_and_passive_tie_rest_but_passive_improvement_fills() {
         let mut bridge = Bridge::new(&[]);
         bridge.cross(GATEWAY, GATEWAY, GATEWAY, btc, flags, fills);
         bridge.check(GATEWAY, START - 30, if fills { 0 } else { 3 });
+    }
+}
+
+// rippled 2.6.2 Offer_test.cpp testBridgedCross.
+#[test]
+fn partial_bridge_creates_missing_lines_and_reuses_them_on_completion() {
+    let mut bridge = Bridge::funded(&[ALICE, BOB, CAROL]);
+    bridge.issue(ALICE, "USD", "1000");
+    bridge.issue(CAROL, "EUR", "1000");
+    let ask = bridge.offer(ALICE, json!("1000000000"), issued("USD", "1000"), 0);
+    let bid = bridge.offer(BOB, issued("EUR", "1000"), json!("1000000000"), 0);
+    let first = bridge.offer(CAROL, issued("USD", "400"), issued("EUR", "400"), 0);
+
+    assert!(!bridge.ledger.has_state(&first));
+    bridge.check(ALICE, START - 20 + 400_000_000, 2);
+    bridge.check(BOB, START - 10 - 400_000_000, 2);
+    bridge.check(CAROL, START - 20, 2);
+    bridge.check_line(ALICE, "USD", "600", "1000");
+    bridge.check_line(BOB, "EUR", "400", "0");
+    bridge.check_line(CAROL, "USD", "400", "0");
+    bridge.check_line(CAROL, "EUR", "600", "1000");
+    assert_eq!(bridge.entry(ask)["TakerGets"], issued("USD", "600"));
+    assert_eq!(bridge.entry(ask)["TakerPays"], "600000000");
+    assert_eq!(bridge.entry(bid)["TakerGets"], "600000000");
+    assert_eq!(bridge.entry(bid)["TakerPays"], issued("EUR", "600"));
+
+    let last = bridge.offer(CAROL, issued("USD", "600"), issued("EUR", "600"), 0);
+    for key in [ask, bid, last] {
+        assert!(!bridge.ledger.has_state(&key));
+    }
+    bridge.check(ALICE, START - 20 + BRIDGE_XRP, 1);
+    bridge.check(BOB, START - 10 - BRIDGE_XRP, 1);
+    bridge.check(CAROL, START - 30, 2);
+    bridge.check_line(ALICE, "USD", "0", "1000");
+    bridge.check_line(BOB, "EUR", "1000", "0");
+    bridge.check_line(CAROL, "USD", "1000", "0");
+    bridge.check_line(CAROL, "EUR", "0", "1000");
+}
+
+// rippled 2.6.2 Offer_test.cpp testBridgedSecondLegDry.
+#[test]
+fn second_book_runs_dry_after_two_prices_and_leaves_one_taker_offer() {
+    let mut bridge = Bridge::funded(&[ALICE, BOB, CAROL]);
+    bridge.issue(ALICE, "USD", "10");
+    bridge.issue(CAROL, "USD", "3");
+    let makers = [
+        bridge.offer(ALICE, issued("EUR", "2"), json!("1000000"), 0),
+        bridge.offer(ALICE, issued("EUR", "2"), json!("1000000"), 0),
+        bridge.offer(ALICE, json!("1000000"), issued("USD", "4"), 0),
+        bridge.offer(CAROL, json!("1000000"), issued("USD", "3"), 0),
+    ];
+    bridge.issue(BOB, "EUR", "10");
+    let rest = bridge.offer(BOB, issued("USD", "10"), issued("EUR", "10"), 0);
+
+    for key in makers {
+        assert!(!bridge.ledger.has_state(&key));
+    }
+    assert_eq!(bridge.entry(rest)["TakerPays"], issued("USD", "3"));
+    assert_eq!(bridge.entry(rest)["TakerGets"], issued("EUR", "3"));
+    bridge.check(BOB, START - 20, 3);
+    bridge.check(ALICE, START - 40 - 1_000_000, 2);
+    bridge.check(CAROL, START - 20 + 1_000_000, 1);
+    bridge.check_line(BOB, "EUR", "6", "1000");
+    bridge.check_line(BOB, "USD", "7", "0");
+    bridge.check_line(ALICE, "EUR", "4", "0");
+    bridge.check_line(ALICE, "USD", "6", "1000");
+    bridge.check_line(CAROL, "USD", "0", "1000");
+}
+
+#[test]
+fn issuer_redeems_bridge_output_without_owning_a_line() {
+    let mut bridge = Bridge::funded(&[ALICE, BOB]);
+    bridge.issue(ALICE, "USD", "10");
+    bridge.offer(ALICE, json!("1000000"), issued("USD", "4"), 0);
+    bridge.offer(BOB, issued("EUR", "2"), json!("1000000"), 0);
+    let incoming = bridge.offer(GATEWAY, issued("USD", "4"), issued("EUR", "2"), 0);
+
+    assert!(!bridge.ledger.has_state(&incoming));
+    let issuer = id(GATEWAY);
+    assert!(!bridge.ledger.has_state(&keylet::trust_line(
+        &issuer,
+        &issuer,
+        &helpers::currency_to_bytes("USD"),
+    )));
+    assert_eq!(
+        helpers::get_owner_count(&bridge.entry(keylet::account(&issuer))),
+        0
+    );
+    bridge.check_line(ALICE, "USD", "6", "1000");
+    bridge.check_line(BOB, "EUR", "2", "0");
+}
+
+#[test]
+fn reverse_quote_rolls_back_implicit_line_and_payment_stays_dry() {
+    let mut bridge = Bridge::funded(&[ALICE, BOB]);
+    bridge.issue(ALICE, "USD", "10");
+    bridge.offer(ALICE, json!("1000000"), issued("USD", "4"), 0);
+    let view = LedgerView::with_fees(&bridge.ledger, FEES);
+    let bob = id(BOB);
+    let original = bridge.entry(keylet::account(&bob));
+    for kind in ["OfferCreate", "Payment"] {
+        let mut sandbox = crate::view::Sandbox::new(&view);
+        let tx = json!({"TransactionType":kind, "Account":BOB});
+        let mut ctx = ApplyContext {
+            tx: &tx,
+            view: &mut sandbox,
+            rules: &bridge.rules,
+            fees: &FEES,
+        };
+        let strand =
+            build_flow_strand(&ctx, &[issued("EUR", "2"), json!("0"), issued("USD", "4")]).unwrap();
+        let mut account = original.clone();
+        let mut reaps = Vec::new();
+        let quote = price_clob_band_reverse(
+            &mut ctx,
+            &bob,
+            &mut account,
+            &bob,
+            &strand.hops[1],
+            &Number::from_int(4),
+            None,
+            false,
+            true,
+            &mut reaps,
+            false,
+            false,
+            false,
+            kind == "OfferCreate",
+            None,
+        );
+        if kind == "OfferCreate" {
+            assert_eq!(
+                quote,
+                Some((Number::from_int(1_000_000), Number::from_int(4)))
+            );
+        } else {
+            assert!(quote.is_none());
+        }
+        assert!(reaps.is_empty());
+        assert_eq!(account, original);
+        let changes = sandbox.into_changes();
+        assert!(changes.inserts.is_empty());
+        assert!(changes.deletes.is_empty());
+        assert!(changes.updates.is_empty());
     }
 }
