@@ -1,11 +1,17 @@
+use super::escrow::{account_field, read_entry, update_entry};
+use crate::owner_dir::{read_u64_field, remove_from_owner_dir_page_checked};
 use rxrpl_codec::address::classic::decode_account_id;
-use rxrpl_primitives::Hash256;
+use rxrpl_primitives::{AccountId, Hash256};
 use rxrpl_protocol::{TransactionResult, keylet};
+use serde_json::Value;
 
 use crate::helpers;
 use crate::transactor::{ApplyContext, PreclaimContext, PreflightContext, Transactor};
 
 pub struct VaultDeleteTransactor;
+
+#[cfg(test)]
+mod holding_tests;
 
 /// Parse the 32-byte `VaultID` (the vault keylet itself).
 fn vault_id(tx: &serde_json::Value) -> Result<Hash256, TransactionResult> {
@@ -17,11 +23,72 @@ fn vault_id(tx: &serde_json::Value) -> Result<Hash256, TransactionResult> {
     Hash256::from_slice(&bytes).map_err(|_| TransactionResult::TemMalformed)
 }
 
-fn num(v: &serde_json::Value, field: &str) -> u128 {
-    v.get(field)
-        .and_then(|x| x.as_str())
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(0)
+fn nonzero(entry: &Value, field: &str) -> bool {
+    // Vault amounts use STNumber, which can have a fractional balance.
+    // Unknown encodings cannot establish that the object is empty.
+    entry.get(field).is_some_and(|amount| {
+        if let Some(value) = amount.as_str() {
+            let value = value.strip_prefix('-').unwrap_or(value);
+            let (whole, fraction) = value.split_once('.').unwrap_or((value, ""));
+            whole != "0" || fraction.bytes().any(|b| b != b'0')
+        } else {
+            amount.as_u64() != Some(0)
+        }
+    })
+}
+
+/// Release the empty IOU holding created by VaultCreate. Reserve bits and
+/// directory pages belong to opposite sides of the trust line independently.
+fn remove_empty_line(
+    ctx: &mut ApplyContext<'_>,
+    pseudo: AccountId,
+    asset: &Value,
+) -> Result<(), TransactionResult> {
+    const LOW_RESERVE: u32 = 0x0001_0000;
+    const HIGH_RESERVE: u32 = 0x0002_0000;
+    if asset == "XRP" || asset["currency"] == "XRP" {
+        return Ok(());
+    }
+    let currency = asset["currency"]
+        .as_str()
+        .ok_or(TransactionResult::TefBadLedger)?;
+    let issuer = account_field(asset, "issuer").map_err(|_| TransactionResult::TefBadLedger)?;
+    let key = keylet::trust_line(&pseudo, &issuer, &helpers::currency_to_bytes(currency));
+    let mut line = read_entry(ctx.view, &key)?.ok_or(TransactionResult::TecObjectNotFound)?;
+    if line["LedgerEntryType"] != "RippleState" || line["Balance"].get("value").is_none() {
+        return Err(TransactionResult::TefBadLedger);
+    }
+    if nonzero(&line["Balance"], "value") {
+        return Err(TransactionResult::TecHasObligations);
+    }
+    let (low, high) = if pseudo < issuer {
+        (pseudo, issuer)
+    } else {
+        (issuer, pseudo)
+    };
+    let flags = helpers::get_flags(&line);
+    for (account, reserve, node) in [
+        (low, LOW_RESERVE, "LowNode"),
+        (high, HIGH_RESERVE, "HighNode"),
+    ] {
+        if flags & reserve != 0 {
+            let root_key = keylet::account(&account);
+            let mut root =
+                read_entry(ctx.view, &root_key)?.ok_or(TransactionResult::TecInternalError)?;
+            if helpers::get_owner_count(&root) == 0 {
+                return Err(TransactionResult::TefBadLedger);
+            }
+            helpers::adjust_owner_count(&mut root, -1);
+            update_entry(ctx.view, root_key, &root)?;
+        }
+        remove_from_owner_dir_page_checked(ctx.view, &account, read_u64_field(&line, node), &key)?;
+    }
+    // Preserve the reserve release in the DeletedNode metadata.
+    line["Flags"] = Value::from(flags & !(LOW_RESERVE | HIGH_RESERVE));
+    update_entry(ctx.view, key, &line)?;
+    ctx.view
+        .erase(&key)
+        .map_err(|_| TransactionResult::TefInternal)
 }
 
 impl Transactor for VaultDeleteTransactor {
@@ -45,7 +112,7 @@ impl Transactor for VaultDeleteTransactor {
         if vault["Owner"].as_str() != Some(account_str) {
             return Err(TransactionResult::TecNoPermission);
         }
-        if num(&vault, "AssetsAvailable") != 0 || num(&vault, "AssetsTotal") != 0 {
+        if nonzero(&vault, "AssetsAvailable") || nonzero(&vault, "AssetsTotal") {
             return Err(TransactionResult::TecHasObligations);
         }
 
@@ -62,7 +129,10 @@ impl Transactor for VaultDeleteTransactor {
             .ok_or(TransactionResult::TecObjectNotFound)?;
         let issuance: serde_json::Value =
             serde_json::from_slice(&issuance_bytes).map_err(|_| TransactionResult::TefInternal)?;
-        if num(&issuance, "OutstandingAmount") != 0 {
+        if issuance["Issuer"] != vault["Account"] {
+            return Err(TransactionResult::TecNoPermission);
+        }
+        if nonzero(&issuance, "OutstandingAmount") {
             return Err(TransactionResult::TecHasObligations);
         }
 
@@ -90,6 +160,8 @@ impl Transactor for VaultDeleteTransactor {
         .map_err(|_| TransactionResult::TemInvalidAccountId)?;
         let issuance_key = keylet::mptoken_issuance(&pseudo_id, 1);
 
+        remove_empty_line(ctx, pseudo_id, &vault["Asset"])?;
+
         // xrpld 2.6.2 releases only the vault reserve. The later lifecycle
         // also releases the pseudo-account and removes the owner's holding.
         let legacy = ctx.rules.is_xrpld_2_6();
@@ -97,7 +169,10 @@ impl Transactor for VaultDeleteTransactor {
 
         // 1. Remove the owner's (now-empty) share MPToken.
         let owner_mptoken_key = keylet::mptoken(issuance_key.as_bytes(), &account_id);
-        if !legacy && ctx.view.exists(&owner_mptoken_key) {
+        if !legacy && let Some(holding) = read_entry(ctx.view, &owner_mptoken_key)? {
+            if nonzero(&holding, "MPTAmount") {
+                return Err(TransactionResult::TecHasObligations);
+            }
             ctx.view
                 .erase(&owner_mptoken_key)
                 .map_err(|_| TransactionResult::TefInternal)?;
@@ -120,6 +195,12 @@ impl Transactor for VaultDeleteTransactor {
             .ok_or(TransactionResult::TefBadLedger)?;
         let mut pseudo: serde_json::Value =
             serde_json::from_slice(&pseudo_bytes).map_err(|_| TransactionResult::TefInternal)?;
+        if ctx.view.exists(&keylet::owner_dir(&pseudo_id))
+            || helpers::get_owner_count(&pseudo) != 1
+            || helpers::get_balance(&pseudo) != 0
+        {
+            return Err(TransactionResult::TecHasObligations);
+        }
         helpers::adjust_owner_count(&mut pseudo, -1);
         ctx.view
             .update(
@@ -226,7 +307,7 @@ mod tests {
                 vault_key,
                 serde_json::to_vec(&serde_json::json!({
                     "LedgerEntryType": "Vault", "Account": PSEUDO, "Owner": OWNER,
-                    "Sequence": 3, "ShareMPTID": SHARE_ID, "WithdrawalPolicy": 1,
+                    "Asset":{"currency":"XRP"},"Sequence": 3, "ShareMPTID": SHARE_ID, "WithdrawalPolicy": 1,
                 }))
                 .unwrap(),
             )
