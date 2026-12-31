@@ -621,6 +621,9 @@ impl TxEngine {
                     (result, true)
                 }
                 Ok(result) | Err(result) if result.is_claimed() => {
+                    let legacy_cancel = tx_type == TransactionType::OfferCreate
+                        && result == TransactionResult::TecKilled
+                        && crate::handlers::offer_create::report_cancel_as_success(tx, rules);
                     let expired_nft_offers = tx_type == TransactionType::NFTokenAcceptOffer
                         && result == TransactionResult::TecExpired;
                     let expired_credentials = matches!(
@@ -633,6 +636,7 @@ impl TxEngine {
                     // 0 let 08A0101C cancel offer 17043C3E before 512120C8 took it.
                     if tap_retry
                         && result.is_retryable_tec()
+                        && !legacy_cancel
                         && !expired_nft_offers
                         && !expired_credentials
                     {
@@ -658,7 +662,13 @@ impl TxEngine {
                             &stream_removals,
                         )?;
                     }
-                    // tec: keep the fee and permanent offer removals.
+                    // The pre-fix1578 result is successful even though the
+                    // only changes kept are the fee, sequence and removals.
+                    let result = if legacy_cancel {
+                        TransactionResult::TesSuccess
+                    } else {
+                        result
+                    };
                     (result, true)
                 }
                 Err(result) => {
