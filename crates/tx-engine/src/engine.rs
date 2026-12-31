@@ -19,6 +19,8 @@ use crate::view::ledger_view::LedgerView;
 use crate::view::read_view::ReadView;
 use crate::view::sandbox::{Sandbox, SandboxChanges};
 
+mod delegation;
+
 /// Reapply eligible offer deletions from the discarded child sandbox.
 fn retain_permanent_offer_deletions(
     tx: &Value,
@@ -253,6 +255,9 @@ impl TxEngine {
         let is_pseudo = Self::is_pseudo_transaction(&tx_type);
 
         // 2. Preflight (stateless)
+        if !is_pseudo && let Err(result) = delegation::preflight(tx, rules) {
+            return Ok(result);
+        }
         let preflight_ctx = PreflightContext { tx, rules, fees };
         if let Err(result) = transactor.preflight(&preflight_ctx) {
             return Ok(result);
@@ -273,7 +278,7 @@ impl TxEngine {
 
         // Master/regular key authorization (single-sig only): when a tx is
         // single-signed (no Signers array), verify the SigningPubKey is
-        // authorized for the Account. Three cases match rippled:
+        // authorized for the Delegate, falling back to Account when absent.
         //  1. Pubkey derives to Account itself → master key sign. Reject if
         //     account has lsfDisableMaster (0x00100000) set → tefMASTER_DISABLED.
         //  2. Pubkey derives to AccountRoot.RegularKey → regular key sign. OK.
@@ -290,7 +295,7 @@ impl TxEngine {
                 .map(|a| !a.is_empty())
                 .unwrap_or(false);
             if !has_signers {
-                if let Ok(account_str) = helpers::get_account(tx) {
+                if let Ok(account_str) = delegation::signing_account(tx) {
                     if let Ok(account_id) = decode_account_id(account_str) {
                         if let Some(pubkey_hex) = tx.get("SigningPubKey").and_then(|v| v.as_str()) {
                             if !pubkey_hex.is_empty() {
@@ -340,7 +345,7 @@ impl TxEngine {
         }
 
         // Multi-sign stateful check: if the tx has a non-empty Signers array,
-        // the Account must have a SignerList SLE AND the sum of weights of
+        // the signing account must have a SignerList and the sum of weights of
         // included signers must meet the SignerList's quorum. Without this
         // gate, rxrpl was silently accepting multi-signed txs from accounts
         // that never registered a signer list (rippled returns
@@ -350,7 +355,7 @@ impl TxEngine {
         if !is_pseudo {
             if let Some(signers_arr) = tx.get("Signers").and_then(|v| v.as_array()) {
                 if !signers_arr.is_empty() {
-                    if let Ok(account_str) = helpers::get_account(tx) {
+                    if let Ok(account_str) = delegation::signing_account(tx) {
                         if let Ok(account_id) = decode_account_id(account_str) {
                             let signer_list_key = rxrpl_protocol::keylet::signer_list(&account_id);
                             match view.read(&signer_list_key) {
@@ -493,7 +498,9 @@ impl TxEngine {
         // applies no other effect. Only ter/tem/tef/tel (not is_claimed) are
         // left out entirely and pay nothing. `preclaim` returns Err, so
         // `is_claimed()` here means exactly `tec`.
-        let preclaim = if tap_retry {
+        let preclaim = if let Err(denial) = delegation::check(tx, tx_type, &view, rules) {
+            Err(denial)
+        } else if tap_retry {
             transactor.preclaim_retriable(&preclaim_ctx)
         } else {
             transactor.preclaim(&preclaim_ctx)
@@ -516,7 +523,7 @@ impl TxEngine {
             Err(result) => return Ok(result),
         };
 
-        // 6. Create sandbox and deduct fee from sender account
+        // 6. Create sandbox and deduct fee from the payer
         //    (skip fee deduction for pseudo-transactions)
         let drops_before = ledger.header.drops;
         let view = LedgerView::with_fees(ledger, fees.clone());
@@ -524,10 +531,8 @@ impl TxEngine {
         sandbox.set_sorted_directories(rules.enabled(&feature_id("SortedDirectories")));
 
         // Mirror rippled Transactor::apply: in the PARENT sandbox, deduct the
-        // sender's fee AND consume its Sequence/Ticket centrally (before
-        // doApply). Reading the AccountRoot once, both mutations are written
-        // back together, so on a `tec` result — where the child sandbox is
-        // discarded — the fee charge and the seq/ticket consume both survive.
+        // payer's fee and consume the owner's Sequence/Ticket before doApply.
+        // Both changes survive a claimed failure in the child sandbox.
         if !is_pseudo {
             let account_str = helpers::get_account(tx).map_err(TxEngineError::TransactionFailed)?;
             let account_id = decode_account_id(account_str).map_err(|_| {
@@ -545,12 +550,11 @@ impl TxEngine {
                 .map_err(|_| TxEngineError::TransactionFailed(TransactionResult::TefInternal))?;
 
             let fee_drops = helpers::get_fee(tx);
-            if fee_drops > 0 {
-                let balance = helpers::get_balance(&account_obj);
-                if balance < fee_drops {
-                    return Ok(TransactionResult::TerInsufFee);
-                }
-                helpers::set_balance(&mut account_obj, balance - fee_drops);
+            if fee_drops > 0
+                && let Err(result) =
+                    delegation::pay_fee(&mut sandbox, tx, &mut account_obj, fee_drops)
+            {
+                return Ok(result);
             }
 
             // Central Sequence/Ticket consume (rippled consumeSeqProxy). Each
