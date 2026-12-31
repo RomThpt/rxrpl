@@ -309,3 +309,47 @@ fn amendment_override_only_applies_before_the_fresh_environment() {
     assert!(!initial.rules.enabled(&id));
     assert!(fresh.rules.enabled(&id));
 }
+
+#[test]
+fn jtx_presets_are_opt_in_and_reset_with_the_environment() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("live.json");
+    let engine = TxEngine::new(registry());
+    let mut profile = Scopes::default();
+    let id = rxrpl_amendment::feature_id("MPTokensV1");
+    let mut data = fixture();
+    let tx = data["steps"][0].clone();
+    data["steps"] = json!([{"op":"enable_amendment","amendment":"MPTokensV1"},tx]);
+    fs::write(&file, data.to_string()).unwrap();
+    let inspect = |profile: &Scopes| {
+        let mut progress = Progress::default();
+        let env = replay(&file, &engine, &mut progress, &mut HashSet::new(), profile).unwrap();
+        assert_eq!(progress.checked, 1);
+        (
+            env.rules.enabled(&id),
+            env.ledger.header.sequence,
+            progress.live_presets,
+        )
+    };
+    assert_eq!(inspect(&profile), (false, 3, 0));
+    assert_eq!(inspect(&Scopes::recorded()), (false, 3, 0));
+    assert!(
+        report(&file, &engine, &profile)
+            .get("live_presets")
+            .is_none()
+    );
+    profile.live_presets = true;
+    assert_eq!(inspect(&profile), (true, 3, 1));
+    assert_eq!(report(&file, &engine, &profile)["live_presets"], 1);
+    data["steps"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"op":"close","ledger_seq":3,"close_time":10}));
+    fs::write(&file, data.to_string()).unwrap();
+    assert_eq!(inspect(&Scopes::default()), (true, 4, 0));
+    assert_eq!(inspect(&profile), (true, 4, 1));
+    let reset = json!({"op":"env_reset","env":data["env"]});
+    data["steps"].as_array_mut().unwrap().push(reset);
+    fs::write(&file, data.to_string()).unwrap();
+    assert_eq!(inspect(&profile), (false, 3, 1));
+}

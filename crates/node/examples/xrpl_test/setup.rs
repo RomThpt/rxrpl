@@ -210,11 +210,18 @@ impl Env {
         if seq >= 257 && seq % 256 == 1 {
             self.fees = self.fee_vote.clone();
         }
+        self.activate_pending();
+        Ok(())
+    }
+
+    // xrpld 2.6.2 Ledger.cpp constructs rules from config.features.
+    // Rules::Impl retains that set by reference, and JTx Env::enableFeature
+    // inserts directly into it. Only --jtx-presets calls this before close.
+    pub fn activate_pending(&mut self) {
         if !self.pending.is_empty() {
             self.rules =
                 Rules::from_enabled(self.rules.iter().copied().chain(self.pending.drain(..)));
         }
-        Ok(())
     }
 }
 

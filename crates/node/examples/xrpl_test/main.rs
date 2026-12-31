@@ -83,6 +83,7 @@ struct Progress {
     step: usize,
     checked: usize,
     restored: usize,
+    live_presets: usize,
 }
 
 fn sibling(file: &Path, name: &str) -> Result<PathBuf, Failure> {
@@ -123,6 +124,7 @@ fn replay(
         let mut earlier = Progress::default();
         let result = replay(&path, engine, &mut earlier, ancestors, scopes);
         progress.restored += earlier.restored;
+        progress.live_presets += earlier.live_presets;
         Some(result.map_err(|err| {
             let (kind, message) = err.detail();
             Failure::Blocked(format!("{name} step {} ({kind}) {message}", earlier.step))
@@ -152,6 +154,11 @@ fn replay(
                 transaction::check(engine, env, &step)?;
                 progress.checked += 1;
             }
+            "enable_amendment" if scopes.live_presets => {
+                env.setup(&step).map_err(Failure::Unsupported)?;
+                env.activate_pending();
+                progress.live_presets += 1;
+            }
             "fund" | "close" | "enable_amendment" | "trust" | "modify_state" => {
                 env.setup(&step).map_err(Failure::Unsupported)?;
             }
@@ -175,6 +182,9 @@ fn report(path: &Path, engine: &TxEngine, scopes: &Scopes) -> Value {
     let mut row = json!({"file":path,"status":status,"step":progress.step,"checked":progress.checked,"detail":message});
     if progress.restored != 0 {
         row["restored_scopes"] = json!(progress.restored);
+    }
+    if progress.live_presets != 0 {
+        row["live_presets"] = json!(progress.live_presets);
     }
     row
 }
@@ -209,12 +219,13 @@ fn run() -> Result<ExitCode, String> {
     let mut args = std::env::args_os().skip(1).peekable();
     let full = args.next_if(|s| s == "--full").is_some();
     let restore = args.next_if(|s| s == "--restore-scopes").is_some();
-    let scopes = if restore {
+    let mut scopes = if restore {
         Scopes::recorded()
     } else {
         Scopes::default()
     };
-    let usage = "usage: xrpl_test [--full] [--restore-scopes] PATH";
+    scopes.live_presets = args.next_if(|s| s == "--jtx-presets").is_some();
+    let usage = "usage: xrpl_test [--full] [--restore-scopes] [--jtx-presets] PATH";
     let root = PathBuf::from(args.next().ok_or(usage)?);
     if args.next().is_some() || (full && !root.is_dir()) {
         return Err(usage.into());
@@ -233,8 +244,10 @@ fn run() -> Result<ExitCode, String> {
     let mut counts = BTreeMap::<String, usize>::new();
     let mut checked = 0;
     let mut affected = 0;
+    let mut using_presets = 0;
     for file in &files {
         let mut row = report(file, &engine, &scopes);
+        using_presets += usize::from(row.get("live_presets").is_some());
         if row.get("restored_scopes").is_some() {
             affected += 1;
         }
@@ -250,6 +263,9 @@ fn run() -> Result<ExitCode, String> {
     let mut result = summary(&counts, full);
     if restore {
         result["files_using_restored_scopes"] = json!(affected);
+    }
+    if scopes.live_presets {
+        result["files_using_live_presets"] = json!(using_presets);
     }
     result["checked"] = json!(checked);
     println!("{result}");
