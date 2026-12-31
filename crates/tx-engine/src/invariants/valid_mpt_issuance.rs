@@ -1,14 +1,50 @@
 use crate::invariants::InvariantCheck;
 use crate::view::sandbox::SandboxChanges;
+use rxrpl_primitives::Hash256;
 use serde_json::Value;
 
 /// Invariant: MPTokenIssuance and MPToken lifecycle.
 ///
 /// - MPTokenIssuance can only be created by MPTokenIssuanceCreate (or VaultCreate).
 /// - MPToken can only be created by MPTokenAuthorize (or VaultCreate/VaultDeposit).
-/// - MPTokenIssuance can only be deleted by MPTokenIssuanceDestroy.
-/// - MPToken can only be deleted by MPTokenAuthorize (or Clawback).
+/// - MPTokenIssuance can be deleted by MPTokenIssuanceDestroy or VaultDelete.
+/// - VaultClawback may retire a non-owner's fully redeemed share holding.
 pub struct ValidMptIssuance;
+
+fn redeemed_holding(
+    changes: &SandboxChanges,
+    tx: &Value,
+    key: &Hash256,
+    token: &Value,
+) -> Option<()> {
+    use crate::handlers::mptoken_authorize::parse_issuance_id;
+    use crate::helpers::get_u64_str_field;
+    use rxrpl_codec::address::classic::decode_account_id;
+    use rxrpl_protocol::keylet;
+
+    let vault_key = tx["VaultID"].as_str()?.parse::<Hash256>().ok()?;
+    let vault: Value = serde_json::from_slice(changes.updates.get(&vault_key)?).ok()?;
+    let holder = tx["Holder"].as_str()?;
+    let (issuance, _) = parse_issuance_id(token).ok()?;
+    let account = decode_account_id(holder).ok()?;
+    if vault["LedgerEntryType"] != "Vault"
+        || vault["Owner"].as_str()? == holder
+        || token["Account"] != holder
+        // MPTAmount is omitted when the holding is empty.
+        || (token.get("MPTAmount").is_some() && get_u64_str_field(token, "MPTAmount")? != 0)
+        || token["MPTokenIssuanceID"] != vault["ShareMPTID"]
+        || *key != keylet::mptoken(issuance.as_bytes(), &account)
+    {
+        return None;
+    }
+    let before: Value = serde_json::from_slice(changes.originals.get(&issuance)?).ok()?;
+    let after: Value = serde_json::from_slice(changes.updates.get(&issuance)?).ok()?;
+    let original: Value = serde_json::from_slice(changes.originals.get(key)?).ok()?;
+    let held = get_u64_str_field(&original, "MPTAmount")?;
+    let burned = get_u64_str_field(&before, "OutstandingAmount")?
+        .checked_sub(get_u64_str_field(&after, "OutstandingAmount")?)?;
+    (held > 0 && held == burned).then_some(())
+}
 
 impl InvariantCheck for ValidMptIssuance {
     fn name(&self) -> &str {
@@ -72,17 +108,19 @@ impl InvariantCheck for ValidMptIssuance {
                     ));
                 }
 
-                // A vault's share holding is removed by VaultDelete and, for a
-                // non-owner, when VaultWithdraw empties it.
+                // A clawback may retire only the holding whose full balance
+                // was removed from this vault's share supply.
                 if entry_type == Some("MPToken")
                     && tx_type != "MPTokenAuthorize"
                     && tx_type != "Clawback"
                     && tx_type != "VaultDelete"
                     && tx_type != "VaultWithdraw"
+                    && !(tx_type == "VaultClawback"
+                        && tx
+                            .and_then(|tx| redeemed_holding(changes, tx, key, &obj))
+                            .is_some())
                 {
-                    return Err(format!(
-                        "MPToken deleted at {key} by {tx_type} (expected MPTokenAuthorize or Clawback)"
-                    ));
+                    return Err(format!("unexpected MPToken deletion at {key} by {tx_type}"));
                 }
             }
         }
@@ -94,7 +132,6 @@ impl InvariantCheck for ValidMptIssuance {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rxrpl_primitives::Hash256;
     use serde_json::json;
     use std::collections::HashMap;
 
@@ -182,6 +219,57 @@ mod tests {
             .insert(Hash256::new([0x01; 32]), mpt_issuance());
         let tx = json!({ "TransactionType": "Payment" });
         assert!(check.check(&changes, 100, 100, Some(&tx)).is_err());
+    }
+
+    #[test]
+    fn vault_clawback_requires_the_matching_fully_redeemed_holding() {
+        use rxrpl_codec::address::classic::decode_account_id;
+        use rxrpl_protocol::keylet;
+        let owner = "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh";
+        let holder = "rNjDszYbNBtPENMZYserR2CzvB8DzGpytj";
+        let issuer = decode_account_id("rG1QQv2nh2gr7RCZ1P8YYcBUKCCN633jCn").unwrap();
+        let issuance = keylet::mptoken_issuance(&issuer, 1);
+        let token = keylet::mptoken(issuance.as_bytes(), &decode_account_id(holder).unwrap());
+        let share_id = format!("00000001{}", hex::encode_upper(issuer.as_bytes()));
+        let vault = Hash256::new([1; 32]);
+        let tx =
+            json!({"TransactionType":"VaultClawback","VaultID":vault.to_string(),"Holder":holder});
+        let mut changes = empty_changes();
+        let position = |value: &str| {
+            serde_json::to_vec(&json!({"LedgerEntryType":"MPToken","Account":holder,"MPTokenIssuanceID":share_id,"MPTAmount":value})).unwrap()
+        };
+        let supply = |value: &str| {
+            serde_json::to_vec(
+                &json!({"LedgerEntryType":"MPTokenIssuance","OutstandingAmount":value}),
+            )
+            .unwrap()
+        };
+        changes.originals.insert(token, position("30"));
+        changes.originals.insert(issuance, supply("80"));
+        for (vault_owner, id, remaining, outstanding, allowed) in [
+            (owner, share_id.as_str(), "0", "50", true),
+            (holder, share_id.as_str(), "0", "50", false),
+            (owner, "00", "0", "50", false),
+            (owner, share_id.as_str(), "1", "50", false),
+            (owner, share_id.as_str(), "0", "51", false),
+            (owner, share_id.as_str(), "0", "82", false),
+        ] {
+            changes.deletes.insert(token, position(remaining));
+            changes.updates.insert(issuance, supply(outstanding));
+            changes.updates.insert(
+                vault,
+                serde_json::to_vec(
+                    &json!({"LedgerEntryType":"Vault","Owner":vault_owner,"ShareMPTID":id}),
+                )
+                .unwrap(),
+            );
+            assert_eq!(
+                ValidMptIssuance
+                    .check(&changes, 100, 100, Some(&tx))
+                    .is_ok(),
+                allowed
+            );
+        }
     }
 
     #[test]

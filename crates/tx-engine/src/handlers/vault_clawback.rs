@@ -11,6 +11,9 @@ pub struct VaultClawbackTransactor;
 mod checks;
 
 #[cfg(test)]
+mod redemption_tests;
+
+#[cfg(test)]
 mod tests;
 
 fn vault_id(tx: &serde_json::Value) -> Result<Hash256, TransactionResult> {
@@ -35,38 +38,94 @@ fn parse_num(v: &serde_json::Value, f: &str) -> Number {
     ))
 }
 
-/// Truncate a non-negative Number toward zero into a u128.
-fn num_trunc(n: &Number) -> u128 {
-    if n.is_zero() {
-        return 0;
-    }
-    let m = n.mantissa() as u128;
-    let e = n.exponent();
-    if e >= 0 {
-        m.saturating_mul(10u128.pow(e as u32))
-    } else {
-        m / 10u128.pow((-e) as u32)
-    }
+/// Convert between integral vault shares and issued assets under the
+/// historical or current rounding order.
+struct Redemption {
+    total: Number,
+    available: Number,
+    supply: Number,
+    legacy: bool,
 }
 
-/// Round a non-negative Number to the nearest u128, ties to even.
-fn num_round_even(n: &Number) -> u128 {
-    if n.is_zero() {
-        return 0;
+impl Redemption {
+    fn assets(&self, shares: u128) -> Result<Number, TransactionResult> {
+        let shares =
+            Number::from_int(i64::try_from(shares).map_err(|_| TransactionResult::TefInternal)?);
+        let assets = if self.legacy {
+            self.total.mul(&shares.div(&self.supply))
+        } else {
+            self.total.mul(&shares).div(&self.supply)
+        };
+        // AccountSend takes an IOU at the precision of STAmount.
+        let iou = assets
+            .try_to_iou()
+            .map_err(|_| TransactionResult::TecPathDry)?;
+        Ok(Number::from_iou(&iou))
     }
-    let e = n.exponent();
-    if e >= 0 {
-        return num_trunc(n);
+
+    fn shares(&self, assets: Number, truncate: bool) -> Result<u128, TransactionResult> {
+        if self.total.is_zero() {
+            return Ok(0);
+        }
+        let count = if self.legacy {
+            self.supply.mul(&assets.div(&self.total))
+        } else {
+            self.supply.mul(&assets).div(&self.total)
+        };
+        if count.is_zero() || count.exponent() < -20 {
+            return Ok(0);
+        }
+        if count.negative() || Number::from_int(i64::MAX).sub(&count).negative() {
+            return Err(TransactionResult::TecPathDry);
+        }
+        // Only the current availability clamp truncates instead of rounding.
+        if truncate && count.exponent() < 0 {
+            return Ok(u128::from(count.mantissa()) / 10u128.pow(count.exponent().unsigned_abs()));
+        }
+        Ok(count.to_i64() as u128)
     }
-    let div = 10u128.pow((-e) as u32);
-    let m = n.mantissa() as u128;
-    let q = m / div;
-    let r = m % div;
-    let twice = r * 2;
-    if twice > div || (twice == div && q % 2 == 1) {
-        q + 1
-    } else {
-        q
+
+    fn calculate(
+        &self,
+        requested: Number,
+        held: u128,
+        cleanup: bool,
+    ) -> Result<(u128, Number), TransactionResult> {
+        let mut shares = if requested.is_zero() {
+            held
+        } else {
+            self.shares(requested, false)?
+        };
+        let mut assets = if self.legacy && !requested.is_zero() {
+            requested
+        } else {
+            self.assets(shares)?
+        };
+        // 2.6.2 clamps all requests. The intermediate zero-amount path
+        // returned early until fixCleanup3_1_3.
+        if (self.legacy || cleanup || !requested.is_zero())
+            && self.available.sub(&assets).negative()
+        {
+            assets = self.available;
+            shares = self.shares(assets, !self.legacy)?;
+            if !self.legacy {
+                assets = self.assets(shares)?;
+                if self.available.sub(&assets).negative() {
+                    return Err(TransactionResult::TecInternalError);
+                }
+            }
+        }
+        if shares == 0 {
+            return Err(if self.legacy {
+                TransactionResult::TecInsufficientFunds
+            } else {
+                TransactionResult::TecPrecisionLoss
+            });
+        }
+        if shares > held {
+            return Err(TransactionResult::TecInsufficientFunds);
+        }
+        Ok((shares, assets))
     }
 }
 
@@ -108,7 +167,7 @@ impl Transactor for VaultClawbackTransactor {
             .ok_or(TransactionResult::TefInternal)?
             .to_string();
 
-        // Clawback only applies to IOU vaults; the asset's issuer is the caller.
+        // The IOU issuer redeems shares against the pseudo-account's trust line.
         let asset = vault
             .get("Asset")
             .cloned()
@@ -144,57 +203,46 @@ impl Transactor for VaultClawbackTransactor {
         let shares_total = num(&issuance, "OutstandingAmount");
         let effective_total = assets_total.sub(&loss);
 
-        if effective_total.is_zero() || shares_total == 0 {
-            return Err(TransactionResult::TecInsufficientFunds);
+        let requested = ctx
+            .tx
+            .get("Amount")
+            .map_or(Number::ZERO, |amount| parse_num(amount, "value"));
+        let empty_position = if ctx.rules.is_xrpld_2_6() {
+            TransactionResult::TecInsufficientFunds
+        } else {
+            TransactionResult::TecPrecisionLoss
+        };
+        if shares_total == 0 {
+            return Err(empty_position);
         }
 
-        // The holder's current share balance bounds the clawback.
         let mptoken_key = keylet::mptoken(issuance_key.as_bytes(), &holder_id);
-        let mptoken_bytes = ctx
-            .view
-            .read(&mptoken_key)
-            .ok_or(TransactionResult::TecInsufficientFunds)?;
+        let mptoken_bytes = ctx.view.read(&mptoken_key).ok_or(if requested.is_zero() {
+            empty_position
+        } else {
+            TransactionResult::TecNoAuth
+        })?;
         let mut mptoken: serde_json::Value =
             serde_json::from_slice(&mptoken_bytes).map_err(|_| TransactionResult::TefInternal)?;
         let held_shares = num(&mptoken, "MPTAmount");
 
-        // assetsToClawback: a given Amount maps to shares (round to nearest) then
-        // back to assets (truncate); an omitted Amount claws the holder's whole
-        // position.
-        let amount = ctx.tx.get("Amount");
-        let (shares_destroyed, assets_recovered) = match amount {
-            Some(a) if a.is_object() => {
-                let amount_num = Number::from_iou(&crate::amm_helpers::parse_iou_value(
-                    a.get("value").and_then(|v| v.as_str()).unwrap_or("0"),
-                ));
-                let s = num_round_even(
-                    &Number::from_int(shares_total as i64)
-                        .mul(&amount_num)
-                        .div(&effective_total),
-                );
-                let s = s.min(held_shares);
-                let assets = effective_total
-                    .mul(&Number::from_int(s as i64))
-                    .div(&Number::from_int(shares_total as i64));
-                (s, assets)
-            }
-            _ => {
-                let s = held_shares;
-                let assets = effective_total
-                    .mul(&Number::from_int(s as i64))
-                    .div(&Number::from_int(shares_total as i64));
-                (s, assets)
-            }
-        };
-        if shares_destroyed == 0 {
-            return Err(TransactionResult::TecPrecisionLoss);
+        if held_shares > shares_total || effective_total.negative() || assets_available.negative() {
+            return Err(TransactionResult::TefInternal);
         }
-        // Recovered assets cannot exceed what is available.
-        let assets_recovered = if num_trunc(&assets_recovered) > num_trunc(&assets_available) {
-            assets_available
-        } else {
-            assets_recovered
+        let conversion = Redemption {
+            total: effective_total,
+            available: assets_available,
+            supply: Number::from_int(
+                i64::try_from(shares_total).map_err(|_| TransactionResult::TefInternal)?,
+            ),
+            legacy: ctx.rules.is_xrpld_2_6(),
         };
+        let (shares_destroyed, assets_recovered) = conversion.calculate(
+            requested,
+            held_shares,
+            ctx.rules
+                .enabled(&rxrpl_amendment::feature_id("fixCleanup3_1_3")),
+        )?;
 
         // Shrink the vault's asset accounting.
         vault["AssetsTotal"] =
@@ -210,20 +258,19 @@ impl Transactor for VaultClawbackTransactor {
 
         // Destroy the holder's shares.
         let remaining = held_shares - shares_destroyed;
-        let remove_mptoken = remaining == 0 && holder_str != owner_str;
+        let remove_mptoken = !conversion.legacy && remaining == 0 && holder_str != owner_str;
+        mptoken["MPTAmount"] = serde_json::Value::String(remaining.to_string());
+        ctx.view
+            .update(
+                mptoken_key,
+                serde_json::to_vec(&mptoken).map_err(|_| TransactionResult::TefInternal)?,
+            )
+            .map_err(|_| TransactionResult::TefInternal)?;
         if remove_mptoken {
             ctx.view
                 .erase(&mptoken_key)
                 .map_err(|_| TransactionResult::TefInternal)?;
             crate::owner_dir::remove_from_owner_dir(ctx.view, &holder_id, &mptoken_key)?;
-        } else {
-            mptoken["MPTAmount"] = serde_json::Value::String(remaining.to_string());
-            ctx.view
-                .update(
-                    mptoken_key,
-                    serde_json::to_vec(&mptoken).map_err(|_| TransactionResult::TefInternal)?,
-                )
-                .map_err(|_| TransactionResult::TefInternal)?;
         }
 
         issuance["OutstandingAmount"] =
@@ -239,13 +286,11 @@ impl Transactor for VaultClawbackTransactor {
         // holding (since the caller is the asset issuer, this burns the IOU).
         let pseudo_hold =
             crate::amm_helpers::iou_holding_number(ctx.view, &pseudo_id, &issuer_id, &currency);
-        crate::amm_helpers::set_iou_holding(
-            ctx.view,
-            &pseudo_id,
-            &issuer_id,
-            &currency,
-            &pseudo_hold.sub(&assets_recovered),
-        )?;
+        let after = pseudo_hold.sub(&assets_recovered);
+        if after.negative() {
+            return Err(TransactionResult::TefInternal);
+        }
+        crate::amm_helpers::set_iou_holding(ctx.view, &pseudo_id, &issuer_id, &currency, &after)?;
 
         // If the holder's emptied share holding was removed, drop its owner count.
         if remove_mptoken {
@@ -263,21 +308,6 @@ impl Transactor for VaultClawbackTransactor {
                     .map_err(|_| TransactionResult::TefInternal)?;
             }
         }
-
-        // Bump the issuer's sequence.
-        let acct_key = keylet::account(&account_id);
-        let acct_bytes = ctx
-            .view
-            .read(&acct_key)
-            .ok_or(TransactionResult::TerNoAccount)?;
-        let account: serde_json::Value =
-            serde_json::from_slice(&acct_bytes).map_err(|_| TransactionResult::TefInternal)?;
-        ctx.view
-            .update(
-                acct_key,
-                serde_json::to_vec(&account).map_err(|_| TransactionResult::TefInternal)?,
-            )
-            .map_err(|_| TransactionResult::TefInternal)?;
 
         Ok(TransactionResult::TesSuccess)
     }
