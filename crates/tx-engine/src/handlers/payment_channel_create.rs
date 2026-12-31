@@ -1,3 +1,4 @@
+use rxrpl_amendment::feature_id;
 use rxrpl_codec::address::classic::decode_account_id;
 use rxrpl_protocol::{TransactionResult, keylet};
 
@@ -16,11 +17,7 @@ impl Transactor for PaymentChannelCreateTransactor {
 
         helpers::get_destination(ctx.tx)?;
 
-        let settle_delay =
-            helpers::get_u32_field(ctx.tx, "SettleDelay").ok_or(TransactionResult::TemMalformed)?;
-        if settle_delay == 0 {
-            return Err(TransactionResult::TemMalformed);
-        }
+        helpers::get_u32_field(ctx.tx, "SettleDelay").ok_or(TransactionResult::TemMalformed)?;
 
         // PublicKey required
         helpers::get_str_field(ctx.tx, "PublicKey").ok_or(TransactionResult::TemMalformed)?;
@@ -68,6 +65,14 @@ impl Transactor for PaymentChannelCreateTransactor {
     }
 
     fn apply(&self, ctx: &mut ApplyContext<'_>) -> Result<TransactionResult, TransactionResult> {
+        // Creation permits equality. The next Fund or Claim closes the channel
+        // once the parent time reaches either deadline.
+        if ctx.rules.enabled(&feature_id("fixPayChanCancelAfter"))
+            && helpers::get_u32_field(ctx.tx, "CancelAfter")
+                .is_some_and(|deadline| ctx.view.parent_close_time() > deadline)
+        {
+            return Err(TransactionResult::TecExpired);
+        }
         let account_str = helpers::get_account(ctx.tx)?;
         let destination_str = helpers::get_destination(ctx.tx)?;
         let amount = helpers::get_xrp_amount(ctx.tx).ok_or(TransactionResult::TemBadAmount)?;
@@ -107,11 +112,13 @@ impl Transactor for PaymentChannelCreateTransactor {
         // Create PayChannel entry
         let channel_key = keylet::pay_channel(&src_id, &dst_id, tx_seq);
 
-        // Link the channel into the creator's owner directory (SoeRequired
-        // sfOwnerNode) and the recipient's owner directory (SoeOptional
-        // sfDestinationNode); preflight guarantees Destination != Account.
+        // Only channels created after fixPayChanRecipientOwnerDir have a
+        // destination directory link. The reserve always belongs to the source.
         let owner_node = add_to_owner_dir(ctx.view, &src_id, &channel_key)?;
-        let dest_node = if dst_id != src_id {
+        let dest_node = if ctx
+            .rules
+            .enabled(&feature_id("fixPayChanRecipientOwnerDir"))
+        {
             Some(add_to_owner_dir(ctx.view, &dst_id, &channel_key)?)
         } else {
             None
@@ -163,7 +170,7 @@ impl Transactor for PaymentChannelCreateTransactor {
         // central PreviousTxnID stamping records this tx (only PreviousTxnID /
         // PreviousTxnLgrSeq change; the channel does not count against the
         // destination's reserve).
-        if dst_id != src_id {
+        if dest_node.is_some() {
             let dst_key = keylet::account(&dst_id);
             if let Some(dst_bytes) = ctx.view.read(&dst_key) {
                 ctx.view
@@ -240,7 +247,7 @@ mod tests {
         let fees = FeeSettings::default();
         let view = LedgerView::with_fees(&ledger, fees.clone());
         let mut sandbox = Sandbox::new(&view);
-        let rules = Rules::new();
+        let rules = Rules::from_enabled([feature_id("fixPayChanRecipientOwnerDir")]);
         let tx = serde_json::json!({
             "TransactionType": "PaymentChannelCreate",
             "Account": SRC,
@@ -281,7 +288,7 @@ mod tests {
         assert_eq!(ch["Balance"].as_str().unwrap(), "0");
         assert_eq!(ch["Sequence"].as_u64().unwrap(), 1);
         // Default sfFlags=0 and the owner-directory page hints are serialized
-        // (sfOwnerNode always; sfDestinationNode since DST != SRC).
+        // (sfOwnerNode always; sfDestinationNode since fixPayChanRecipientOwnerDir).
         assert_eq!(ch["Flags"].as_u64().unwrap(), 0);
         assert_eq!(ch["OwnerNode"].as_str().unwrap(), "0000000000000000");
         assert_eq!(ch["DestinationNode"].as_str().unwrap(), "0000000000000000");
