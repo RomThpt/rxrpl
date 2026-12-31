@@ -22,6 +22,10 @@ mod offer_504_tests;
 #[path = "offer_bridge_amm_tests.rs"]
 mod offer_bridge_amm_tests;
 
+#[cfg(test)]
+#[path = "offer_bridge_equality_tests.rs"]
+mod offer_bridge_equality_tests;
+
 use rxrpl_amendment::feature::feature_id;
 use rxrpl_amount::number::RoundingMode;
 use rxrpl_amount::{
@@ -4248,10 +4252,14 @@ fn bridge_candidate_meets_limit(
         rxrpl_amount::get_rate_round_even(&input, &output)
     } else {
         rxrpl_amount::get_rate(&input, &output)
-    }
-    .unwrap_or(u64::MAX);
-    rxrpl_amount::is_better_quality(rate, limit)
-        || quality_adjusted && rxrpl_amount::within_relative_distance(rate, limit)
+    };
+    // Flow accepts an exact match. A passive offer already tightened its
+    // threshold by one quality unit before the bridge was quoted.
+    rate.is_ok_and(|rate| {
+        rate != 0
+            && (!reject_quality(rate, limit)
+                || quality_adjusted && rxrpl_amount::within_relative_distance(rate, limit))
+    })
 }
 
 /// Output deliverable for a given input at a resting offer's price. This mirrors
@@ -5429,8 +5437,16 @@ fn cross_book_hop_with_reaps(
                 if let Some(took_self_offer) = took_self_offer_out.as_mut() {
                     **took_self_offer = true;
                 }
-                // A self-owned offer on a non-default bridge is reduced, but
-                // its output move is a self-payment and changes no balance.
+                // A terminal self-payment moves no funds. The first book's
+                // XRP pays the next maker. Subsequent funding checks read
+                // the view, while pay_in and the final commit use taker_acct.
+                if skip_output_credit && gross_owner_out.is_xrp {
+                    let balance = helpers::get_balance(taker_acct)
+                        .checked_sub(gross_owner_out.drops as u64)
+                        .ok_or(TransactionResult::TecUnfundedOffer)?;
+                    credit_xrp(ctx, &owner, -gross_owner_out.drops)?;
+                    helpers::set_balance(taker_acct, balance);
+                }
                 gross_owner_out.clone()
             } else {
                 pay_out_gross(
