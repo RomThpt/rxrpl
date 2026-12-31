@@ -1,4 +1,8 @@
 #[cfg(test)]
+#[path = "offer_fill_tests.rs"]
+mod offer_fill_tests;
+
+#[cfg(test)]
 #[path = "offer_453_tests.rs"]
 mod offer_453_tests;
 
@@ -932,6 +936,14 @@ fn offer_book_quality(taker_pays: &Value, taker_gets: &Value, number_switchover:
 const TF_PASSIVE: u64 = 0x0001_0000;
 const TF_IMMEDIATE_OR_CANCEL: u64 = 0x0002_0000;
 const TF_FILL_OR_KILL: u64 = 0x0004_0000;
+
+/// Before fix1578, an incomplete fill still uses the cancel view. The
+/// engine changes the final result only after discarding attempted fills.
+pub(crate) fn report_cancel_as_success(tx: &Value, rules: &rxrpl_amendment::Rules) -> bool {
+    rules.is_xrpld_2_6()
+        && u64::from(helpers::get_flags(tx)) & TF_FILL_OR_KILL != 0
+        && !rules.enabled(&feature_id("fix1578"))
+}
 /// tfSell flag: the offer is a sell, so TakerGets is the exact amount.
 const TF_SELL: u64 = 0x0008_0000;
 const TF_HYBRID: u64 = 0x0010_0000;
@@ -1600,10 +1612,12 @@ impl Transactor for OfferCreateTransactor {
             return Ok(TransactionResult::TecKilled);
         }
         if tx_flags & TF_IMMEDIATE_OR_CANCEL != 0 {
-            // ImmediateOrCancel: the remainder is cancelled, not placed. An offer
-            // that transferred nothing returns tecKILLED; otherwise tesSUCCESS.
+            // Before ImmediateOfferKilled even an empty cross commits the
+            // working view. Modern xrpld always applies this retired feature.
             commit_acct(ctx, &acct)?;
-            return Ok(if crossed {
+            let kill_empty =
+                !ctx.rules.is_xrpld_2_6() || ctx.rules.enabled(&feature_id("ImmediateOfferKilled"));
+            return Ok(if crossed || !kill_empty {
                 TransactionResult::TesSuccess
             } else {
                 TransactionResult::TecKilled
