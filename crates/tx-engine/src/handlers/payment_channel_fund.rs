@@ -12,6 +12,7 @@ pub struct PaymentChannelFundTransactor;
 
 impl Transactor for PaymentChannelFundTransactor {
     fn preflight(&self, ctx: &PreflightContext<'_>) -> Result<(), TransactionResult> {
+        super::payment_channel_claim::check_flags(ctx, 0)?;
         parse_channel(ctx.tx)?;
 
         let amount = helpers::get_xrp_amount(ctx.tx).ok_or(TransactionResult::TemBadAmount)?;

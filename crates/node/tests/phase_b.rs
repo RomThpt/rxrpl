@@ -306,13 +306,15 @@ fn payment_channel_create_fund_claim_lifecycle() {
     let dest_balance = read_account_balance(&ledger, &dest_addr);
 
     // Create payment channel
+    let signer = genesis_keypair();
+    let channel_public_key = hex::encode_upper(signer.public_key.as_bytes());
     let tx = serde_json::json!({
         "TransactionType": "PaymentChannelCreate",
         "Account": genesis_addr,
         "Destination": dest_addr,
         "Amount": "10000000",
         "SettleDelay": 86400,
-        "PublicKey": "0330E7FC9D56BB25D6893BA3F317AE5BCF33B3291BD63DB32654A313222F7FD020",
+        "PublicKey": channel_public_key,
         "Fee": "12",
         "Sequence": 2,
     });
@@ -350,11 +352,17 @@ fn payment_channel_create_fund_claim_lifecycle() {
     );
 
     // Claim part of channel (dest claims 3M)
+    let mut message = b"CLM\0".to_vec();
+    message.extend_from_slice(channel_key.as_bytes());
+    message.extend_from_slice(&3_000_000u64.to_be_bytes());
+    let signature = rxrpl_crypto::ed25519::sign(&message, &signer.private_key).unwrap();
     let tx3 = serde_json::json!({
         "TransactionType": "PaymentChannelClaim",
         "Account": dest_addr,
         "Channel": channel_id,
         "Balance": "3000000",
+        "PublicKey": channel_public_key,
+        "Signature": hex::encode_upper(signature.as_bytes()),
         "Fee": "12",
         "Sequence": 2,
     });

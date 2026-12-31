@@ -27,6 +27,7 @@ pub(super) fn check_channel_funds(
 
 impl Transactor for PaymentChannelCreateTransactor {
     fn preflight(&self, ctx: &PreflightContext<'_>) -> Result<(), TransactionResult> {
+        super::payment_channel_claim::check_flags(ctx, 0)?;
         let amount = helpers::get_xrp_amount(ctx.tx).ok_or(TransactionResult::TemBadAmount)?;
         if amount == 0 {
             return Err(TransactionResult::TemBadAmount);
@@ -39,8 +40,7 @@ impl Transactor for PaymentChannelCreateTransactor {
 
         helpers::get_u32_field(ctx.tx, "SettleDelay").ok_or(TransactionResult::TemMalformed)?;
 
-        // PublicKey required
-        helpers::get_str_field(ctx.tx, "PublicKey").ok_or(TransactionResult::TemMalformed)?;
+        super::payment_channel_claim::channel_public_key(ctx.tx)?;
 
         Ok(())
     }

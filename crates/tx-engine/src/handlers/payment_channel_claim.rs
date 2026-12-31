@@ -11,8 +11,62 @@ use crate::transactor::{ApplyContext, PreclaimContext, PreflightContext, Transac
 
 pub struct PaymentChannelClaimTransactor;
 
+#[cfg(test)]
+mod field_tests;
+
 const TF_RENEW: u32 = 0x0001_0000;
 const TF_CLOSE: u32 = 0x0002_0000;
+
+pub(super) fn channel_public_key(tx: &Value) -> Result<[u8; 33], TransactionResult> {
+    let encoded = helpers::get_str_field(tx, "PublicKey").ok_or(TransactionResult::TemMalformed)?;
+    let mut key = [0; 33];
+    hex::decode_to_slice(encoded, &mut key).map_err(|_| TransactionResult::TemMalformed)?;
+    rxrpl_crypto::KeyType::from_public_key(&key).ok_or(TransactionResult::TemMalformed)?;
+    Ok(key)
+}
+
+fn claim_drops(tx: &Value, field: &str) -> Result<Option<u64>, TransactionResult> {
+    if tx.get(field).is_none() {
+        return Ok(None);
+    }
+    helpers::get_u64_str_field(tx, field)
+        .filter(|&n| n > 0)
+        .map(Some)
+        .ok_or(TransactionResult::TemBadAmount)
+}
+
+fn check_authorization(
+    tx: &Value,
+    channel: &Hash256,
+    amount: u64,
+) -> Result<(), TransactionResult> {
+    use rxrpl_crypto::hash_prefix::HashPrefix;
+    let key = channel_public_key(tx)?;
+    let signature = helpers::get_str_field(tx, "Signature")
+        .and_then(|s| hex::decode(s).ok())
+        .ok_or(TransactionResult::TemBadSignature)?;
+    let mut message = [0u8; 44];
+    message[..4].copy_from_slice(&HashPrefix::PAYMENT_CHANNEL_CLAIM.to_bytes());
+    message[4..36].copy_from_slice(channel.as_bytes());
+    message[36..].copy_from_slice(&amount.to_be_bytes());
+    if !rxrpl_crypto::verify_signature(&key, &message, &signature) {
+        return Err(TransactionResult::TemBadSignature);
+    }
+    Ok(())
+}
+
+pub(super) fn check_flags(
+    ctx: &PreflightContext<'_>,
+    allowed: u32,
+) -> Result<(), TransactionResult> {
+    const TF_UNIVERSAL: u32 = 0xc000_0000;
+    if ctx.rules.enabled(&feature_id("fix1543"))
+        && helpers::get_flags(ctx.tx) & !(TF_UNIVERSAL | allowed) != 0
+    {
+        return Err(TransactionResult::TemInvalidFlag);
+    }
+    Ok(())
+}
 
 pub(super) fn parse_channel(tx: &Value) -> Result<Hash256, TransactionResult> {
     helpers::get_str_field(tx, "Channel")
@@ -90,10 +144,22 @@ pub(super) fn close_channel(
 
 impl Transactor for PaymentChannelClaimTransactor {
     fn preflight(&self, ctx: &PreflightContext<'_>) -> Result<(), TransactionResult> {
-        parse_channel(ctx.tx)?;
+        let channel = parse_channel(ctx.tx)?;
+        let balance = claim_drops(ctx.tx, "Balance")?;
+        let amount = claim_drops(ctx.tx, "Amount")?;
+        if let (Some(balance), Some(amount)) = (balance, amount)
+            && balance > amount
+        {
+            return Err(TransactionResult::TemBadAmount);
+        }
+        check_flags(ctx, TF_CLOSE | TF_RENEW)?;
         let flags = helpers::get_flags(ctx.tx);
         if flags & TF_CLOSE != 0 && flags & TF_RENEW != 0 {
             return Err(TransactionResult::TemMalformed);
+        }
+        if ctx.tx.get("Signature").is_some() {
+            let balance = balance.ok_or(TransactionResult::TemMalformed)?;
+            check_authorization(ctx.tx, &channel, amount.unwrap_or(balance))?;
         }
         Ok(())
     }
@@ -168,11 +234,17 @@ impl Transactor for PaymentChannelClaimTransactor {
         // If Balance field in tx, update channel balance (claim)
         let claim_amount = if let Some(new_balance) = helpers::get_u64_str_field(ctx.tx, "Balance")
         {
-            if new_balance > ch_amount {
-                return Err(TransactionResult::TecUnfundedPayment);
+            if ctx.tx.get("Signature").is_some() {
+                if channel_public_key(ctx.tx)?
+                    != channel_public_key(&channel).map_err(|_| TransactionResult::TefBadLedger)?
+                {
+                    return Err(TransactionResult::TemBadSigner);
+                }
+            } else if account_str == ch_dst_str {
+                return Err(TransactionResult::TemBadSignature);
             }
-            if new_balance < ch_balance {
-                return Err(TransactionResult::TemMalformed);
+            if new_balance > ch_amount || new_balance <= ch_balance {
+                return Err(TransactionResult::TecUnfundedPayment);
             }
             let delta = new_balance - ch_balance;
             channel["Balance"] = serde_json::Value::String(new_balance.to_string());
@@ -786,7 +858,7 @@ mod tests {
         let rules = Rules::new();
         let tx = serde_json::json!({
             "TransactionType": "PaymentChannelClaim",
-            "Account": DST,
+            "Account": SRC,
             "Channel": channel_id,
             "Balance": "3000000",
             "Fee": "12",
