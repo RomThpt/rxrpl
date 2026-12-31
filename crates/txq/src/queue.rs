@@ -1,4 +1,5 @@
-use std::collections::{BTreeMap, HashMap};
+use std::cmp::Reverse;
+use std::collections::{BTreeSet, HashMap};
 
 use rxrpl_primitives::Hash256;
 use serde_json::Value;
@@ -45,8 +46,8 @@ pub struct QueueMetrics {
 /// Orders transactions by fee level for processing.
 /// Tracks per-account queues for sequence ordering.
 pub struct TxQueue {
-    /// All queued transactions, ordered by fee level (descending).
-    by_fee: BTreeMap<std::cmp::Reverse<FeeLevel>, Hash256>,
+    /// Highest fee first, with a unique, deterministic hash tie-breaker.
+    by_fee: BTreeSet<(Reverse<FeeLevel>, Hash256)>,
     /// Transaction data by hash.
     by_hash: HashMap<Hash256, QueueEntry>,
     /// Per-account queues (account -> sequence-ordered hashes).
@@ -62,7 +63,7 @@ pub struct TxQueue {
 impl TxQueue {
     pub fn new(max_size: usize) -> Self {
         Self {
-            by_fee: BTreeMap::new(),
+            by_fee: BTreeSet::new(),
             by_hash: HashMap::new(),
             by_account: HashMap::new(),
             by_account_seq: HashMap::new(),
@@ -123,7 +124,7 @@ impl TxQueue {
         let account = entry.account.clone();
         let sequence = entry.sequence;
 
-        self.by_fee.insert(std::cmp::Reverse(fee_level), hash);
+        self.by_fee.insert((Reverse(fee_level), hash));
         self.by_account
             .entry(account.clone())
             .or_default()
@@ -138,7 +139,7 @@ impl TxQueue {
     /// Remove a transaction by hash.
     pub fn remove(&mut self, hash: &Hash256) -> Option<QueueEntry> {
         let entry = self.by_hash.remove(hash)?;
-        self.by_fee.retain(|_, h| h != hash);
+        self.by_fee.remove(&(Reverse(entry.fee_level), *hash));
         if let Some(acct_queue) = self.by_account.get_mut(&entry.account) {
             acct_queue.retain(|h| h != hash);
             if acct_queue.is_empty() {
@@ -187,9 +188,9 @@ impl TxQueue {
         self.metrics.total_expired += count;
     }
 
-    /// Get the highest-fee transaction.
+    /// Get the highest-fee transaction, breaking ties by ascending hash.
     pub fn peek(&self) -> Option<&QueueEntry> {
-        let (_, hash) = self.by_fee.iter().next()?;
+        let (_, hash) = self.by_fee.first()?;
         self.by_hash.get(hash)
     }
 
@@ -222,14 +223,12 @@ impl TxQueue {
 
     /// Drain all queued entries in fee-priority order for retry after ledger close.
     ///
-    /// Returns a `Vec<QueueEntry>` sorted highest-fee-first so the caller can
-    /// re-apply them against the new open ledger.
+    /// Uses the same fee and hash ordering as [`Self::peek`].
     pub fn drain_for_retry(&mut self) -> Vec<QueueEntry> {
         let mut entries: Vec<QueueEntry> = Vec::with_capacity(self.by_hash.len());
-        // Iterate fee-descending (BTreeMap key is Reverse<FeeLevel>)
-        for hash in self.by_fee.values() {
-            if let Some(entry) = self.by_hash.get(hash) {
-                entries.push(entry.clone());
+        for (_, hash) in &self.by_fee {
+            if let Some(entry) = self.by_hash.remove(hash) {
+                entries.push(entry);
             }
         }
         // Clear all internal structures
@@ -244,22 +243,13 @@ impl TxQueue {
     /// sequence number ascending.
     ///
     /// Groups are returned in fee-descending order based on the highest-fee
-    /// transaction in each group, ensuring high-value accounts are retried first.
+    /// transaction in each group, breaking ties by account.
     /// Within each account group, transactions are ordered by sequence so that
     /// they can be applied in the correct order against the new open ledger.
     pub fn drain_for_retry_ordered(&mut self) -> Vec<(String, Vec<QueueEntry>)> {
-        // Collect all entries
-        let all_entries: Vec<QueueEntry> = self.by_hash.values().cloned().collect();
-
-        // Clear internal structures
-        self.by_fee.clear();
-        self.by_hash.clear();
-        self.by_account.clear();
-        self.by_account_seq.clear();
-
         // Group by account
         let mut by_account: HashMap<String, Vec<QueueEntry>> = HashMap::new();
-        for entry in all_entries {
+        for entry in self.drain_for_retry() {
             by_account
                 .entry(entry.account.clone())
                 .or_default()
@@ -284,7 +274,7 @@ impl TxQueue {
                     .map(|e| e.fee_level)
                     .max()
                     .unwrap_or(FeeLevel::new(0, 1));
-            max_b.cmp(&max_a)
+            max_b.cmp(&max_a).then_with(|| a.0.cmp(&b.0))
         });
 
         groups
@@ -435,6 +425,95 @@ mod tests {
 
         // Queue must be empty afterwards
         assert!(q.is_empty());
+    }
+
+    #[test]
+    fn equal_fees_preserve_every_hash_in_both_retry_orders() {
+        let entries = [
+            make_entry_with_seq(3, 10, "alice", 1),
+            make_entry_with_seq(1, 10, "alice", 2),
+            make_entry(2, 10, "bob"),
+        ];
+        let mut q = TxQueue::new(3);
+        for order in [[0, 1, 2], [2, 1, 0]] {
+            for index in order {
+                q.submit(entries[index].clone()).unwrap();
+            }
+            assert_eq!(q.peek().unwrap().hash, entries[1].hash);
+            let drained = q.drain_for_retry();
+            let hashes: Vec<_> = drained.iter().map(|entry| entry.hash).collect();
+            assert_eq!(hashes, [entries[1].hash, entries[2].hash, entries[0].hash]);
+            assert!(q.peek().is_none());
+            assert!(q.account_txs("alice").is_empty());
+
+            for entry in drained {
+                q.submit(entry).unwrap();
+            }
+            let groups = q.drain_for_retry_ordered();
+            assert_eq!(groups.len(), 2);
+            assert_eq!(groups[0].0, "alice");
+            let alice: Vec<_> = groups[0].1.iter().map(|entry| entry.hash).collect();
+            assert_eq!(alice, [entries[0].hash, entries[1].hash]);
+            assert_eq!(groups[1].0, "bob");
+            assert_eq!(groups[1].1.len(), 1);
+            assert_eq!(groups[1].1[0].hash, entries[2].hash);
+            assert!(q.is_empty());
+            assert!(q.peek().is_none());
+            assert_eq!(q.accounts().count(), 0);
+            assert_eq!(q.metrics.total_replaced, 0);
+        }
+    }
+
+    #[test]
+    fn expiry_and_removal_leave_other_equal_fee_entries_accessible() {
+        let mut q = TxQueue::new(4);
+        let mut first = make_entry_with_seq(1, 10, "alice", 1);
+        first.last_ledger_sequence = Some(100);
+        q.submit(first).unwrap();
+        q.submit(make_entry_with_seq(2, 10, "alice", 2)).unwrap();
+        q.submit(make_entry(3, 10, "bob")).unwrap();
+        q.submit(make_entry(4, 10, "carol")).unwrap();
+        q.remove_expired(100);
+        assert_eq!(q.peek().unwrap().hash, Hash256::new([1; 32]));
+        q.remove_expired(101);
+        assert_eq!(q.metrics.total_expired, 1);
+        assert_eq!(q.account_txs("alice"), &[Hash256::new([2; 32])]);
+        assert_eq!(q.peek().unwrap().hash, Hash256::new([2; 32]));
+        q.remove_if(|hash| *hash == Hash256::new([4; 32]));
+        assert!(q.account_txs("carol").is_empty());
+        q.remove(&Hash256::new([2; 32])).unwrap();
+        assert!(q.account_txs("alice").is_empty());
+        assert_eq!(q.peek().unwrap().hash, Hash256::new([3; 32]));
+        let remaining = q.drain_for_retry();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].hash, Hash256::new([3; 32]));
+    }
+
+    #[test]
+    fn replacement_preserves_ties_at_old_and_new_fee_levels() {
+        let mut q = TxQueue::new(3);
+        q.submit(make_entry(1, 10, "bob")).unwrap();
+        q.submit(make_entry(2, 10, "alice")).unwrap();
+        q.submit(make_entry(3, 20, "carol")).unwrap();
+        q.submit(make_entry(4, 20, "alice")).unwrap();
+        assert_eq!(q.len(), 3);
+        assert_eq!(q.metrics.total_replaced, 1);
+        assert!(q.get(&Hash256::new([2; 32])).is_none());
+        assert_eq!(q.account_txs("alice"), &[Hash256::new([4; 32])]);
+        assert_eq!(q.peek().unwrap().hash, Hash256::new([3; 32]));
+        let hashes: Vec<_> = q
+            .drain_for_retry()
+            .into_iter()
+            .map(|entry| entry.hash)
+            .collect();
+        assert_eq!(
+            hashes,
+            [
+                Hash256::new([3; 32]),
+                Hash256::new([4; 32]),
+                Hash256::new([1; 32])
+            ]
+        );
     }
 
     // --- Fee replacement tests ---
