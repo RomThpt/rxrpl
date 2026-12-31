@@ -34,7 +34,7 @@ pub(crate) fn permission_value(entry: &Value) -> Result<u32, TransactionResult> 
 // Permissions.cpp and transactions.macro encode whole-transaction permissions
 // as type + 1. The original amendment excluded only explicitly forbidden
 // types. V1_1 requires a known, active transaction or a granular permission.
-fn delegable(value: u32, rules: &Rules) -> bool {
+pub(crate) fn delegable(value: u32, rules: &Rules) -> bool {
     if (65_537..=65_548).contains(&value) {
         return true;
     }
