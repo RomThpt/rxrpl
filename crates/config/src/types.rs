@@ -1,8 +1,10 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
-use rxrpl_amendment::AmendmentConfig;
+use rxrpl_amendment::{AmendmentConfig, Feature, FeatureRegistry};
 use serde::Deserialize;
+
+use crate::error::ConfigError;
 
 /// Top-level node configuration.
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -29,6 +31,41 @@ pub struct NodeConfig {
     pub amendments: AmendmentConfig,
     #[serde(default)]
     pub fee_vote: FeeVoteConfig,
+}
+
+impl NodeConfig {
+    /// Validate and resolve an explicit standalone genesis list in ledger ID order.
+    pub fn standalone_amendments<'a>(
+        &self,
+        registry: &'a FeatureRegistry,
+    ) -> Result<Option<Vec<&'a Feature>>, ConfigError> {
+        let Some(names) = &self.genesis.standalone_amendments else {
+            return Ok(None);
+        };
+        if self.reporting.enabled {
+            return Err(ConfigError::Invalid(
+                "genesis.standalone_amendments requires standalone mode".into(),
+            ));
+        }
+        if self.network.genesis_amendments_disabled {
+            return Err(ConfigError::Invalid(
+                "genesis.standalone_amendments conflicts with network.genesis_amendments_disabled"
+                    .into(),
+            ));
+        }
+        let mut features = Vec::with_capacity(names.len());
+        for name in names {
+            let feature = registry.get_by_name(name).ok_or_else(|| {
+                ConfigError::Invalid(format!(
+                    "genesis.standalone_amendments: unknown amendment '{name}'"
+                ))
+            })?;
+            features.push(feature);
+        }
+        features.sort_unstable_by_key(|feature| feature.id);
+        features.dedup_by_key(|feature| feature.id);
+        Ok(Some(features))
+    }
 }
 
 /// Fee / reserve voting targets advertised at flag ledgers.
@@ -418,4 +455,8 @@ pub struct GenesisConfig {
     /// Genesis ledger hash (for network identification).
     #[serde(default)]
     pub ledger_hash: Option<String>,
+    /// Complete list of amendment names to activate in a new standalone genesis.
+    /// Omit for the stock genesis, or use an empty list to activate none.
+    #[serde(default)]
+    pub standalone_amendments: Option<Vec<String>>,
 }

@@ -77,6 +77,23 @@ The runner synthesizes unsigned funding and trust operations. These can
 produce different ledger hashes and derived pseudo-account addresses.
 Investigate setup and dependencies before attributing a mismatch to a handler.
 
+## Standalone genesis
+
+For a fresh ledger, run `rxrpl --config local.toml run --mode standalone`
+with exact amendment names from `FeatureRegistry` in `local.toml`.
+
+```toml
+[genesis]
+standalone_amendments = ["Batch", "Credentials", "DID"]
+```
+
+The list replaces the stock 28 IDs. Omit the key to keep the default or use
+`[]` for no active IDs with the usual fee settings. IDs are sorted and
+deduplicated. Check the enabled IDs with the `feature` RPC. The separate
+`[amendments]` section controls voting. Unknown names (including `all`),
+network or reporting mode, and `network.genesis_amendments_disabled = true`
+are incompatible with an explicit list. This setting never edits saved ledgers.
+
 ## Protocol conventions
 
 - Treat the matching `rippled` implementation and ledger-era amendments as the

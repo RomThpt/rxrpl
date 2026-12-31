@@ -219,8 +219,18 @@ impl Node {
         Ok(Some(seed))
     }
 
+    fn reject_standalone_amendments(config: &NodeConfig) -> Result<(), NodeError> {
+        if config.genesis.standalone_amendments.is_some() {
+            return Err(NodeError::Config(
+                "genesis.standalone_amendments requires standalone mode".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Create a new node from configuration.
     pub fn new(config: NodeConfig) -> Result<Self, NodeError> {
+        Self::reject_standalone_amendments(&config)?;
         let validation_seed = Self::load_validation_seed(&config)?;
 
         // Initialize node store
@@ -275,6 +285,7 @@ impl Node {
             Self::genesis_with_funded_account_and_store(
                 "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
                 &node_store,
+                None,
             )?
         };
 
@@ -307,16 +318,25 @@ impl Node {
     /// Creates genesis ledger, funds the account, closes genesis,
     /// and opens ledger #2 ready for transactions.
     pub fn new_standalone(config: NodeConfig, genesis_address: &str) -> Result<Self, NodeError> {
+        let registry = FeatureRegistry::with_known_amendments();
+        let amendment_ids = config
+            .standalone_amendments(&registry)
+            .map_err(|e| NodeError::Config(e.to_string()))?
+            .map(|features| features.into_iter().map(|f| f.id).collect::<Vec<_>>());
         let validation_seed = Self::load_validation_seed(&config)?;
         let node_store = Self::create_node_store(&config)?;
 
-        let registry = FeatureRegistry::with_known_amendments();
         // Majority window in close-time SECONDS (rippled's two-week window).
         let mut amendment_table = AmendmentTable::new(&registry, 1_209_600); // 14 days in seconds
         config
             .amendments
             .apply(&registry, &mut amendment_table)
             .map_err(|e| NodeError::Config(format!("amendments: {e}")))?;
+        if let Some(ids) = &amendment_ids {
+            for id in ids {
+                amendment_table.enable(id);
+            }
+        }
 
         let mut tx_registry = TransactorRegistry::new();
         rxrpl_tx_engine::handlers::register_phase_a(&mut tx_registry);
@@ -337,13 +357,14 @@ impl Node {
         let tx_store: Arc<dyn TxStore> =
             Arc::new(SqliteStore::in_memory().map_err(|e| NodeError::Config(e.to_string()))?);
 
-        // Select the genesis layout to match the rippled peers we connect
-        // to: stock rippled (master AccountRoot + FeeSettings + Amendments)
-        // vs `genesis_amendments_disabled = true` (master AccountRoot only).
         let mut closed_genesis = if config.network.genesis_amendments_disabled {
             Self::genesis_with_master_account_only(genesis_address)?
         } else {
-            Self::genesis_with_funded_account_and_store(genesis_address, &node_store)?
+            Self::genesis_with_funded_account_and_store(
+                genesis_address,
+                &node_store,
+                amendment_ids.as_deref(),
+            )?
         };
 
         // Flush genesis to store and compact for memory efficiency
@@ -811,6 +832,8 @@ impl Node {
         sync_rpc_url: Option<&str>,
         starting_ledger: Option<crate::checkpoint::StartingLedger>,
     ) -> Result<(), NodeError> {
+        // A caller can also invoke this method on a standalone node.
+        Self::reject_standalone_amendments(&self.config)?;
         // 0. SECURITY: validate UNL/checkpoint guard BEFORE any port bind or
         // task spawn so a misconfiguration is reported deterministically
         // rather than racing `EADDRINUSE` (port collision in parallel tests).
@@ -3761,6 +3784,7 @@ impl Node {
     fn genesis_with_funded_account_and_store(
         genesis_address: &str,
         node_store: &Option<Arc<dyn NodeStore>>,
+        amendment_ids: Option<&[Hash256]>,
     ) -> Result<Ledger, NodeError> {
         // ALWAYS use store-less genesis: store-backed SHAMap produces a
         // different root_hash than store-less for identical content (likely
@@ -3806,7 +3830,7 @@ impl Node {
         // from rippled and mixed-validator consensus can't converge on any
         // round (every ProposeSet carries a different prev_ledger). Captured
         // empirically from a standalone rippled-2.6.2 (issue #76).
-        Self::insert_genesis_amendments(&mut genesis)?;
+        Self::insert_genesis_amendments(&mut genesis, amendment_ids)?;
 
         genesis.close(0, 0)?;
         Ok(genesis)
@@ -3847,7 +3871,7 @@ impl Node {
         Self::insert_genesis_fee_settings(&mut genesis)?;
 
         // Pre-activated amendments (rippled-2.6.2 compat)
-        Self::insert_genesis_amendments(&mut genesis)?;
+        Self::insert_genesis_amendments(&mut genesis, None)?;
 
         // Close genesis ledger
         genesis.close(0, 0)?;
@@ -3874,10 +3898,19 @@ impl Node {
         Ok(())
     }
 
-    fn insert_genesis_amendments(genesis: &mut Ledger) -> Result<(), NodeError> {
+    fn insert_genesis_amendments(
+        genesis: &mut Ledger,
+        ids: Option<&[Hash256]>,
+    ) -> Result<(), NodeError> {
+        let amendments = match ids {
+            Some(ids) => serde_json::json!(ids),
+            None => {
+                serde_json::json!(rxrpl_amendment::presets::rippled_2_6_2::GENESIS_AMENDMENTS_HEX)
+            }
+        };
         let amendments_value = serde_json::json!({
             "LedgerEntryType": "Amendments",
-            "Amendments": rxrpl_amendment::presets::rippled_2_6_2::GENESIS_AMENDMENTS_HEX,
+            "Amendments": amendments,
             "Flags": 0,
         });
         let amendments_key = keylet::amendments();

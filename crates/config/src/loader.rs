@@ -11,8 +11,7 @@ use crate::types::NodeConfig;
 /// Falls back to defaults for any missing fields.
 pub fn load_config(path: impl AsRef<Path>) -> Result<NodeConfig, ConfigError> {
     let content = std::fs::read_to_string(path)?;
-    let config: NodeConfig = toml::from_str(&content)?;
-    Ok(config)
+    load_config_str(&content)
 }
 
 /// Load node configuration and, if `validators.seed_file` is configured,
@@ -35,6 +34,10 @@ pub fn load_config_with_seed(
 /// Load configuration from a TOML string.
 pub fn load_config_str(toml_str: &str) -> Result<NodeConfig, ConfigError> {
     let config: NodeConfig = toml::from_str(toml_str)?;
+    if config.genesis.standalone_amendments.is_some() {
+        let _ = config
+            .standalone_amendments(&rxrpl_amendment::FeatureRegistry::with_known_amendments())?;
+    }
     Ok(config)
 }
 
@@ -48,6 +51,39 @@ mod tests {
         assert_eq!(config.server.bind.port(), 5005);
         assert_eq!(config.peer.port, 51235);
         assert_eq!(config.peer.max_peers, 21);
+    }
+
+    #[test]
+    fn standalone_amendments_distinguish_omitted_and_empty_lists() {
+        assert!(
+            load_config_str("")
+                .unwrap()
+                .genesis
+                .standalone_amendments
+                .is_none()
+        );
+        let config = load_config_str("[genesis]\nstandalone_amendments = []").unwrap();
+        assert_eq!(config.genesis.standalone_amendments, Some(vec![]));
+    }
+
+    #[test]
+    fn standalone_amendments_reject_unknown_names_and_conflicting_settings() {
+        for name in ["all", "did", "UnknownAmendment"] {
+            let toml = format!("[genesis]\nstandalone_amendments = [\"Batch\", \"{name}\"]");
+            assert!(
+                matches!(load_config_str(&toml), Err(ConfigError::Invalid(msg)) if msg.contains(name))
+            );
+        }
+        for conflict in [
+            "[reporting]\nenabled = true",
+            "[network]\ngenesis_amendments_disabled = true",
+        ] {
+            let toml = format!("[genesis]\nstandalone_amendments = []\n{conflict}");
+            assert!(matches!(
+                load_config_str(&toml),
+                Err(ConfigError::Invalid(_))
+            ));
+        }
     }
 
     #[test]
