@@ -506,7 +506,7 @@ fn create_destination_line(
 ) -> Result<(), TransactionResult> {
     let dst_key = keylet::account(dst);
     let mut account = entry(ctx.view, &dst_key)?.ok_or(TransactionResult::TecFailedProcessing)?;
-    let prior_balance = helpers::get_balance(&account).saturating_add(helpers::get_fee(ctx.tx));
+    let prior_balance = helpers::get_balance(&account).saturating_add(helpers::source_fee(ctx.tx));
     if prior_balance
         < ctx
             .fees

@@ -181,7 +181,7 @@ impl Transactor for CheckCreateTransactor {
         // remain consumed, but no Check or owner-directory entry is created.
         let owner_count = helpers::get_owner_count(&src_account);
         let prior_balance =
-            helpers::get_balance(&src_account).saturating_add(helpers::get_fee(ctx.tx));
+            helpers::get_balance(&src_account).saturating_add(helpers::source_fee(ctx.tx));
         if prior_balance < ctx.fees.account_reserve(owner_count + 1) {
             return Err(TransactionResult::TecInsufficientReserve);
         }

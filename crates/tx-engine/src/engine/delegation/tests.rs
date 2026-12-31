@@ -376,3 +376,74 @@ fn granular_account_changes_require_all_fields_without_other_flags() {
     tx["Flags"] = json!(0x0001_0000);
     assert!(!super::account_set(&tx, &both));
 }
+
+#[test]
+fn payment_reserve_uses_the_owners_actual_starting_balance() {
+    // The signed payment sends 100 XRP with a fee of 10 XRP. The grant
+    // consumes one owner reserve. A lower reserve distinguishes the eras.
+    for (rules, reserve, available, expected) in [
+        (modern(), 12_000_000, 11_999_999, Ter::TecUnfundedPayment),
+        (modern(), 12_000_000, 12_000_000, Ter::TesSuccess),
+        (legacy(), 12_000_000, 11_999_999, Ter::TecUnfundedPayment),
+        (legacy(), 12_000_000, 12_000_000, Ter::TesSuccess),
+        (legacy(), 3_000_000, 3_000_000, Ter::TecUnfundedPayment),
+        (modern(), 3_000_000, 3_000_000, Ter::TesSuccess),
+    ] {
+        let fees = FeeSettings {
+            reserve_base: reserve - 2_000_000,
+            ..FeeSettings::default()
+        };
+        let mut ledger = setup(Some(1), 100_000_000);
+        let before = 100_000_000u64 + available;
+        edit_account(&mut ledger, OWNER, |root| {
+            crate::helpers::set_balance(root, before)
+        });
+        let drops = ledger.header.drops;
+        let result = engine()
+            .apply(&payment(SIGNED), &mut ledger, &rules, &fees)
+            .unwrap();
+        assert_eq!(result, expected, "reserve {reserve}, available {available}");
+        let sent = if expected.is_success() {
+            100_000_000
+        } else {
+            0
+        };
+        assert_eq!(state(&ledger, OWNER), (before - sent, 6));
+        assert_eq!(state(&ledger, DELEGATE), (90_000_000, 4));
+        assert_eq!(state(&ledger, RECIPIENT), (100_000_000_000 + sent, 4));
+        ledger
+            .close(ledger.header.parent_close_time + 1, 0)
+            .unwrap();
+        assert_eq!(ledger.header.drops, drops - 10_000_000);
+    }
+}
+
+#[test]
+fn ticket_creation_cannot_count_a_delegate_fee_toward_owner_reserve() {
+    let fees = FeeSettings::default();
+    let mut r = TransactorRegistry::new();
+    handlers::register_phase_a(&mut r);
+    let engine = TxEngine::new_without_sig_check(r);
+    let tx = json!({"Account":OWNER,"Delegate":DELEGATE,"Fee":"10","TransactionType":"TicketCreate",
+        "Sequence":5,"TicketCount":1});
+    let key = keylet::ticket(&decode_account_id(OWNER).unwrap(), 6);
+    for (balance, expected) in [
+        (fees.account_reserve(2) - 1, Ter::TecInsufficientReserve),
+        (fees.account_reserve(2), Ter::TesSuccess),
+    ] {
+        let mut ledger = setup(Some(11), 100_000_000);
+        edit_account(&mut ledger, OWNER, |root| {
+            crate::helpers::set_balance(root, balance)
+        });
+        assert_eq!(
+            engine.apply(&tx, &mut ledger, &modern(), &fees).unwrap(),
+            expected
+        );
+        assert_eq!(state(&ledger, DELEGATE), (99_999_990, 4));
+        assert_eq!(
+            state(&ledger, OWNER),
+            (balance, if expected.is_success() { 7 } else { 6 })
+        );
+        assert_eq!(ledger.has_state(&key), expected.is_success());
+    }
+}

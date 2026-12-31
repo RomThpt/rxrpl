@@ -186,7 +186,7 @@ impl Transactor for DepositPreauthTransactor {
         {
             // The reserve check uses the starting balance, before the fee.
             let pre_fee_balance =
-                helpers::get_balance(&account).saturating_add(helpers::get_fee(ctx.tx));
+                helpers::get_balance(&account).saturating_add(helpers::source_fee(ctx.tx));
             if pre_fee_balance
                 < ctx
                     .fees

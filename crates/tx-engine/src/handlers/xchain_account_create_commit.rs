@@ -47,7 +47,7 @@ impl Transactor for XChainAccountCreateCommitTransactor {
         // Check sufficient balance for Amount + SignatureReward + Fee
         let amount = helpers::get_xrp_amount(ctx.tx).ok_or(TransactionResult::TemBadAmount)?;
         let sig_reward = helpers::get_u64_str_field(ctx.tx, "SignatureReward").unwrap_or(0);
-        let fee = helpers::get_fee(ctx.tx);
+        let fee = helpers::source_fee(ctx.tx);
         let balance = helpers::get_balance(&src_account);
         if balance < amount + sig_reward + fee {
             return Err(TransactionResult::TecUnfundedPayment);

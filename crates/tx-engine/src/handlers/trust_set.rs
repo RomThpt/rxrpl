@@ -509,7 +509,7 @@ impl Transactor for TrustSetTransactor {
                     let owner_count = helpers::get_owner_count(sender);
                     let reserve = ctx.fees.account_reserve(owner_count + 1);
                     let prior_balance =
-                        helpers::get_balance(sender).saturating_add(helpers::get_fee(ctx.tx));
+                        helpers::get_balance(sender).saturating_add(helpers::source_fee(ctx.tx));
                     if prior_balance < reserve {
                         return Err(TransactionResult::TecInsufReserveLine);
                     }
@@ -670,7 +670,7 @@ impl Transactor for TrustSetTransactor {
                 ctx.fees.account_reserve(owner_count + 1)
             };
             let prior_balance =
-                helpers::get_balance(&creator).saturating_add(helpers::get_fee(ctx.tx));
+                helpers::get_balance(&creator).saturating_add(helpers::source_fee(ctx.tx));
             if prior_balance < reserve_create {
                 return Err(TransactionResult::TecNoLineInsuf);
             }

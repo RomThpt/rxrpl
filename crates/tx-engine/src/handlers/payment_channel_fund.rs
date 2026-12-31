@@ -52,7 +52,7 @@ impl Transactor for PaymentChannelFundTransactor {
         // Check sufficient balance
         let (_, src_account) = helpers::read_account_by_address(ctx.view, account_str)?;
         let amount = helpers::get_xrp_amount(ctx.tx).ok_or(TransactionResult::TemBadAmount)?;
-        let fee = helpers::get_fee(ctx.tx);
+        let fee = helpers::source_fee(ctx.tx);
         let balance = helpers::get_balance(&src_account);
         if balance < amount + fee {
             return Err(TransactionResult::TecUnfundedPayment);
