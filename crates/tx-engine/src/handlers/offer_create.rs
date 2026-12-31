@@ -1543,12 +1543,10 @@ impl Transactor for OfferCreateTransactor {
             }
         }
 
-        // Flow returns the independently consumed input and output amounts. A
-        // resting remainder must nevertheless retain the offer's original
-        // quality: CreateOffer::flowCross first keeps the remaining output, then
-        // re-derives the input with mulRound. Subtracting both flow amounts
-        // independently drifts an offer after crossing price-improving liquidity
-        // (Testnet 20934193 / 9B345F1A).
+        // CreateOffer::flowCross keeps the unspent input for sells and the
+        // undelivered output for buys. Reprice the other side at the original
+        // quality even when the crossing improved the price (Testnet 20934193
+        // / 9B345F1A).
         let (remaining_pays, remaining_gets) = if ctx.rules.enabled(&feature_id("FlowCross")) {
             let pays_leg = Leg::parse(&taker_pays).ok_or(TransactionResult::TemBadOffer)?;
             let gets_leg = Leg::parse(&taker_gets).ok_or(TransactionResult::TemBadOffer)?;
@@ -12661,6 +12659,10 @@ enum RemainderSide {
     LegacyFlowSell,
 }
 
+#[cfg(test)]
+#[path = "offer_sell_remainder_tests.rs"]
+mod offer_sell_remainder_tests;
+
 /// Rescale the leftover at the original offer quality. Returns the
 /// transaction's `(TakerPays, TakerGets)`.
 fn remaining_offer(
@@ -12672,7 +12674,10 @@ fn remaining_offer(
     in_leg: &Leg,
     crossed: bool,
 ) -> (Value, Value) {
-    if remaining_out.is_zero() || remaining_in.is_zero() {
+    // At a better price a sell can meet its nominal output target while
+    // still having input to sell (Offer_test.cpp, testSellOffer).
+    let is_sell = !matches!(side, RemainderSide::Buy);
+    if taker_done(is_sell, remaining_out, remaining_in) {
         return (
             out_leg.with_amount(&IOUAmount::ZERO, 0),
             in_leg.with_amount(&IOUAmount::ZERO, 0),
@@ -12685,7 +12690,7 @@ fn remaining_offer(
         );
     }
     let rate = from_rate(orig_quality).unwrap_or(IOUAmount::ZERO);
-    if !matches!(side, RemainderSide::Buy) {
+    if is_sell {
         let gets = remaining_in.clone();
         let pays = rxrpl_amount::Amount::div_round(
             &leg_to_amount(remaining_in),
