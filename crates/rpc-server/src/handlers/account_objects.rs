@@ -26,7 +26,7 @@ fn map_type_alias(t: &str) -> &str {
         "hook" => "Hook",
         "hook_state" => "HookState",
         "hook_definition" => "HookDefinition",
-        "mptoken_issuance" => "MPTokenIssuance",
+        "mpt_issuance" | "mptoken_issuance" => "MPTokenIssuance",
         "mptoken" => "MPToken",
         "vault" => "Vault",
         "credential" => "Credential",
@@ -95,4 +95,67 @@ pub async fn account_objects(
     }
 
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rxrpl_codec::address::classic::encode_account_id;
+    use rxrpl_ledger::Ledger;
+    use rxrpl_primitives::AccountId;
+    use rxrpl_protocol::keylet;
+    use serde_json::json;
+    use tokio::sync::RwLock;
+
+    #[tokio::test]
+    async fn mpt_issuance_filters_a_mixed_directory_and_keeps_ledger_indexes() {
+        let owner = AccountId([1; 20]);
+        let address = encode_account_id(&owner);
+        let first = keylet::mptoken_issuance(&owner, 4);
+        let second = keylet::mptoken_issuance(&owner, 7);
+        let ticket = keylet::ticket(&owner, 6);
+        let root = keylet::owner_dir(&owner);
+        let mut ledger = Ledger::genesis();
+        for (key, value) in [
+            (
+                root,
+                json!({"LedgerEntryType":"DirectoryNode","Indexes":[first,ticket,second],"RootIndex":root,"Owner":address}),
+            ),
+            (
+                first,
+                json!({"LedgerEntryType":"MPTokenIssuance","Sequence":4,"Issuer":address}),
+            ),
+            (
+                ticket,
+                json!({"LedgerEntryType":"Ticket","TicketSequence":6,"Account":address}),
+            ),
+            (
+                second,
+                json!({"LedgerEntryType":"MPTokenIssuance","Sequence":7,"Issuer":address}),
+            ),
+        ] {
+            ledger
+                .put_state(key, serde_json::to_vec(&value).unwrap())
+                .unwrap();
+        }
+        let mut ctx = ServerContext::new(Default::default());
+        Arc::get_mut(&mut ctx).unwrap().ledger = Some(Arc::new(RwLock::new(ledger)));
+        for alias in ["mpt_issuance", "mptoken_issuance", "MPTokenIssuance"] {
+            let params = json!({"account":address,"type":alias,"limit":2});
+            let page = account_objects(params.clone(), &ctx).await.unwrap();
+            let entries = page["account_objects"].as_array().unwrap();
+            assert_eq!(entries.len(), 1, "{alias}");
+            assert_eq!(entries[0]["index"], first.to_string());
+            assert_eq!(entries[0]["Sequence"], 4);
+            let mut next = params;
+            next["marker"] = page["marker"].clone();
+            assert!(next["marker"].is_string());
+            let page = account_objects(next, &ctx).await.unwrap();
+            let entries = page["account_objects"].as_array().unwrap();
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0]["index"], second.to_string());
+            assert_eq!(entries[0]["Sequence"], 7);
+            assert!(page.get("marker").is_none());
+        }
+    }
 }
