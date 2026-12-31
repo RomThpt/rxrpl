@@ -1,6 +1,7 @@
 use rxrpl_amendment::feature_id;
 use rxrpl_codec::address::classic::decode_account_id;
 use rxrpl_primitives::Hash256;
+use rxrpl_protocol::flags::account_root::LSF_DISALLOW_XRP;
 use rxrpl_protocol::{TransactionResult, keylet};
 use serde_json::Value;
 
@@ -185,12 +186,15 @@ impl Transactor for PaymentChannelClaimTransactor {
             let dst_id = decode_account_id(&ch_dst_str)
                 .map_err(|_| TransactionResult::TemInvalidAccountId)?;
             let dst_key = keylet::account(&dst_id);
-            let dst_bytes = ctx
-                .view
-                .read(&dst_key)
-                .ok_or(TransactionResult::TerNoAccount)?;
+            let dst_bytes = ctx.view.read(&dst_key).ok_or(TransactionResult::TecNoDst)?;
             let mut dst_account: serde_json::Value =
                 serde_json::from_slice(&dst_bytes).map_err(|_| TransactionResult::TefInternal)?;
+            if !ctx.rules.enabled(&feature_id("DepositAuth"))
+                && account_str == ch_src_str
+                && helpers::get_flags(&dst_account) & LSF_DISALLOW_XRP != 0
+            {
+                return Err(TransactionResult::TecNoTarget);
+            }
             let dst_balance = helpers::get_balance(&dst_account);
             helpers::set_balance(&mut dst_account, dst_balance + claim_amount);
             let dst_data =
@@ -263,13 +267,19 @@ mod tests {
 
     impl Channel {
         fn new() -> Self {
+            Self::with_source_balance(START)
+        }
+
+        fn with_source_balance(source_balance: u64) -> Self {
             let mut registry = crate::TransactorRegistry::new();
+            crate::handlers::register_phase_a(&mut registry);
             crate::handlers::register_phase_b(&mut registry);
             let mut ledger = Ledger::genesis();
-            for address in [SRC, DST, THIRD] {
+            ledger.header.sequence = 300; // Both accounts are old enough for AccountDelete.
+            for (address, balance) in [(SRC, source_balance), (DST, START), (THIRD, START)] {
                 let root = json!({
                     "LedgerEntryType":"AccountRoot", "Account":address,
-                    "Balance":START.to_string(), "Sequence":1, "Flags":0, "OwnerCount":0,
+                    "Balance":balance.to_string(), "Sequence":1, "Flags":0, "OwnerCount":0,
                 });
                 ledger
                     .put_state(
@@ -283,6 +293,7 @@ mod tests {
                 engine: crate::TxEngine::new_without_sig_check(registry),
                 rules: Rules::from_enabled(
                     [
+                        "DeletableAccounts",
                         "fixPayChanCancelAfter",
                         "fixPayChanRecipientOwnerDir",
                         "SortedDirectories",
@@ -309,8 +320,15 @@ mod tests {
             self.ledger.header.parent_close_time = time;
             tx["Account"] = json!(account);
             tx["Sequence"] = self.root(account)["Sequence"].clone();
-            tx["Fee"] = json!("10");
-            if tx["TransactionType"] != "PaymentChannelCreate" {
+            tx["Fee"] = if tx["TransactionType"] == "AccountDelete" {
+                json!(FeeSettings::default().reserve_increment.to_string())
+            } else {
+                json!("10")
+            };
+            if matches!(
+                tx["TransactionType"].as_str(),
+                Some("PaymentChannelClaim" | "PaymentChannelFund")
+            ) {
                 tx["Channel"] = json!(self.key);
             }
             self.engine
@@ -318,12 +336,32 @@ mod tests {
                 .unwrap()
         }
 
-        fn create(&mut self, time: u32, delay: u32, cancel: u32) -> TransactionResult {
-            self.submit(time, SRC, json!({
+        fn create_tx(delay: u32, cancel: u32) -> Value {
+            json!({
                 "TransactionType":"PaymentChannelCreate", "Destination":DST, "Amount":"10000000",
                 "SettleDelay":delay, "CancelAfter":cancel,
                 "PublicKey":"0330E7FC9D56BB25D6893BA3F317AE5BCF33B3291BD63DB32654A313222F7FD020",
-            }))
+            })
+        }
+
+        fn create(&mut self, time: u32, delay: u32, cancel: u32) -> TransactionResult {
+            self.submit(time, SRC, Self::create_tx(delay, cancel))
+        }
+
+        fn delete(&mut self, account: &str) -> TransactionResult {
+            self.submit(
+                1,
+                account,
+                json!({"TransactionType":"AccountDelete","Destination":THIRD}),
+            )
+        }
+
+        fn payout(&mut self, time: u32) -> TransactionResult {
+            self.submit(
+                time,
+                SRC,
+                json!({"TransactionType":"PaymentChannelClaim","Balance":"4000000"}),
+            )
         }
 
         fn claim(&mut self, time: u32, account: &str, flags: u32) -> TransactionResult {
@@ -355,6 +393,212 @@ mod tests {
                 let view = LedgerView::new(&self.ledger);
                 assert!(crate::owner_dir::collect_owner_dir_entries(&view, &id).is_empty());
             }
+        }
+    }
+
+    #[test]
+    fn create_checks_new_reserve_and_funds_before_destination() {
+        use TransactionResult::*;
+        for (start, expected) in [
+            (11_999_999, TecInsufficientReserve),
+            (21_999_999, TecUnfunded),
+            (22_000_000, TecNoDst),
+        ] {
+            let mut ch = Channel::with_source_balance(start);
+            assert_eq!(ch.delete(DST), TesSuccess);
+            assert_eq!(ch.create(2, 100, 200), expected);
+            assert_eq!(helpers::get_balance(&ch.root(SRC)), start - 10);
+            assert_eq!(helpers::get_owner_count(&ch.root(SRC)), 0);
+            assert!(!ch.ledger.has_state(&ch.key));
+            assert!(
+                !ch.ledger
+                    .has_state(&keylet::owner_dir(&decode_account_id(SRC).unwrap()))
+            );
+        }
+
+        let mut ch = Channel::new();
+        let mut tx = Channel::create_tx(100, 200);
+        tx["Destination"] = json!(SRC);
+        assert_eq!(ch.submit(0, SRC, tx), TemDstIsSrc);
+        ch.assert_closed(START, START);
+    }
+
+    #[test]
+    fn create_uses_pre_fee_balance_but_fund_uses_post_fee_balance_and_existing_slot() {
+        use TransactionResult::*;
+        for (start, expected) in [
+            (22_000_000, TecInsufficientReserve),
+            (23_000_019, TecUnfunded),
+            (23_000_020, TesSuccess),
+        ] {
+            let mut ch = Channel::with_source_balance(start);
+            assert_eq!(ch.create(0, 100, 200), TesSuccess);
+            let before = ch.read(&ch.key);
+            assert_eq!(ch.fund(1, 150), expected);
+            assert_eq!(helpers::get_owner_count(&ch.root(SRC)), 1);
+            if expected == TesSuccess {
+                assert_eq!(ch.read(&ch.key)["Amount"], "11000000");
+                assert_eq!(ch.read(&ch.key)["Expiration"], 150);
+                assert_eq!(helpers::get_balance(&ch.root(SRC)), 12_000_000);
+            } else {
+                assert_eq!(ch.read(&ch.key), before);
+                assert_eq!(helpers::get_balance(&ch.root(SRC)), start - 10_000_000 - 20);
+            }
+        }
+    }
+
+    #[test]
+    fn disallow_xrp_affects_create_and_source_payout_only_before_deposit_auth() {
+        use TransactionResult::*;
+        for (rules, expected) in [
+            (Rules::new(), TecNoTarget),
+            (Rules::from_enabled([feature_id("DepositAuth")]), TesSuccess),
+        ] {
+            let disallow = json!({"TransactionType":"AccountSet","SetFlag":3});
+            let mut ch = Channel::new();
+            ch.rules = rules.clone();
+            assert_eq!(ch.submit(0, DST, disallow.clone()), TesSuccess);
+            assert_eq!(ch.create(1, 100, 200), expected);
+            if expected == TecNoTarget {
+                ch.assert_closed(START - 10, START - 10);
+            } else {
+                assert_eq!(ch.read(&ch.key)["Balance"], "0");
+            }
+
+            let mut ch = Channel::new();
+            ch.rules = rules;
+            assert_eq!(ch.create(0, 100, 200), TesSuccess);
+            let before = ch.read(&ch.key);
+            assert_eq!(ch.submit(1, DST, disallow), TesSuccess);
+            assert_eq!(ch.payout(2), expected);
+            if expected == TecNoTarget {
+                assert_eq!(ch.read(&ch.key), before);
+                assert_eq!(helpers::get_balance(&ch.root(DST)), START - 10);
+            } else {
+                assert_eq!(ch.read(&ch.key)["Balance"], "4000000");
+                assert_eq!(helpers::get_balance(&ch.root(DST)), START + 4_000_000 - 10);
+            }
+        }
+    }
+
+    #[test]
+    fn incoming_channel_flag_precedes_destination_tag_only_when_enabled() {
+        use TransactionResult::*;
+        let mut ch = Channel::new();
+        ch.rules = Rules::from_enabled([feature_id("DisallowIncoming")]);
+        for flag in [1, 14] {
+            assert_eq!(
+                ch.submit(
+                    0,
+                    DST,
+                    json!({"TransactionType":"AccountSet","SetFlag":flag})
+                ),
+                TesSuccess
+            );
+        }
+        assert_eq!(ch.create(1, 100, 200), TecNoPermission);
+        ch.rules = Rules::new();
+        assert_eq!(ch.create(2, 100, 200), TecDstTagNeeded);
+        ch.assert_closed(START - 20, START - 20);
+        let mut tagged = Channel::create_tx(100, 200);
+        tagged["DestinationTag"] = json!(0);
+        assert_eq!(ch.submit(3, SRC, tagged), TesSuccess);
+        let key = keylet::pay_channel(
+            &decode_account_id(SRC).unwrap(),
+            &decode_account_id(DST).unwrap(),
+            3,
+        );
+        assert_eq!(ch.read(&key)["DestinationTag"], 0);
+    }
+
+    #[test]
+    fn pseudo_account_cannot_receive_a_channel() {
+        let mut ch = Channel::new();
+        let mut root = ch.root(DST);
+        root["AMMID"] = json!("04".repeat(32));
+        ch.ledger
+            .put_state(
+                keylet::account(&decode_account_id(DST).unwrap()),
+                rxrpl_codec::binary::encode(&root).unwrap(),
+            )
+            .unwrap();
+        assert_eq!(ch.create(0, 100, 200), TransactionResult::TecNoPermission);
+        ch.assert_closed(START - 10, START);
+    }
+
+    #[test]
+    fn recipient_directory_blocks_deletion_without_charging_recipient_reserve() {
+        use TransactionResult::*;
+        let mut ch = Channel::new();
+        assert_eq!(ch.create(0, 100, 200), TesSuccess);
+        for (address, count) in [(SRC, 1), (DST, 0)] {
+            let id = decode_account_id(address).unwrap();
+            assert_eq!(helpers::get_owner_count(&ch.root(address)), count);
+            let entries =
+                crate::owner_dir::collect_owner_dir_entries(&LedgerView::new(&ch.ledger), &id);
+            assert_eq!(entries, [hex::encode_upper(ch.key.as_bytes())]);
+            assert_eq!(ch.delete(address), TecHasObligations);
+        }
+        assert_eq!(ch.payout(2), TesSuccess);
+        assert_eq!(ch.fund(3, 150), TesSuccess);
+        assert_eq!(ch.claim(4, DST, TF_CLOSE), TesSuccess);
+        let after_delete_fee = START - FeeSettings::default().reserve_increment;
+        ch.assert_closed(
+            after_delete_fee - 4_000_000 - 30,
+            after_delete_fee + 4_000_000 - 10,
+        );
+    }
+
+    #[test]
+    fn legacy_channel_survives_recipient_deletion_and_can_close_or_resume() {
+        use TransactionResult::*;
+        let dst = decode_account_id(DST).unwrap();
+        for recreate in [false, true] {
+            let mut ch = Channel::new();
+            ch.rules = Rules::from_enabled([feature_id("DeletableAccounts")]);
+            assert_eq!(ch.create(0, 100, 200), TesSuccess);
+            let before = ch.read(&ch.key);
+            assert!(before.get("DestinationNode").is_none());
+            assert!(!ch.ledger.has_state(&keylet::owner_dir(&dst)));
+            assert_eq!(ch.delete(SRC), TecHasObligations);
+            let after_delete_fee = START - FeeSettings::default().reserve_increment;
+            assert_eq!(ch.delete(DST), TesSuccess);
+            assert!(!ch.ledger.has_state(&keylet::account(&dst)));
+            assert_eq!(ch.payout(2), TecNoDst);
+            assert_eq!(ch.fund(3, 150), TecNoDst);
+            assert_eq!(ch.read(&ch.key), before);
+            assert_eq!(
+                helpers::get_balance(&ch.root(SRC)),
+                after_delete_fee - 10_000_000 - 30
+            );
+
+            if recreate {
+                assert_eq!(
+                    ch.submit(
+                        4,
+                        SRC,
+                        json!({
+                            "TransactionType":"Payment","Destination":DST,"Amount":"20000000"
+                        })
+                    ),
+                    TesSuccess
+                );
+                assert_eq!(ch.payout(5), TesSuccess);
+                assert_eq!(ch.fund(6, 150), TesSuccess);
+                assert_eq!(ch.read(&ch.key)["Balance"], "4000000");
+                assert_eq!(ch.read(&ch.key)["Amount"], "11000000");
+                assert_eq!(ch.claim(7, DST, TF_CLOSE), TesSuccess);
+                ch.assert_closed(after_delete_fee - 24_000_000 - 60, 24_000_000 - 10);
+            } else {
+                assert_eq!(ch.claim(4, SRC, TF_CLOSE), TesSuccess);
+                assert_eq!(ch.read(&ch.key)["Expiration"], 104);
+                assert_eq!(ch.claim(104, SRC, TF_CLOSE), TesSuccess);
+                assert!(!ch.ledger.has_state(&ch.key));
+                assert!(!ch.ledger.has_state(&keylet::account(&dst)));
+                assert_eq!(helpers::get_owner_count(&ch.root(SRC)), 0);
+                assert_eq!(helpers::get_balance(&ch.root(SRC)), after_delete_fee - 50);
+            }
+            assert!(!ch.ledger.has_state(&keylet::owner_dir(&dst)));
         }
     }
 
