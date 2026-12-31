@@ -88,6 +88,14 @@ Compare `files_using_restored_scopes` and per-file `restored_scopes` with
 the default report. Keep both reports. Missing operations, invalid blobs
 and failed prerequisites still fail the gate.
 
+For a separate comparison, add `--jtx-presets` after the other switches.
+The corpus specifies activation on the next close. In xrpld 2.6.2, JTx
+`Env::enableFeature` changes the same preset set that `Rules::Impl`
+reads by reference, so a transaction before close can see the change.
+This option reports `live_presets` on affected files, including inherited
+steps, and `files_using_live_presets` in the summary. Keep the default
+and restored-scope results separate from this additional run.
+
 The runner synthesizes unsigned funding and trust operations. These can
 produce different ledger hashes and derived pseudo-account addresses.
 Investigate setup and dependencies before attributing a mismatch to a handler.

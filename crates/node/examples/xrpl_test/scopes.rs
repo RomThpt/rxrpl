@@ -40,7 +40,12 @@ impl Scope {
 }
 
 #[derive(Default, Deserialize)]
-pub(super) struct Scopes(BTreeMap<String, Scope>);
+#[serde(transparent)]
+pub(super) struct Scopes {
+    entries: BTreeMap<String, Scope>,
+    #[serde(skip)]
+    pub live_presets: bool,
+}
 
 impl Scopes {
     pub fn recorded() -> Self {
@@ -48,7 +53,7 @@ impl Scopes {
     }
 
     pub fn lookup(&self, path: &Path, bytes: &[u8]) -> Result<Option<&Scope>, Failure> {
-        if self.0.is_empty() {
+        if self.entries.is_empty() {
             return Ok(None);
         }
         let Some(suite) = path.parent().and_then(Path::file_name) else {
@@ -58,7 +63,7 @@ impl Scopes {
             return Ok(None);
         };
         let key = format!("{}/{}", suite.to_string_lossy(), name.to_string_lossy());
-        let Some(scope) = self.0.get(&key) else {
+        let Some(scope) = self.entries.get(&key) else {
             return Ok(None);
         };
         if scope.sha256 != hex::encode(rxrpl_crypto::sha256(bytes)) {
