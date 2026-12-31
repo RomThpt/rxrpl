@@ -11,6 +11,10 @@ mod offer_479_tests;
 mod offer_483_tests;
 
 #[cfg(test)]
+#[path = "offer_owner_auth_tests.rs"]
+mod offer_owner_auth_tests;
+
+#[cfg(test)]
 #[path = "offer_496_tests.rs"]
 mod offer_496_tests;
 
@@ -836,7 +840,7 @@ fn peek_funded_offer_skip(
                 continue;
             };
             let funds = owner_funds_leg(ctx, &owner, &gets);
-            if funds.is_zero() {
+            if funds.is_zero() || offer_owner_missing_auth(ctx, &owner, budget_in) {
                 continue;
             }
             page_hit = true;
@@ -1185,6 +1189,33 @@ fn offer_trust_line(view: &dyn ReadView, holder: &AccountId, asset: &Leg) -> Opt
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
 }
 
+fn issuer_auth_flag(issuer: &AccountId, holder: &AccountId) -> u32 {
+    if issuer < holder {
+        LSF_LOW_AUTH
+    } else {
+        LSF_HIGH_AUTH
+    }
+}
+
+/// BookStep checks the maker's right to receive TakerPays in the cancel view.
+/// The issuer can require authorization after the offer was placed.
+fn offer_owner_missing_auth(ctx: &ApplyContext<'_>, owner: &AccountId, input: &Leg) -> bool {
+    if input.is_xrp || input.issuer == *owner {
+        return false;
+    }
+    let flags = |key: &Hash256| {
+        ctx.view
+            .read_parent(key)
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+            .map_or(0, |entry| helpers::get_flags(&entry))
+    };
+    if flags(&keylet::account(&input.issuer)) & LSF_REQUIRE_AUTH == 0 {
+        return false;
+    }
+    let line = keylet::trust_line(owner, &input.issuer, &input.currency);
+    flags(&line) & issuer_auth_flag(&input.issuer, owner) == 0
+}
+
 fn check_accept_asset(
     ctx: &PreclaimContext<'_>,
     holder: &AccountId,
@@ -1218,12 +1249,7 @@ fn check_accept_asset(
         };
     };
     let flags = helpers::get_flags(&line);
-    let issuer_auth = if asset.issuer < *holder {
-        LSF_LOW_AUTH
-    } else {
-        LSF_HIGH_AUTH
-    };
-    if require_auth && flags & issuer_auth == 0 {
+    if require_auth && flags & issuer_auth_flag(&asset.issuer, holder) == 0 {
         return Err(if tap_retry {
             TransactionResult::TerNoAuth
         } else {
@@ -2760,6 +2786,7 @@ fn cross_offers(
                 || offer_in.is_zero()
                 || offer_out.is_zero()
                 || is_deep_frozen(ctx, &owner, &offer_in)
+                || offer_owner_missing_auth(ctx, &owner, &offer_in)
             {
                 reap_walk_offer(ctx, &owner, taker, taker_acct, &offer_key, &dir_key)?;
                 ctx.view.record_permanent_offer_removal(offer_key);
@@ -3641,7 +3668,8 @@ fn advance_past_unfunded_quality(
         let invalid = (!matches!(mode, QualityAdvanceMode::Speculative) && expired)
             || offer_in.is_zero()
             || offer_out.is_zero()
-            || is_deep_frozen(ctx, &owner, &offer_in);
+            || is_deep_frozen(ctx, &owner, &offer_in)
+            || offer_owner_missing_auth(ctx, &owner, &offer_in);
         let funds = owner_funds_leg(ctx, &owner, &offer_out);
         let unfunded = funds.is_zero()
             || should_reap_tiny_increased_quality(&owner, &offer_in, &offer_out, &funds, quality);
@@ -4824,6 +4852,7 @@ fn cross_book_hop_with_reaps(
                 return false;
             };
             !owner_funds_leg(ctx, &owner, &offer_out).is_zero()
+                && !offer_owner_missing_auth(ctx, &owner, budget_in)
         });
         // Interleave the AMM at this quality band BEFORE crossing the resting
         // CLOB offers, mirroring cross_offers' try_amm_step (rippled BookStep
@@ -4960,6 +4989,13 @@ fn cross_book_hop_with_reaps(
                 reap_walk_offer(ctx, &owner, taker, taker_acct, &offer_key, &dir_key)?;
                 if let (Some(reason), Some(reaps)) = (reason, permanent_reaps.as_mut()) {
                     reaps.push((owner, offer_key, dir_key, reason));
+                }
+                continue;
+            }
+            if offer_owner_missing_auth(ctx, &owner, &offer_in) {
+                reap_walk_offer(ctx, &owner, taker, taker_acct, &offer_key, &dir_key)?;
+                if let Some(reaps) = permanent_reaps.as_mut() {
+                    reaps.push((owner, offer_key, dir_key, PermanentOfferReason::Verified));
                 }
                 continue;
             }
@@ -8540,7 +8576,8 @@ fn funded_book_tip(
             {
                 continue;
             }
-            if expired || unfunded || tiny_increased_quality {
+            let missing_auth = offer_owner_missing_auth(ctx, &owner, &offer_in);
+            if expired || unfunded || tiny_increased_quality || missing_auth {
                 let cp = ctx.view.checkpoint();
                 if reap_offer(ctx, &owner, &offer_key, &dir_key).is_err() {
                     ctx.view.rollback(cp);
@@ -8551,10 +8588,17 @@ fn funded_book_tip(
                 {
                     helpers::adjust_owner_count(account, -1);
                 }
-                if (expired || owner_funds_match_parent(ctx, &owner, &offer_out, &owner_funds))
+                if (expired
+                    || missing_auth
+                    || owner_funds_match_parent(ctx, &owner, &offer_out, &owner_funds))
                     && let Some(reaps) = reaps.as_deref_mut()
                 {
-                    reaps.push((owner, offer_key, dir_key, PermanentOfferReason::Invalid));
+                    let reason = if missing_auth {
+                        PermanentOfferReason::Verified
+                    } else {
+                        PermanentOfferReason::Invalid
+                    };
+                    reaps.push((owner, offer_key, dir_key, reason));
                     ctx.view.record_permanent_offer_removal(offer_key);
                 }
                 continue;
