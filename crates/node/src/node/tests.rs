@@ -181,6 +181,119 @@ fn new_standalone_creates_open_ledger() {
 }
 
 #[test]
+fn standalone_amendments_require_compatible_genesis_and_mode() {
+    let address = "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh";
+    let mut config = NodeConfig::default();
+    config.genesis.standalone_amendments = Some(vec![]);
+    assert!(
+        matches!(Node::new(config.clone()), Err(NodeError::Config(msg)) if msg.contains("requires standalone mode"))
+    );
+
+    config.network.genesis_amendments_disabled = true;
+    assert!(
+        matches!(Node::new_standalone(config.clone(), address), Err(NodeError::Config(msg)) if msg.contains("genesis_amendments_disabled"))
+    );
+
+    config.network.genesis_amendments_disabled = false;
+    config.genesis.standalone_amendments = Some(vec!["all".into()]);
+    assert!(
+        matches!(Node::new_standalone(config, address), Err(NodeError::Config(msg)) if msg.contains("unknown amendment 'all'"))
+    );
+}
+
+#[test]
+fn standalone_amendments_empty_list_preserves_fees_but_replaces_stock_ids() {
+    let address = "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh";
+    let mut config = NodeConfig::default();
+    let stock = Node::new_standalone(config.clone(), address).unwrap();
+    let genesis = Node::genesis_with_funded_account(address).unwrap();
+    assert_eq!(
+        stock.closed_ledgers.blocking_read()[0].header.hash,
+        genesis.header.hash
+    );
+    assert_eq!(
+        rxrpl_tx_engine::rules_for_ledger(&stock.ledger.blocking_read()).count(),
+        28
+    );
+
+    config.genesis.standalone_amendments = Some(vec![]);
+    let node = Node::new_standalone(config, address).unwrap();
+    let open = node.ledger.blocking_read();
+    assert!(open.has_state(&keylet::amendments()));
+    assert_eq!(
+        open.get_state(&keylet::fee_settings()),
+        genesis.get_state(&keylet::fee_settings())
+    );
+    assert_eq!(rxrpl_tx_engine::rules_for_ledger(&open).count(), 0);
+}
+
+#[tokio::test]
+async fn standalone_amendments_set_genesis_feature_rpc_and_transaction_rules() {
+    use rxrpl_amendment::feature_id;
+    use serde_json::json;
+
+    let address = "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh";
+    let config = rxrpl_config::loader::load_config_str(
+        r#"
+        [genesis]
+        standalone_amendments = ["DID", "Batch", "DID"]
+    "#,
+    )
+    .unwrap();
+    let node = Node::new_standalone(config, address).unwrap();
+    let mut ids = [feature_id("DID"), feature_id("Batch")];
+    ids.sort_unstable();
+    assert!(
+        node.amendment_table
+            .read()
+            .await
+            .is_enabled(&feature_id("Batch"))
+    );
+    {
+        let closed = node.closed_ledgers.read().await;
+        let raw = closed[0].get_state(&keylet::amendments()).unwrap();
+        let entry = rxrpl_ledger::sle_codec::decode_state(raw).unwrap();
+        assert_eq!(entry["Amendments"], json!(ids));
+    }
+
+    let ctx = ServerContext::with_node_state(
+        node.config.server.clone(),
+        Arc::clone(&node.ledger),
+        Arc::clone(&node.closed_ledgers),
+        Arc::clone(&node.tx_engine),
+        Arc::clone(&node.fees),
+        None,
+        None,
+        None,
+    );
+    let response = rxrpl_rpc_server::handlers::feature(json!({}), &ctx)
+        .await
+        .unwrap();
+    let features = response["features"].as_object().unwrap();
+    assert_eq!(features.len(), ids.len());
+    for id in ids {
+        assert_eq!(features.get(&id.to_string()).unwrap()["enabled"], true);
+    }
+
+    let tx = json!({
+        "TransactionType": "DIDSet", "Account": address, "URI": "4142",
+        "Fee": "12", "Sequence": 1,
+    });
+    let stock = Node::new_standalone(NodeConfig::default(), address).unwrap();
+    {
+        let mut ledger = stock.ledger.write().await;
+        let result =
+            Node::apply_transaction(&mut ledger, &stock.tx_engine, &tx, &stock.fees).unwrap();
+        assert_eq!(result, TransactionResult::TemDisabled);
+    }
+
+    let mut ledger = node.ledger.write().await;
+    let result = Node::apply_transaction(&mut ledger, &node.tx_engine, &tx, &node.fees).unwrap();
+    assert_eq!(result, TransactionResult::TesSuccess);
+    assert!(ledger.has_state(&keylet::did(&decode_account_id(address).unwrap())));
+}
+
+#[test]
 fn networked_genesis_stock_layout_has_fee_and_amendments() {
     let config = NodeConfig::default();
     assert!(!config.network.genesis_amendments_disabled);
