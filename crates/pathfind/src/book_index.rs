@@ -47,14 +47,18 @@ impl BookIndex {
                 None => continue,
             };
 
-            books
-                .entry(pays_issue.clone())
-                .or_default()
-                .insert(gets_issue.clone());
-            books.entry(gets_issue).or_default().insert(pays_issue);
+            // Pathfinder::addLink follows getBooksByTakerPays. The maker
+            // supplies TakerGets, so the reverse route needs its own offer.
+            books.entry(pays_issue).or_default().insert(gets_issue);
         }
 
         Self { books }
+    }
+
+    pub(crate) fn has_book(&self, input: &Issue, output: &Issue) -> bool {
+        self.books
+            .get(input)
+            .is_some_and(|targets| targets.contains(output))
     }
 
     /// Get all issues that can be obtained by selling `issue`.

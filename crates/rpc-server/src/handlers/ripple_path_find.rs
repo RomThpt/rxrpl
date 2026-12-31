@@ -10,6 +10,9 @@ use crate::context::ServerContext;
 use crate::error::RpcServerError;
 use crate::handlers::common::resolve_ledger;
 
+#[cfg(test)]
+mod tests;
+
 pub async fn ripple_path_find(
     params: Value,
     ctx: &Arc<ServerContext>,
