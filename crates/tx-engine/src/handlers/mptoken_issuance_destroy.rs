@@ -1,3 +1,4 @@
+use rxrpl_amendment::feature_id;
 use rxrpl_codec::address::classic::decode_account_id;
 use rxrpl_primitives::Hash256;
 use rxrpl_protocol::{TransactionResult, keylet};
@@ -8,6 +9,8 @@ use crate::transactor::{ApplyContext, PreclaimContext, PreflightContext, Transac
 
 pub struct MPTokenIssuanceDestroyTransactor;
 
+const TF_UNIVERSAL: u32 = 0xc000_0000;
+
 /// Resolve the MPTokenIssuance SLE key from the tx's 192-bit MPTokenIssuanceID.
 fn parse_issuance_id(tx: &Value) -> Result<Hash256, TransactionResult> {
     super::mptoken_authorize::parse_issuance_id(tx).map(|(key, _)| key)
@@ -15,10 +18,13 @@ fn parse_issuance_id(tx: &Value) -> Result<Hash256, TransactionResult> {
 
 impl Transactor for MPTokenIssuanceDestroyTransactor {
     fn preflight(&self, ctx: &PreflightContext<'_>) -> Result<(), TransactionResult> {
-        if helpers::get_str_field(ctx.tx, "MPTokenIssuanceID").is_none() {
-            return Err(TransactionResult::TemMalformed);
+        if !ctx.rules.enabled(&feature_id("MPTokensV1")) {
+            return Err(TransactionResult::TemDisabled);
         }
-        Ok(())
+        if helpers::get_flags(ctx.tx) & !TF_UNIVERSAL != 0 {
+            return Err(TransactionResult::TemInvalidFlag);
+        }
+        parse_issuance_id(ctx.tx).map(|_| ())
     }
 
     fn preclaim(&self, ctx: &PreclaimContext<'_>) -> Result<(), TransactionResult> {
@@ -165,6 +171,80 @@ mod tests {
     }
 
     #[test]
+    fn signed_destroy_checks_activation_and_flags_before_ledger_lookup() {
+        // xrpl-test 2acf16e6, app/MPToken/Destroy_Validate and Destroy_Enabled.
+        let disabled = concat!(
+            "1200372200000000240000000468400000000000000A73210388935426E0D08083314842EDFB",
+            "B2D517BD47699F9A4527318A8E10468C97C05274473045022100F80362EE7FEEE36D4870B377",
+            "D5D3DEA19031F16A863FB8640B20F765FED60723022032EEA5E19373EC203E85E4DE9D7BC9C6",
+            "1AFDCE3459A6CA0A63FEC132F821A5748114AE123A8556F3CF91154711376AFB0F894F832B3D",
+            "011500000004AE123A8556F3CF91154711376AFB0F894F832B3D",
+        );
+        let invalid = concat!(
+            "1200372200000001240000000468400000000000000A73210388935426E0D08083314842EDFB",
+            "B2D517BD47699F9A4527318A8E10468C97C05274473045022100C9F7E42343754C07FAAC6301",
+            "283F7C97CABAEB4AF9BF1844812682C0CD2913780220353F2F033923536EB3AE45CF310E3EA4",
+            "F5E148D9D459DCCCD92AC438965C41B28114AE123A8556F3CF91154711376AFB0F894F832B3D",
+            "011500000004AE123A8556F3CF91154711376AFB0F894F832B3D",
+        );
+        let create = concat!(
+            "1200362200000000240000000468400000000000000A73210388935426E0D08083314842EDFB",
+            "B2D517BD47699F9A4527318A8E10468C97C052744730450221009223DB0B1AA239C7CE7CF4CE",
+            "1D9FD5DCDBE246972B6916FA01B434FE13CB7B9302203B50F62731EC5CB0A04C5F418F7230E2",
+            "E6769875AAFA6F87496B700AFE48B3A48114AE123A8556F3CF91154711376AFB0F894F832B3D",
+        );
+        let destroy = concat!(
+            "1200372200000000240000000568400000000000000A73210388935426E0D08083314842EDFB",
+            "B2D517BD47699F9A4527318A8E10468C97C05274473045022100CF23D61BC0F11325C1ABF1E0",
+            "FBEB1834B3B0E215550DB9C22CC5E8203EC094C40220399BA07B8F94180E202F454263F84FB2",
+            "E5D43814E7F9D7630C6F6653942AA0848114AE123A8556F3CF91154711376AFB0F894F832B3D",
+            "011500000004AE123A8556F3CF91154711376AFB0F894F832B3D",
+        );
+        let mut registry = crate::TransactorRegistry::new();
+        crate::handlers::register_phase_c3(&mut registry);
+        let engine = crate::TxEngine::new(registry);
+        let mut ledger = Ledger::genesis();
+        let address = "rG1QQv2nh2gr7RCZ1P8YYcBUKCCN633jCn";
+        let issuer = decode_account_id(address).unwrap();
+        let root_key = keylet::account(&issuer);
+        let issuance = keylet::mptoken_issuance(&issuer, 4);
+        let root = serde_json::json!({"LedgerEntryType":"AccountRoot","Account":address,
+            "Balance":"10000000000","Sequence":4,"OwnerCount":0,"Flags":0});
+        ledger
+            .put_state(root_key, binary::encode(&root).unwrap())
+            .unwrap();
+        let original = ledger.get_state(&root_key).unwrap().to_vec();
+        let active = Rules::from_enabled([feature_id("MPTokensV1")]);
+        let inactive = Rules::new();
+        for (blob, rules, expected, exists) in [
+            (disabled, &inactive, TransactionResult::TemDisabled, false),
+            (invalid, &active, TransactionResult::TemInvalidFlag, false),
+            (create, &active, TransactionResult::TesSuccess, true),
+            (destroy, &active, TransactionResult::TesSuccess, false),
+        ] {
+            let tx = binary::decode(&hex::decode(blob).unwrap()).unwrap();
+            rxrpl_protocol::tx::verify_signature(&tx).unwrap();
+            assert_eq!(
+                engine
+                    .apply(&tx, &mut ledger, rules, &FeeSettings::default())
+                    .unwrap(),
+                expected
+            );
+            assert_eq!(ledger.get_state(&issuance).is_some(), exists);
+            if expected != TransactionResult::TesSuccess {
+                assert_eq!(ledger.get_state(&root_key).unwrap(), original);
+                assert!(ledger.get_state(&keylet::owner_dir(&issuer)).is_none());
+            }
+        }
+        let state =
+            rxrpl_ledger::sle_codec::decode_state(ledger.get_state(&root_key).unwrap()).unwrap();
+        assert_eq!(helpers::get_sequence(&state), 6);
+        assert_eq!(helpers::get_balance(&state), 9_999_999_980);
+        assert_eq!(state["OwnerCount"], 0);
+        assert!(ledger.get_state(&keylet::owner_dir(&issuer)).is_none());
+    }
+
+    #[test]
     fn destroy_requires_zero_outstanding_and_locked_supply() {
         let fees = FeeSettings::default();
         let rules = Rules::from_enabled(
@@ -250,7 +330,7 @@ mod tests {
             "Account": ISSUER,
             "Fee": "12",
         });
-        let rules = Rules::new();
+        let rules = Rules::from_enabled([feature_id("MPTokensV1")]);
         let fees = FeeSettings::default();
         let ctx = PreflightContext {
             tx: &tx,
@@ -326,14 +406,17 @@ mod tests {
             "MPTokenIssuanceID": "ZZZZ",
             "Fee": "12",
         });
-        let rules = Rules::new();
+        let rules = Rules::from_enabled([feature_id("MPTokensV1")]);
         let fees = FeeSettings::default();
         let ctx = PreflightContext {
             tx: &tx,
             rules: &rules,
             fees: &fees,
         };
-        assert_eq!(MPTokenIssuanceDestroyTransactor.preflight(&ctx), Ok(()));
+        assert_eq!(
+            MPTokenIssuanceDestroyTransactor.preflight(&ctx),
+            Err(TransactionResult::TemMalformed)
+        );
         let ledger = setup_accounts();
         let view = LedgerView::new(&ledger);
         let ctx = PreclaimContext {
