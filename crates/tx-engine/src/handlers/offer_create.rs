@@ -11023,6 +11023,20 @@ fn pay_out_gross(
         && amount.issuer != *recipient
         && let Some(recipient_rounding) = recipient_rounding
     {
+        // DirectIOfferCrossingStep can deliver the first IOU to the taker.
+        // Create the line inside the pass so a reverse quote rolls it back
+        // together with the detached taker account. Payments require a line.
+        if recipient == taker
+            && ctx.tx["TransactionType"] == "OfferCreate"
+            && net > IOUAmount::ZERO
+            && !ctx.view.exists(&keylet::trust_line(
+                recipient,
+                &amount.issuer,
+                &amount.currency,
+            ))
+        {
+            create_iou_trust_line(ctx, recipient, taker_acct, &amount.issuer, &amount.currency)?;
+        }
         credit_line_with_rounding(
             ctx,
             recipient,
