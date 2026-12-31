@@ -2,6 +2,7 @@ use std::cmp::Reverse;
 use std::collections::{BTreeSet, HashMap};
 
 use rxrpl_primitives::Hash256;
+use rxrpl_tx_engine::helpers::get_u32_field;
 use serde_json::Value;
 
 use crate::error::TxqError;
@@ -18,12 +19,32 @@ pub struct QueueEntry {
     pub fee_level: FeeLevel,
     /// Account that submitted this transaction.
     pub account: String,
-    /// Sequence number.
+    /// Transaction Sequence (zero for a ticketed transaction).
     pub sequence: u32,
     /// LastLedgerSequence (expiration).
     pub last_ledger_sequence: Option<u32>,
     /// Whether this transaction has already passed preflight checks.
     pub preflight_passed: bool,
+}
+
+// Match xrpld SeqProxy ordering: ordinary sequences precede all tickets.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+enum SeqProxy {
+    Sequence(u32),
+    Ticket(u32),
+}
+
+impl QueueEntry {
+    fn seq_proxy(&self) -> SeqProxy {
+        match get_u32_field(&self.tx, "TicketSequence") {
+            Some(ticket) => SeqProxy::Ticket(ticket),
+            None => SeqProxy::Sequence(self.sequence),
+        }
+    }
+
+    fn replacement_key(&self) -> (String, SeqProxy) {
+        (self.account.clone(), self.seq_proxy())
+    }
 }
 
 /// Aggregate queue metrics for monitoring and reporting.
@@ -52,8 +73,8 @@ pub struct TxQueue {
     by_hash: HashMap<Hash256, QueueEntry>,
     /// Per-account queues (account -> sequence-ordered hashes).
     by_account: HashMap<String, Vec<Hash256>>,
-    /// Index from (account, sequence) to hash for fee replacement lookups.
-    by_account_seq: HashMap<(String, u32), Hash256>,
+    /// Index by account and the sequence or ticket consumed by the transaction.
+    by_account_seq: HashMap<(String, SeqProxy), Hash256>,
     /// Maximum queue size.
     max_size: usize,
     /// Aggregate queue metrics.
@@ -82,16 +103,14 @@ impl TxQueue {
     /// Enforces the global queue size limit and a per-account depth limit
     /// of `MAX_ACCOUNT_QUEUE_DEPTH` (10, matching rippled).
     ///
-    /// If a transaction with the same account+sequence already exists in the
-    /// queue, the new transaction replaces it only if its fee level is strictly
-    /// higher; otherwise `FeeTooLowForReplacement` is returned.
+    /// Replacing the same account's sequence or ticket requires a strictly
+    /// higher fee level. Otherwise this returns `FeeTooLowForReplacement`.
     pub fn submit(&mut self, entry: QueueEntry) -> Result<(), TxqError> {
         if self.by_hash.contains_key(&entry.hash) {
             return Err(TxqError::Duplicate);
         }
 
-        // Fee replacement: same account + sequence already queued?
-        let replacement_key = (entry.account.clone(), entry.sequence);
+        let replacement_key = entry.replacement_key();
         if let Some(existing_hash) = self.by_account_seq.get(&replacement_key).copied() {
             if let Some(existing) = self.by_hash.get(&existing_hash) {
                 if entry.fee_level <= existing.fee_level {
@@ -121,15 +140,12 @@ impl TxQueue {
 
         let hash = entry.hash;
         let fee_level = entry.fee_level;
-        let account = entry.account.clone();
-        let sequence = entry.sequence;
-
         self.by_fee.insert((Reverse(fee_level), hash));
         self.by_account
-            .entry(account.clone())
+            .entry(entry.account.clone())
             .or_default()
             .push(hash);
-        self.by_account_seq.insert((account, sequence), hash);
+        self.by_account_seq.insert(replacement_key, hash);
         self.by_hash.insert(hash, entry);
         self.metrics.total_queued += 1;
 
@@ -146,8 +162,7 @@ impl TxQueue {
                 self.by_account.remove(&entry.account);
             }
         }
-        self.by_account_seq
-            .remove(&(entry.account.clone(), entry.sequence));
+        self.by_account_seq.remove(&entry.replacement_key());
         Some(entry)
     }
 
@@ -239,13 +254,11 @@ impl TxQueue {
         entries
     }
 
-    /// Drain all queued entries grouped by account, with each group sorted by
-    /// sequence number ascending.
+    /// Drain all queued entries grouped by account.
     ///
     /// Groups are returned in fee-descending order based on the highest-fee
     /// transaction in each group, breaking ties by account.
-    /// Within each account group, transactions are ordered by sequence so that
-    /// they can be applied in the correct order against the new open ledger.
+    /// Each account's sequences come first, then its tickets, each ascending.
     pub fn drain_for_retry_ordered(&mut self) -> Vec<(String, Vec<QueueEntry>)> {
         // Group by account
         let mut by_account: HashMap<String, Vec<QueueEntry>> = HashMap::new();
@@ -256,9 +269,8 @@ impl TxQueue {
                 .push(entry);
         }
 
-        // Sort each group by sequence ascending
         for entries in by_account.values_mut() {
-            entries.sort_by_key(|e| e.sequence);
+            entries.sort_by_key(QueueEntry::seq_proxy);
         }
 
         // Sort groups by max fee level descending
@@ -514,6 +526,83 @@ mod tests {
                 Hash256::new([1; 32])
             ]
         );
+    }
+
+    fn ticket_entry(hash: u8, fee: u64, account: &str, ticket: u32) -> QueueEntry {
+        let mut entry = make_entry_with_seq(hash, fee, account, 0);
+        entry.tx = serde_json::json!({"Sequence": 0, "TicketSequence": ticket});
+        entry
+    }
+
+    #[test]
+    fn retry_orders_sequences_before_independent_tickets() {
+        let mut q = TxQueue::new(4);
+        q.submit(ticket_entry(1, 10, "alice", 12)).unwrap();
+        q.submit(make_entry_with_seq(2, 10, "alice", 20)).unwrap();
+        q.submit(ticket_entry(3, 10, "alice", 4)).unwrap();
+        q.submit(make_entry_with_seq(4, 10, "alice", 12)).unwrap();
+        assert_eq!(q.account_txs("alice").len(), 4);
+        assert_eq!(q.metrics.total_replaced, 0);
+
+        let groups = q.drain_for_retry_ordered();
+        assert_eq!(groups.len(), 1);
+        let hashes: Vec<_> = groups[0].1.iter().map(|entry| entry.hash).collect();
+        assert_eq!(hashes, [4, 2, 3, 1].map(|n| Hash256::new([n; 32])));
+        assert!(q.by_account_seq.is_empty());
+        assert!(q.is_empty());
+        for (_, entries) in groups {
+            for entry in entries {
+                q.submit(entry).unwrap();
+            }
+        }
+        assert_eq!(q.drain_for_retry().len(), 4);
+        assert!(q.by_account_seq.is_empty());
+    }
+
+    #[test]
+    fn ticket_fee_bump_only_replaces_the_same_accounts_ticket() {
+        let mut q = TxQueue::new(4);
+        q.submit(ticket_entry(1, 10, "alice", 7)).unwrap();
+        q.submit(ticket_entry(2, 10, "alice", 8)).unwrap();
+        q.submit(ticket_entry(3, 10, "bob", 7)).unwrap();
+        q.submit(make_entry_with_seq(4, 10, "alice", 7)).unwrap();
+        for fee in [9, 10] {
+            assert!(matches!(
+                q.submit(ticket_entry(5, fee, "alice", 7)),
+                Err(TxqError::FeeTooLowForReplacement)
+            ));
+        }
+        q.submit(ticket_entry(5, 11, "alice", 7)).unwrap();
+        assert_eq!(q.metrics.total_replaced, 1);
+        assert_eq!(q.len(), 4);
+        assert!(q.get(&Hash256::new([1; 32])).is_none());
+        assert_eq!(q.peek().unwrap().hash, Hash256::new([5; 32]));
+        for hash in 2..=5 {
+            assert!(q.get(&Hash256::new([hash; 32])).is_some());
+        }
+    }
+
+    #[test]
+    fn ticket_removal_and_expiry_preserve_other_replacement_keys() {
+        let mut q = TxQueue::new(3);
+        let mut first = ticket_entry(1, 20, "alice", 9);
+        first.last_ledger_sequence = Some(100);
+        q.submit(first).unwrap();
+        q.submit(ticket_entry(2, 20, "alice", 10)).unwrap();
+        q.submit(make_entry_with_seq(3, 20, "alice", 9)).unwrap();
+        q.remove_expired(101);
+        assert_eq!(q.metrics.total_expired, 1);
+        assert_eq!(q.by_account_seq.len(), 2);
+        assert!(matches!(
+            q.submit(make_entry_with_seq(4, 10, "alice", 9)),
+            Err(TxqError::FeeTooLowForReplacement)
+        ));
+        q.submit(ticket_entry(4, 10, "alice", 9)).unwrap();
+        q.remove(&Hash256::new([2; 32])).unwrap();
+        assert_eq!(q.by_account_seq.len(), 2);
+        q.submit(ticket_entry(5, 10, "alice", 10)).unwrap();
+        assert_eq!(q.metrics.total_replaced, 0);
+        assert_eq!(q.account_txs("alice").len(), 3);
     }
 
     // --- Fee replacement tests ---
