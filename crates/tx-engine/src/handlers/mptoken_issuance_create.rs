@@ -1,3 +1,4 @@
+use rxrpl_amendment::feature_id;
 use rxrpl_codec::address::classic::decode_account_id;
 use rxrpl_protocol::{TransactionResult, keylet};
 
@@ -7,21 +8,89 @@ use crate::transactor::{ApplyContext, PreclaimContext, PreflightContext, Transac
 /// The universal transaction-flag bits (`tfFullyCanonicalSig | tfInnerBatchTxn`)
 /// that rippled strips before storing sfFlags on the created ledger entry.
 const TF_UNIVERSAL: u32 = 0x8000_0000 | 0x4000_0000;
+const TF_REQUIRE_AUTH: u32 = 0x04;
+const TF_CAN_TRANSFER: u32 = 0x20;
+// Capabilities occupy bits 1..=6. Only IssuanceSet can set the lock bit.
+const CAPABILITIES: u32 = 0x7e;
+const MUTABLE_FIELDS: u32 = CAPABILITIES | 0x0003_0000;
+const MAX_METADATA_BYTES: usize = 1024;
+const MAX_TRANSFER_FEE: u64 = 50_000;
 
 pub struct MPTokenIssuanceCreateTransactor;
 
 impl Transactor for MPTokenIssuanceCreateTransactor {
     fn preflight(&self, ctx: &PreflightContext<'_>) -> Result<(), TransactionResult> {
-        if let Some(transfer_fee) = helpers::get_u32_field(ctx.tx, "TransferFee") {
-            if transfer_fee > 50000 {
+        let enabled = |name| ctx.rules.enabled(&feature_id(name));
+        let domain = ctx.tx.get("DomainID");
+        let mutable = ctx.tx.get("MutableFlags");
+        if !enabled("MPTokensV1")
+            || (domain.is_some()
+                && !(enabled("PermissionedDomains") && enabled("SingleAssetVault")))
+            || (mutable.is_some() && (ctx.rules.is_xrpld_2_6() || !enabled("DynamicMPT")))
+        {
+            return Err(TransactionResult::TemDisabled);
+        }
+        let flags = match ctx.tx.get("Flags") {
+            None => 0,
+            Some(value) => value
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .ok_or(TransactionResult::TemInvalidFlag)?,
+        };
+        if flags & !(TF_UNIVERSAL | CAPABILITIES) != 0 {
+            return Err(TransactionResult::TemInvalidFlag);
+        }
+        if enabled("fixCleanup3_2_0") && ctx.tx.get("ReferenceHolding").is_some() {
+            return Err(TransactionResult::TemMalformed);
+        }
+        if let Some(value) = mutable {
+            let mask = value
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .ok_or(TransactionResult::TemInvalidFlag)?;
+            if mask == 0 || mask & !MUTABLE_FIELDS != 0 {
+                return Err(TransactionResult::TemInvalidFlag);
+            }
+        }
+        if let Some(value) = ctx.tx.get("TransferFee") {
+            let fee = value.as_u64().ok_or(TransactionResult::TemMalformed)?;
+            if fee > MAX_TRANSFER_FEE {
+                return Err(TransactionResult::TemBadTransferFee);
+            }
+            if fee > 0 && flags & TF_CAN_TRANSFER == 0 {
                 return Err(TransactionResult::TemMalformed);
             }
         }
-
-        if let Some(asset_scale) = helpers::get_u32_field(ctx.tx, "AssetScale") {
-            if asset_scale > 255 {
+        if let Some(value) = domain {
+            let id = value.as_str().ok_or(TransactionResult::TemMalformed)?;
+            if flags & TF_REQUIRE_AUTH == 0
+                || id.len() != 64
+                || id.bytes().all(|b| b == b'0')
+                || !id.bytes().all(|b| b.is_ascii_hexdigit())
+            {
                 return Err(TransactionResult::TemMalformed);
             }
+        }
+        if let Some(value) = ctx.tx.get("MPTokenMetadata") {
+            let hex = value.as_str().ok_or(TransactionResult::TemMalformed)?;
+            if hex.is_empty()
+                || hex.len() > MAX_METADATA_BYTES * 2
+                || hex.len() % 2 != 0
+                || !hex.bytes().all(|b| b.is_ascii_hexdigit())
+            {
+                return Err(TransactionResult::TemMalformed);
+            }
+        }
+        if ctx.tx.get("MaximumAmount").is_some()
+            && helpers::get_u64_str_field(ctx.tx, "MaximumAmount")
+                .is_none_or(|n| n == 0 || n > i64::MAX as u64)
+        {
+            return Err(TransactionResult::TemMalformed);
+        }
+        if let Some(value) = ctx.tx.get("AssetScale")
+            && value.as_u64().is_none_or(|n| n > u64::from(u8::MAX))
+        {
+            return Err(TransactionResult::TemMalformed);
         }
 
         Ok(())
@@ -89,6 +158,11 @@ impl Transactor for MPTokenIssuanceCreateTransactor {
         if let Some(metadata) = helpers::get_str_field(ctx.tx, "MPTokenMetadata") {
             issuance["MPTokenMetadata"] = serde_json::Value::String(metadata.to_string());
         }
+        for field in ["DomainID", "MutableFlags"] {
+            if let Some(value) = ctx.tx.get(field) {
+                issuance[field] = value.clone();
+            }
+        }
 
         // Insert issuance
         let issuance_data =
@@ -122,6 +196,111 @@ mod tests {
 
     const ISSUER: &str = "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh";
 
+    fn rules() -> Rules {
+        Rules::from_enabled([rxrpl_amendment::feature_id("MPTokensV1")])
+    }
+
+    fn validate(tx: serde_json::Value, rules: &Rules) -> Result<(), TransactionResult> {
+        MPTokenIssuanceCreateTransactor.preflight(&PreflightContext {
+            tx: &tx,
+            rules,
+            fees: &FeeSettings::default(),
+        })
+    }
+
+    #[test]
+    fn preflight_checks_amendments_before_field_values() {
+        use rxrpl_amendment::feature_id;
+        use serde_json::json;
+        let domain = "01".repeat(32);
+        assert_eq!(
+            validate(json!({"Flags":1}), &Rules::new()),
+            Err(TransactionResult::TemDisabled)
+        );
+        for names in [
+            vec!["MPTokensV1"],
+            vec!["MPTokensV1", "SingleAssetVault"],
+            vec!["MPTokensV1", "PermissionedDomains"],
+        ] {
+            let partial = Rules::from_enabled(names.into_iter().map(feature_id));
+            assert_eq!(
+                validate(json!({"DomainID":domain,"Flags":4}), &partial),
+                Err(TransactionResult::TemDisabled)
+            );
+        }
+        let all = Rules::from_enabled(
+            [
+                "MPTokensV1",
+                "SingleAssetVault",
+                "PermissionedDomains",
+                "DynamicMPT",
+                "fixCleanup3_2_0",
+            ]
+            .map(feature_id),
+        );
+        assert_eq!(validate(json!({"DomainID":domain,"Flags":4}), &all), Ok(()));
+        assert_eq!(
+            validate(json!({"DomainID":domain}), &all),
+            Err(TransactionResult::TemMalformed)
+        );
+        assert_eq!(
+            validate(json!({"DomainID":"00".repeat(32),"Flags":4}), &all),
+            Err(TransactionResult::TemMalformed)
+        );
+        assert_eq!(
+            validate(json!({"ReferenceHolding":domain}), &all),
+            Err(TransactionResult::TemMalformed)
+        );
+        assert_eq!(
+            validate(json!({"MutableFlags":2}), &rules()),
+            Err(TransactionResult::TemDisabled)
+        );
+        for mask in [0, 1, 0x0004_0000] {
+            assert_eq!(
+                validate(json!({"MutableFlags":mask}), &all),
+                Err(TransactionResult::TemInvalidFlag)
+            );
+        }
+        assert_eq!(validate(json!({"MutableFlags":0x0003_007e}), &all), Ok(()));
+    }
+
+    #[test]
+    fn preflight_enforces_metadata_size_and_signed_amount_range() {
+        use serde_json::json;
+        for rules in [rules(), rules().with_xrpld_2_6()] {
+            for amount in ["0", "9223372036854775808", "18446744073709551615", "-1", ""] {
+                assert_eq!(
+                    validate(json!({"MaximumAmount":amount}), &rules),
+                    Err(TransactionResult::TemMalformed),
+                    "{amount}"
+                );
+            }
+            for amount in ["1", "9223372036854775807"] {
+                assert_eq!(validate(json!({"MaximumAmount":amount}), &rules), Ok(()));
+            }
+            for metadata in [String::new(), "A".into(), "ZZ".into(), "AB".repeat(1025)] {
+                assert_eq!(
+                    validate(json!({"MPTokenMetadata":metadata}), &rules),
+                    Err(TransactionResult::TemMalformed)
+                );
+            }
+            assert_eq!(
+                validate(json!({"MPTokenMetadata":"00".repeat(1024)}), &rules),
+                Ok(())
+            );
+            assert_eq!(
+                validate(json!({"Flags":1}), &rules),
+                Err(TransactionResult::TemInvalidFlag)
+            );
+            assert_eq!(validate(json!({"Flags":0xc000_007eu32}), &rules), Ok(()));
+            assert_eq!(
+                validate(json!({"TransferFee":1}), &rules),
+                Err(TransactionResult::TemMalformed)
+            );
+            assert_eq!(validate(json!({"TransferFee":0}), &rules), Ok(()));
+        }
+    }
+
     fn setup_accounts() -> Ledger {
         let mut ledger = Ledger::genesis();
         let id = decode_account_id(ISSUER).unwrap();
@@ -146,7 +325,7 @@ mod tests {
         let fees = FeeSettings::default();
         let view = LedgerView::with_fees(&ledger, fees.clone());
         let mut sandbox = Sandbox::new(&view);
-        let rules = Rules::new();
+        let rules = rules();
         let tx = serde_json::json!({
             "TransactionType": "MPTokenIssuanceCreate",
             "Account": ISSUER,
@@ -196,17 +375,28 @@ mod tests {
         let fees = FeeSettings::default();
         let view = LedgerView::with_fees(&ledger, fees.clone());
         let mut sandbox = Sandbox::new(&view);
-        let rules = Rules::new();
+        let rules = Rules::from_enabled(
+            [
+                "MPTokensV1",
+                "DynamicMPT",
+                "PermissionedDomains",
+                "SingleAssetVault",
+            ]
+            .map(feature_id),
+        );
         let tx = serde_json::json!({
             "TransactionType": "MPTokenIssuanceCreate",
             "Account": ISSUER,
             "MaximumAmount": "1000000",
             "TransferFee": 5000,
             "AssetScale": 6,
-            "Flags": 0x0022, // lsfMPTCanTransfer | lsfMPTCanLock
+            "Flags": 0x0026,
+            "DomainID":"AB".repeat(32),
+            "MutableFlags": 0x0001_0002,
             "Fee": "12",
             "Sequence": 1,
         });
+        assert_eq!(validate(tx.clone(), &rules), Ok(()));
 
         let mut ctx = ApplyContext {
             tx: &tx,
@@ -225,7 +415,9 @@ mod tests {
         assert_eq!(issuance["MaximumAmount"].as_str().unwrap(), "1000000");
         assert_eq!(issuance["TransferFee"].as_u64().unwrap(), 5000);
         assert_eq!(issuance["AssetScale"].as_u64().unwrap(), 6);
-        assert_eq!(issuance["Flags"].as_u64().unwrap(), 0x0022);
+        assert_eq!(issuance["Flags"].as_u64().unwrap(), 0x0026);
+        assert_eq!(issuance["DomainID"], tx["DomainID"]);
+        assert_eq!(issuance["MutableFlags"], tx["MutableFlags"]);
         assert_eq!(issuance["OutstandingAmount"].as_str().unwrap(), "0");
         assert_eq!(issuance["OwnerNode"].as_str().unwrap(), "0000000000000000");
     }
@@ -236,7 +428,7 @@ mod tests {
         let fees = FeeSettings::default();
         let view = LedgerView::with_fees(&ledger, fees.clone());
         let mut sandbox = Sandbox::new(&view);
-        let rules = Rules::new();
+        let rules = rules();
         // tfFullyCanonicalSig (0x80000000) | tfMPTCanTransfer (0x20).
         let tx = serde_json::json!({
             "TransactionType": "MPTokenIssuanceCreate",
@@ -271,7 +463,7 @@ mod tests {
             "TransferFee": 60000,
             "Fee": "12",
         });
-        let rules = Rules::new();
+        let rules = rules();
         let fees = FeeSettings::default();
         let ctx = PreflightContext {
             tx: &tx,
@@ -280,7 +472,7 @@ mod tests {
         };
         assert_eq!(
             MPTokenIssuanceCreateTransactor.preflight(&ctx),
-            Err(TransactionResult::TemMalformed)
+            Err(TransactionResult::TemBadTransferFee)
         );
     }
 
@@ -292,7 +484,7 @@ mod tests {
             "AssetScale": 256,
             "Fee": "12",
         });
-        let rules = Rules::new();
+        let rules = rules();
         let fees = FeeSettings::default();
         let ctx = PreflightContext {
             tx: &tx,
@@ -310,11 +502,12 @@ mod tests {
         let tx = serde_json::json!({
             "TransactionType": "MPTokenIssuanceCreate",
             "Account": ISSUER,
+            "Flags": 0x20,
             "TransferFee": 50000,
             "AssetScale": 255,
             "Fee": "12",
         });
-        let rules = Rules::new();
+        let rules = rules();
         let fees = FeeSettings::default();
         let ctx = PreflightContext {
             tx: &tx,
@@ -329,7 +522,7 @@ mod tests {
         let ledger = Ledger::genesis();
         let fees = FeeSettings::default();
         let view = LedgerView::with_fees(&ledger, fees.clone());
-        let rules = Rules::new();
+        let rules = rules();
         let tx = serde_json::json!({
             "TransactionType": "MPTokenIssuanceCreate",
             "Account": ISSUER,
