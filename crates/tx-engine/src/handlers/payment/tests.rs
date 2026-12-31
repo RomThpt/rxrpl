@@ -1204,16 +1204,201 @@ fn preflight_zero_amount() {
 
 #[test]
 fn preflight_self_payment() {
-    let tx = make_payment_tx(SRC_ADDRESS, SRC_ADDRESS, "1000000", "10");
-    let rules = Rules::new();
-    let fees = FeeSettings::default();
-    let ctx = PreflightContext {
-        tx: &tx,
-        rules: &rules,
-        fees: &fees,
+    use TransactionResult::*;
+    use rxrpl_protocol::flags::payment::{
+        TF_LIMIT_QUALITY, TF_NO_RIPPLE_DIRECT, TF_PARTIAL_PAYMENT,
     };
-    let result = PaymentTransactor.preflight(&ctx);
-    assert_eq!(result, Err(TransactionResult::TemBadSend));
+    use serde_json::json;
+
+    let fees = FeeSettings::default();
+    let rules = Rules::new();
+    let check = |tx: &Value, expected| {
+        assert_eq!(
+            PaymentTransactor.preflight(&PreflightContext {
+                tx,
+                rules: &rules,
+                fees: &fees
+            }),
+            expected,
+            "{tx}"
+        );
+    };
+    let mut tx = make_payment_tx(SRC_ADDRESS, SRC_ADDRESS, "1000000", "10");
+    check(&tx, Err(TemRedundant));
+    tx["CredentialIDs"] = json!(["11".repeat(32)]);
+    check(&tx, Err(TemDisabled));
+    tx.as_object_mut().unwrap().remove("CredentialIDs");
+    for invalid in ["0", "-1", "100000000000000001"] {
+        tx["Amount"] = json!(invalid);
+        check(&tx, Err(TemBadAmount));
+        tx["Amount"] = json!("1000000");
+        tx["SendMax"] = json!(invalid);
+        check(&tx, Err(TemBadAmount));
+        tx.as_object_mut().unwrap().remove("SendMax");
+    }
+
+    tx["SendMax"] = json!("10");
+    check(&tx, Err(TemRedundant));
+    tx["Destination"] = json!(DST_ADDRESS);
+    check(&tx, Err(TemBadSendXrpMax));
+
+    // Paths is a field-presence check, including an empty path set.
+    tx["Destination"] = json!(SRC_ADDRESS);
+    tx["Paths"] = json!([]);
+    check(&tx, Err(TemBadSendXrpMax));
+    tx.as_object_mut().unwrap().remove("SendMax");
+    check(&tx, Err(TemBadSendXrpPaths));
+    tx.as_object_mut().unwrap().remove("Paths");
+    for (flag, error) in [
+        (TF_PARTIAL_PAYMENT, TemBadSendXrpPartial),
+        (TF_LIMIT_QUALITY, TemBadSendXrpLimit),
+        (TF_NO_RIPPLE_DIRECT, TemBadSendXrpNoDir),
+    ] {
+        tx["Flags"] = json!(flag);
+        tx["Destination"] = json!(SRC_ADDRESS);
+        check(&tx, Err(TemRedundant));
+        tx["Destination"] = json!(DST_ADDRESS);
+        check(&tx, Err(error));
+    }
+}
+
+#[test]
+fn preflight_self_payment_tokens_and_conversion_paths() {
+    use TransactionResult::*;
+    use serde_json::json;
+
+    let iou =
+        |currency, issuer, value| json!({"currency":currency, "issuer":issuer, "value":value});
+    let fees = FeeSettings::default();
+    for rules in [
+        Rules::new(),
+        Rules::from_enabled([feature_id("fixUniversalNumber")]),
+    ] {
+        let check = |tx: &Value, expected| {
+            assert_eq!(
+                PaymentTransactor.preflight(&PreflightContext {
+                    tx,
+                    rules: &rules,
+                    fees: &fees
+                }),
+                expected,
+                "{tx}"
+            );
+        };
+        let mut tx = make_payment_tx(SRC_ADDRESS, SRC_ADDRESS, "10", "10");
+        tx["Amount"] = iou("USD", DST_ADDRESS, "0");
+        check(&tx, Err(TemBadAmount));
+        tx["Amount"] = iou("0000000000000000000000005852500000000000", DST_ADDRESS, "5");
+        check(&tx, Err(TemBadCurrency));
+        tx["Amount"] = iou("USD", DST_ADDRESS, "5");
+        check(&tx, Err(TemRedundant));
+        tx["SendMax"] = iou("USD", SRC_ADDRESS, "0");
+        check(&tx, Err(TemBadAmount));
+        // equalTokens compares IOU currency codes independently of issuer.
+        tx["SendMax"] = iou("USD", SRC_ADDRESS, "10");
+        check(&tx, Err(TemRedundant));
+        tx["Paths"] = json!([[{"currency": "XRP"}]]);
+        check(&tx, Ok(()));
+        tx.as_object_mut().unwrap().remove("Paths");
+        tx["SendMax"] = iou("EUR", DST_ADDRESS, "10");
+        check(&tx, Ok(()));
+        tx["SendMax"] = json!("10");
+        check(&tx, Ok(()));
+        tx["Amount"] = json!("10");
+        tx["SendMax"] = iou("EUR", DST_ADDRESS, "10");
+        check(&tx, Ok(()));
+    }
+}
+
+#[test]
+fn preflight_self_payment_mpt_issuance_and_paths() {
+    use TransactionResult::*;
+    use serde_json::json;
+
+    let fees = FeeSettings::default();
+    let v1 = Rules::from_enabled([feature_id("MPTokensV1")]).with_xrpld_2_6();
+    let v2 = Rules::from_enabled([feature_id("MPTokensV1"), feature_id("MPTokensV2")]);
+    let check = |tx: &Value, rules: &Rules, expected| {
+        assert_eq!(
+            PaymentTransactor.preflight(&PreflightContext {
+                tx,
+                rules,
+                fees: &fees
+            }),
+            expected,
+            "{tx}"
+        );
+    };
+    let mpt = |id, value| json!({"mpt_issuance_id": id, "value":value});
+    let mut tx = make_payment_tx(SRC_ADDRESS, SRC_ADDRESS, "10", "10");
+    tx["Amount"] = mpt("ab".repeat(24), "5");
+    check(&tx, &v1, Err(TemRedundant));
+    tx["SendMax"] = mpt("AB".repeat(24), "0");
+    check(&tx, &v1, Err(TemBadAmount));
+    tx["SendMax"] = mpt("AB".repeat(24), "10");
+    check(&tx, &v2, Err(TemRedundant));
+    tx["Paths"] = json!([]);
+    check(&tx, &v1, Err(TemMalformed));
+    check(&tx, &v2, Ok(()));
+    tx.as_object_mut().unwrap().remove("Paths");
+    tx["SendMax"] = mpt("CD".repeat(24), "10");
+    check(&tx, &v1, Err(TemMalformed));
+    check(&tx, &v2, Ok(()));
+    tx["SendMax"] = json!("0");
+    check(&tx, &v2, Err(TemBadAmount));
+    tx["SendMax"] = json!("10");
+    check(&tx, &v1, Err(TemMalformed));
+    check(&tx, &v2, Ok(()));
+}
+
+#[test]
+fn preflight_delegated_self_payment_preserves_fee_and_sequence() {
+    // rippled 2.6.2 app/Delegate/test_delegate_transaction, step 12.
+    let bytes = hex::decode(concat!(
+        "12000022800000002400000007614000000002FAF08068400000000000000A73",
+        "2102691AC5AE1C4C333AE5DF8A93BDC495F0EEBFC6DB0DA7EB6EF808F3AFC006E3FE",
+        "7446304402204F04871A2A4EADAEAAEF502CF3628F1C584DE6AFEA8FD36A18C3F6429BEED9E7",
+        "022056F1A05153C0E5EAF8ECF183406F0A99995898B7EF6BA6DE83C56176714CB6B5",
+        "8114AE123A8556F3CF91154711376AFB0F894F832B3D",
+        "8314AE123A8556F3CF91154711376AFB0F894F832B3D",
+        "8C14F51DFC2A09D62CBBA1DFBDD4691DAC96AD98B90F",
+    ))
+    .unwrap();
+    let tx = rxrpl_codec::binary::decode(&bytes).unwrap();
+    assert_eq!(tx["Account"], tx["Destination"]);
+    assert_eq!(tx["Delegate"], "rPMh7Pi9ct699iZUTWaytJUoHcJ7cgyziK");
+    rxrpl_protocol::tx::verify_signature(&tx).unwrap();
+
+    let mut ledger = Ledger::genesis();
+    ledger.header.sequence = 7;
+    for (field, balance, sequence, owners) in [
+        ("Account", "9899999990", 7, 1),
+        ("Delegate", "20049999980", 4, 0),
+    ] {
+        let id = decode_account_id(tx[field].as_str().unwrap()).unwrap();
+        let entry = serde_json::json!({
+            "LedgerEntryType": "AccountRoot", "Account": tx[field], "Flags": 8388608,
+            "Balance": balance, "Sequence": sequence, "OwnerCount": owners,
+        });
+        ledger
+            .put_state(keylet::account(&id), serde_json::to_vec(&entry).unwrap())
+            .unwrap();
+    }
+    let before = ledger.state_map.root_hash();
+    let mut registry = crate::TransactorRegistry::new();
+    crate::handlers::register_phase_a(&mut registry);
+    let engine = crate::TxEngine::new(registry);
+    for rules in [
+        Rules::from_enabled([feature_id("PermissionDelegation")]).with_xrpld_2_6(),
+        Rules::from_enabled([feature_id("PermissionDelegationV1_1")]),
+    ] {
+        let result = engine
+            .apply(&tx, &mut ledger, &rules, &FeeSettings::default())
+            .unwrap();
+        assert_eq!(result, TransactionResult::TemRedundant);
+        assert_eq!(ledger.state_map.root_hash(), before);
+        assert_eq!(ledger.tx_count(), 0);
+    }
 }
 
 #[test]

@@ -150,51 +150,51 @@ impl PaymentTransactor {
 
 impl Transactor for PaymentTransactor {
     fn preflight(&self, ctx: &PreflightContext<'_>) -> Result<(), TransactionResult> {
-        if crate::flow::supports(ctx.tx, ctx.rules) {
-            crate::flow::preflight(ctx.tx)?;
-            payment_credential_ids(ctx.tx, ctx.rules)?;
-            return Ok(());
+        // The amendment check precedes payment checks. The credential IDs
+        // themselves are validated afterwards.
+        if ctx.tx.get("CredentialIDs").is_some() && !ctx.rules.enabled(&feature_id("Credentials")) {
+            return Err(TransactionResult::TemDisabled);
         }
-
-        // Destination must be present
-        helpers::get_destination(ctx.tx)?;
-        payment_credential_ids(ctx.tx, ctx.rules)?;
-
-        let account = helpers::get_account(ctx.tx)?;
         let destination = helpers::get_destination(ctx.tx)?;
-        if account == destination {
-            // A payment to self is only valid as a cross-currency conversion:
-            // the Amount must name a different asset than SendMax. rippled
-            // rejects a same-asset self-send as redundant.
-            let conversion = ctx
-                .tx
-                .get("SendMax")
-                .map(|sm| cross_assets_differ(sm, &ctx.tx["Amount"]))
-                .unwrap_or(false);
-            if !conversion {
-                return Err(TransactionResult::TemBadSend);
+        let account = helpers::get_account(ctx.tx)?;
+        let has_paths = ctx.tx.get("Paths").is_some();
+        let amount = &ctx.tx["Amount"];
+        let send_max = ctx.tx.get("SendMax");
+        if amount.get("mpt_issuance_id").is_some()
+            || send_max.is_some_and(|max| max.get("mpt_issuance_id").is_some())
+        {
+            // Before MPTokensV2 only direct transfers of one issuance are legal.
+            let v2 = ctx.rules.enabled(&feature_id("MPTokensV2"));
+            if !v2 && has_paths {
+                return Err(TransactionResult::TemMalformed);
             }
-        }
-
-        if parse_mpt_payment_amount(&ctx.tx["Amount"])?.is_some() {
-            return Ok(());
-        }
-
-        // IOU payment: Amount is an object {currency, issuer, value}
-        if let Some((_, _, value)) = helpers::get_iou_amount(ctx.tx) {
-            let v: f64 = value.parse().map_err(|_| TransactionResult::TemBadAmount)?;
-            if v <= 0.0 {
-                return Err(TransactionResult::TemBadAmount);
+            let token = |value: &Value| {
+                if let Some(mpt) = parse_mpt_payment_amount(value)? {
+                    Ok(Some(mpt.issuance_id))
+                } else if v2 {
+                    crate::flow::check_conversion_amount(value)?;
+                    Ok(None)
+                } else {
+                    Err(TransactionResult::TemMalformed)
+                }
+            };
+            let output = token(amount)?;
+            let input = match send_max {
+                Some(max) => token(max)?,
+                None => output,
+            };
+            if !v2 && input != output {
+                return Err(TransactionResult::TemMalformed);
             }
-            return Ok(());
+            if account == destination && input == output && !has_paths {
+                return Err(TransactionResult::TemRedundant);
+            }
+        } else {
+            // Direct and strand payments share the same amount, currency and
+            // self-payment checks regardless of the eventual settlement engine.
+            crate::flow::preflight(ctx.tx)?;
         }
-
-        // XRP payment: Amount is a u64 string of drops
-        let amount = helpers::get_xrp_amount(ctx.tx).ok_or(TransactionResult::TemBadAmount)?;
-        if amount == 0 {
-            return Err(TransactionResult::TemBadAmount);
-        }
-
+        payment_credential_ids(ctx.tx, ctx.rules)?;
         Ok(())
     }
 

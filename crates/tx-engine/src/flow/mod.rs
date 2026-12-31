@@ -229,6 +229,22 @@ pub(crate) fn preflight(tx: &Value) -> FlowResult<()> {
     strand_flow::preflight(tx)
 }
 
+fn legal_amount(amount: Amount) -> bool {
+    const MAX_DROPS: i64 = 100_000_000_000_000_000;
+    positive(amount) && amount.drops().is_none_or(|drops| drops <= MAX_DROPS)
+}
+
+/// Validate the XRP or IOU side of a conversion involving an MPToken.
+pub(crate) fn check_conversion_amount(value: &Value) -> FlowResult<()> {
+    if !legal_amount(amount(value)?) {
+        return Err(Ter::TemBadAmount);
+    }
+    if Issue::parse(value)?.currency == helpers::currency_to_bytes("XRP") {
+        return Err(Ter::TemBadCurrency);
+    }
+    Ok(())
+}
+
 // Older amount rules and direct IOU settlement still use the payment handler.
 // In the Flow era they use the same strand construction as book settlement.
 pub(crate) fn check_default_path(ctx: &ApplyContext<'_>) -> FlowResult<()> {
