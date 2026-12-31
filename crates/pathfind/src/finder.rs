@@ -10,12 +10,25 @@ use crate::types::{
 
 /// Maximum number of paths considered during search.
 const MAX_PATHS: usize = 1000;
-/// Maximum path length (intermediate steps).
-const MAX_PATH_LENGTH: usize = 6;
 /// Maximum source candidates.
 const MAX_SOURCE_CANDIDATES: usize = 50;
 /// Maximum intermediate candidates per step.
 const MAX_INTERMEDIATES: usize = 10;
+
+// PaySteps rejects a step combining an account with currency or issuer.
+// A book is identified by its output issue, with no issuer for XRP.
+fn book_step(output: &Issue) -> PathStep {
+    PathStep {
+        account: None,
+        currency: Some(output.currency),
+        issuer: (!output.is_xrp()).then_some(output.issuer),
+        step_type: if output.is_xrp() {
+            PATH_STEP_CURRENCY
+        } else {
+            PATH_STEP_CURRENCY | PATH_STEP_ISSUER
+        },
+    }
+}
 
 /// Core DFS path finder.
 pub struct Pathfinder<'a> {
@@ -58,83 +71,11 @@ impl<'a> Pathfinder<'a> {
                 // Direct XRP-to-XRP: no path needed
                 vec![vec![]]
             }
-            PaymentType::XrpToIou => self.find_xrp_to_iou(),
-            PaymentType::IouToXrp => self.find_iou_to_xrp(),
             PaymentType::IouToSameIou => self.find_iou_to_same_iou(),
-            PaymentType::IouToDiffIou => self.find_iou_to_diff_iou(),
-        }
-    }
-
-    /// XRP -> IOU: find accounts that have trust lines for the dst currency
-    /// and also have XRP.
-    fn find_xrp_to_iou(&mut self) -> Vec<Vec<PathStep>> {
-        let mut paths = Vec::new();
-
-        // Direct path through the issuer is only viable if the destination
-        // already has a trust line to that issuer for the requested currency
-        // (otherwise the issued IOU has nowhere to land — XRPL doesn't auto-
-        // create trustlines on a path payment).
-        let dest_has_line = self
-            .line_cache
-            .get_lines(self.ledger, &self.destination)
-            .iter()
-            .any(|line| {
-                line.peer == self.dst_issue.issuer && line.currency == self.dst_issue.currency
-            });
-        if dest_has_line {
-            paths.push(vec![PathStep {
-                account: Some(self.dst_issue.issuer),
-                currency: Some(self.dst_issue.currency),
-                issuer: Some(self.dst_issue.issuer),
-                step_type: PATH_STEP_ACCOUNT | PATH_STEP_CURRENCY | PATH_STEP_ISSUER,
-            }]);
-        }
-
-        // Via order books
-        let book_targets = self.book_index.get_books_for(&Issue::xrp());
-        for target in book_targets.iter().take(MAX_INTERMEDIATES) {
-            if target.currency == self.dst_issue.currency {
-                paths.push(vec![PathStep {
-                    account: None,
-                    currency: Some(target.currency),
-                    issuer: Some(target.issuer),
-                    step_type: PATH_STEP_CURRENCY | PATH_STEP_ISSUER,
-                }]);
+            PaymentType::XrpToIou | PaymentType::IouToXrp | PaymentType::IouToDiffIou => {
+                self.find_book_paths()
             }
         }
-
-        paths.truncate(MAX_PATHS);
-        paths
-    }
-
-    /// IOU -> XRP: find accounts that hold the source IOU and can sell for XRP.
-    fn find_iou_to_xrp(&mut self) -> Vec<Vec<PathStep>> {
-        let mut paths = Vec::new();
-
-        // Direct path via issuer
-        paths.push(vec![PathStep {
-            account: Some(self.src_issue.issuer),
-            currency: None,
-            issuer: None,
-            step_type: PATH_STEP_ACCOUNT,
-        }]);
-
-        // Via order books
-        let book_targets = self.book_index.get_books_for(&self.src_issue);
-        for target in book_targets.iter().take(MAX_INTERMEDIATES) {
-            if target.is_xrp() {
-                paths.push(vec![PathStep {
-                    account: None,
-                    currency: Some([0u8; 20]),
-                    issuer: None,
-                    step_type: PATH_STEP_CURRENCY,
-                }]);
-                break;
-            }
-        }
-
-        paths.truncate(MAX_PATHS);
-        paths
     }
 
     /// IOU -> same IOU (different issuer implied): via trust line chains.
@@ -161,78 +102,64 @@ impl<'a> Pathfinder<'a> {
         paths
     }
 
-    /// IOU -> different IOU: the most complex case.
-    fn find_iou_to_diff_iou(&mut self) -> Vec<Vec<PathStep>> {
+    fn find_book_paths(&mut self) -> Vec<Vec<PathStep>> {
         let mut paths = Vec::new();
-
-        // Path 1: src_issue -> XRP -> dst_issue (two hops via XRP bridge)
-        paths.push(vec![
-            PathStep {
-                account: None,
-                currency: Some([0u8; 20]),
-                issuer: None,
-                step_type: PATH_STEP_CURRENCY,
-            },
-            PathStep {
-                account: None,
-                currency: Some(self.dst_issue.currency),
-                issuer: Some(self.dst_issue.issuer),
-                step_type: PATH_STEP_CURRENCY | PATH_STEP_ISSUER,
-            },
-        ]);
-
-        // Path 2: direct book if available
-        let book_targets = self.book_index.get_books_for(&self.src_issue);
-        for target in book_targets.iter().take(MAX_INTERMEDIATES) {
-            if target.currency == self.dst_issue.currency && target.issuer == self.dst_issue.issuer
-            {
-                paths.push(vec![PathStep {
-                    account: None,
-                    currency: Some(target.currency),
-                    issuer: Some(target.issuer),
-                    step_type: PATH_STEP_CURRENCY | PATH_STEP_ISSUER,
-                }]);
-            }
+        let src = &self.src_issue;
+        let dst = &self.dst_issue;
+        // A trust line lets the destination receive the output, but does
+        // not itself exchange any currency.
+        if !dst.is_xrp()
+            && self.destination != dst.issuer
+            && !self
+                .line_cache
+                .get_lines(self.ledger, &self.destination)
+                .iter()
+                .any(|line| line.peer == dst.issuer && line.currency == dst.currency)
+        {
+            return paths;
         }
 
-        // Path 3: via accounts with trust lines for both currencies
-        let dst_lines = self.line_cache.get_lines(self.ledger, &self.destination);
-        let dst_peers: Vec<_> = dst_lines
-            .iter()
-            .filter(|l| l.currency == self.dst_issue.currency)
-            .take(MAX_INTERMEDIATES)
-            .map(|l| l.peer)
-            .collect();
+        if self.book_index.has_book(src, dst) {
+            paths.push(vec![book_step(dst)]);
+        }
+        if src.is_xrp() || dst.is_xrp() {
+            return paths;
+        }
 
-        for peer in &dst_peers {
-            if *peer == self.source || *peer == self.destination {
+        let xrp = Issue::xrp();
+        if self.book_index.has_book(src, &xrp) && self.book_index.has_book(&xrp, dst) {
+            paths.push(vec![book_step(&xrp), book_step(dst)]);
+        }
+
+        // SendMax already implies the source issuer. Additional account
+        // hops must connect it to the input side of a real book.
+        let lines = self.line_cache.get_lines(self.ledger, &src.issuer);
+        for line in lines
+            .iter()
+            .filter(|line| line.currency == src.currency)
+            .take(MAX_INTERMEDIATES)
+        {
+            let peer = line.peer;
+            if peer == self.source || peer == self.destination {
                 continue;
             }
-
-            let peer_lines = self.line_cache.get_lines(self.ledger, peer);
-            let has_src = peer_lines
-                .iter()
-                .any(|l| l.currency == self.src_issue.currency);
-
-            if has_src && paths.len() < MAX_PATH_LENGTH {
+            let input = Issue {
+                currency: src.currency,
+                issuer: peer,
+            };
+            if input != *dst && self.book_index.has_book(&input, dst) {
                 paths.push(vec![
                     PathStep {
-                        account: Some(*peer),
+                        account: Some(peer),
                         currency: None,
                         issuer: None,
                         step_type: PATH_STEP_ACCOUNT,
                     },
-                    PathStep {
-                        account: None,
-                        currency: Some(self.dst_issue.currency),
-                        issuer: Some(self.dst_issue.issuer),
-                        step_type: PATH_STEP_CURRENCY | PATH_STEP_ISSUER,
-                    },
+                    book_step(dst),
                 ]);
             }
         }
 
-        paths.truncate(MAX_PATHS);
         paths
     }
 }
@@ -240,6 +167,67 @@ impl<'a> Pathfinder<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::request::{parse_amount_issue, path_step_to_json};
+    use rxrpl_codec::address::classic::encode_account_id;
+    use rxrpl_protocol::keylet;
+    use serde_json::json;
+
+    #[test]
+    fn xrp_bridge_requires_both_books_in_the_payment_direction() {
+        let mut ledger = Ledger::genesis();
+        let source = AccountId([1; 20]);
+        let destination = AccountId([2; 20]);
+        let usd = json!({"currency": "USD", "issuer": encode_account_id(&source), "value": "10"});
+        let eur =
+            json!({"currency": "EUR", "issuer": encode_account_id(&destination), "value": "10"});
+        let xrp = json!("10000000");
+        let find = |ledger: &Ledger, input, output| {
+            let books = BookIndex::build(ledger);
+            Pathfinder::new(
+                ledger,
+                source,
+                destination,
+                input,
+                output,
+                &mut RippleLineCache::new(),
+                &books,
+            )
+            .find_paths()
+        };
+        let usd_issue = || parse_amount_issue(&usd).unwrap();
+        let eur_issue = || parse_amount_issue(&eur).unwrap();
+        let put_offer = |ledger: &mut Ledger, seq, pays, gets| {
+            let offer = json!({"LedgerEntryType": "Offer", "TakerPays": pays, "TakerGets": gets});
+            ledger
+                .put_state(
+                    keylet::offer(&source, seq),
+                    serde_json::to_vec(&offer).unwrap(),
+                )
+                .unwrap();
+        };
+        put_offer(&mut ledger, 1, &eur, &usd);
+        put_offer(&mut ledger, 2, &usd, &xrp);
+        put_offer(&mut ledger, 3, &eur, &xrp);
+        assert!(find(&ledger, usd_issue(), eur_issue()).is_empty());
+        assert!(find(&ledger, Issue::xrp(), eur_issue()).is_empty());
+
+        put_offer(&mut ledger, 4, &xrp, &eur);
+        let paths = find(&ledger, usd_issue(), eur_issue());
+        assert_eq!(paths.len(), 1);
+        assert_eq!(paths[0].len(), 2);
+        assert_eq!(
+            path_step_to_json(&paths[0][0]),
+            json!({"type": 0x10, "currency": "XRP"})
+        );
+        assert_eq!(
+            path_step_to_json(&paths[0][1]),
+            json!({
+                "type": 0x30, "currency": "EUR", "issuer": encode_account_id(&destination),
+            })
+        );
+        assert_eq!(find(&ledger, usd_issue(), Issue::xrp()).len(), 1);
+        assert_eq!(find(&ledger, Issue::xrp(), eur_issue()).len(), 1);
+    }
 
     #[test]
     fn xrp_to_xrp_returns_empty_path() {
