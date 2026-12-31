@@ -4,6 +4,7 @@ use rxrpl_protocol::{TransactionResult, keylet};
 use super::payment_channel_claim::{
     channel_expired, close_channel, parse_channel, settle_expiration,
 };
+use super::payment_channel_create::check_channel_funds;
 use crate::helpers;
 use crate::transactor::{ApplyContext, PreclaimContext, PreflightContext, Transactor};
 
@@ -50,15 +51,6 @@ impl Transactor for PaymentChannelFundTransactor {
             return Err(TransactionResult::TemBadExpiration);
         }
 
-        // Check sufficient balance
-        let (_, src_account) = helpers::read_account_by_address(ctx.view, account_str)?;
-        let amount = helpers::get_xrp_amount(ctx.tx).ok_or(TransactionResult::TemBadAmount)?;
-        let fee = helpers::source_fee(ctx.tx);
-        let balance = helpers::get_balance(&src_account);
-        if balance < amount + fee {
-            return Err(TransactionResult::TecUnfundedPayment);
-        }
-
         Ok(())
     }
 
@@ -78,6 +70,18 @@ impl Transactor for PaymentChannelFundTransactor {
             return close_channel(ctx, &channel_key, &channel);
         }
 
+        // Fund uses the balance and owner count after charging the fee and
+        // consuming any Ticket. The channel already occupies a reserve slot.
+        let (account_key, mut account) = helpers::read_account_by_address(ctx.view, account_str)?;
+        let balance = helpers::get_balance(&account);
+        let reserve = ctx.fees.account_reserve(helpers::get_owner_count(&account));
+        check_channel_funds(balance, reserve, amount)?;
+        let destination = decode_account_id(helpers::get_destination(&channel)?)
+            .map_err(|_| TransactionResult::TefInternal)?;
+        if !ctx.view.exists(&keylet::account(&destination)) {
+            return Err(TransactionResult::TecNoDst);
+        }
+
         let ch_amount: u64 = channel["Amount"]
             .as_str()
             .and_then(|s| s.parse().ok())
@@ -94,24 +98,7 @@ impl Transactor for PaymentChannelFundTransactor {
             .update(channel_key, ch_data)
             .map_err(|_| TransactionResult::TefInternal)?;
 
-        // Debit sender
-        let account_id =
-            decode_account_id(account_str).map_err(|_| TransactionResult::TemInvalidAccountId)?;
-        let account_key = keylet::account(&account_id);
-        let account_bytes = ctx
-            .view
-            .read(&account_key)
-            .ok_or(TransactionResult::TerNoAccount)?;
-        let mut account: serde_json::Value =
-            serde_json::from_slice(&account_bytes).map_err(|_| TransactionResult::TefInternal)?;
-
-        let balance = helpers::get_balance(&account);
-        helpers::set_balance(
-            &mut account,
-            balance
-                .checked_sub(amount)
-                .ok_or(TransactionResult::TecUnfundedPayment)?,
-        );
+        helpers::set_balance(&mut account, balance - amount);
 
         let account_data =
             serde_json::to_vec(&account).map_err(|_| TransactionResult::TefInternal)?;
@@ -153,6 +140,16 @@ mod tests {
         });
         ledger
             .put_state(src_key, serde_json::to_vec(&account).unwrap())
+            .unwrap();
+        let destination = serde_json::json!({
+            "LedgerEntryType":"AccountRoot", "Account":DST, "Balance":"50000000",
+            "Sequence":1, "OwnerCount":0, "Flags":0,
+        });
+        ledger
+            .put_state(
+                keylet::account(&dst_id),
+                rxrpl_codec::binary::encode(&destination).unwrap(),
+            )
             .unwrap();
 
         let channel_key = keylet::pay_channel(&src_id, &dst_id, 1);

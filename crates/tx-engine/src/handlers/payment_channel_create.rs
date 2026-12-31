@@ -1,5 +1,6 @@
 use rxrpl_amendment::feature_id;
 use rxrpl_codec::address::classic::decode_account_id;
+use rxrpl_protocol::flags::account_root::{LSF_DISALLOW_XRP, LSF_REQUIRE_DEST_TAG};
 use rxrpl_protocol::{TransactionResult, keylet};
 
 use crate::helpers;
@@ -8,6 +9,22 @@ use crate::transactor::{ApplyContext, PreclaimContext, PreflightContext, Transac
 
 pub struct PaymentChannelCreateTransactor;
 
+const LSF_DISALLOW_INCOMING_PAY_CHAN: u32 = 0x1000_0000;
+
+pub(super) fn check_channel_funds(
+    balance: u64,
+    reserve: u64,
+    amount: u64,
+) -> Result<(), TransactionResult> {
+    let available = balance
+        .checked_sub(reserve)
+        .ok_or(TransactionResult::TecInsufficientReserve)?;
+    if available < amount {
+        return Err(TransactionResult::TecUnfunded);
+    }
+    Ok(())
+}
+
 impl Transactor for PaymentChannelCreateTransactor {
     fn preflight(&self, ctx: &PreflightContext<'_>) -> Result<(), TransactionResult> {
         let amount = helpers::get_xrp_amount(ctx.tx).ok_or(TransactionResult::TemBadAmount)?;
@@ -15,18 +32,15 @@ impl Transactor for PaymentChannelCreateTransactor {
             return Err(TransactionResult::TemBadAmount);
         }
 
-        helpers::get_destination(ctx.tx)?;
+        let destination = helpers::get_destination(ctx.tx)?;
+        if helpers::get_account(ctx.tx)? == destination {
+            return Err(TransactionResult::TemDstIsSrc);
+        }
 
         helpers::get_u32_field(ctx.tx, "SettleDelay").ok_or(TransactionResult::TemMalformed)?;
 
         // PublicKey required
         helpers::get_str_field(ctx.tx, "PublicKey").ok_or(TransactionResult::TemMalformed)?;
-
-        let account = helpers::get_account(ctx.tx)?;
-        let destination = helpers::get_destination(ctx.tx)?;
-        if account == destination {
-            return Err(TransactionResult::TemBadSend);
-        }
 
         Ok(())
     }
@@ -35,17 +49,24 @@ impl Transactor for PaymentChannelCreateTransactor {
         let account_str = helpers::get_account(ctx.tx)?;
         let (_, src_account) = helpers::read_account_by_address(ctx.view, account_str)?;
 
-        let destination_str = helpers::get_destination(ctx.tx)?;
-        let (_, dst_account) = helpers::read_account_by_address(ctx.view, destination_str)?;
+        // Create checks the pre-fee balance and reserves the new owner slot
+        // before looking up the destination (PayChanCreate::preclaim).
+        let reserve = ctx
+            .view
+            .fees()
+            .account_reserve(helpers::get_owner_count(&src_account).saturating_add(1));
+        let amount = helpers::get_xrp_amount(ctx.tx).ok_or(TransactionResult::TemBadAmount)?;
+        check_channel_funds(helpers::get_balance(&src_account), reserve, amount)?;
 
-        // DisallowIncomingPayChan + RequireDestTag enforcement.
-        const LSF_DISALLOW_INCOMING_PAY_CHAN: u32 = 0x10000000;
-        const LSF_REQUIRE_DEST_TAG: u32 = 0x00020000;
-        let dst_flags = dst_account
-            .get("Flags")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0) as u32;
-        if dst_flags & LSF_DISALLOW_INCOMING_PAY_CHAN != 0 && account_str != destination_str {
+        let destination_str = helpers::get_destination(ctx.tx)?;
+        let dst_id = decode_account_id(destination_str)
+            .map_err(|_| TransactionResult::TemInvalidAccountId)?;
+        let dst_account = super::escrow::read_entry(ctx.view, &keylet::account(&dst_id))?
+            .ok_or(TransactionResult::TecNoDst)?;
+        let dst_flags = helpers::get_flags(&dst_account);
+        if ctx.rules.enabled(&feature_id("DisallowIncoming"))
+            && dst_flags & LSF_DISALLOW_INCOMING_PAY_CHAN != 0
+        {
             return Err(TransactionResult::TecNoPermission);
         }
         if dst_flags & LSF_REQUIRE_DEST_TAG != 0
@@ -54,11 +75,11 @@ impl Transactor for PaymentChannelCreateTransactor {
             return Err(TransactionResult::TecDstTagNeeded);
         }
 
-        let amount = helpers::get_xrp_amount(ctx.tx).ok_or(TransactionResult::TemBadAmount)?;
-        let fee = helpers::source_fee(ctx.tx);
-        let balance = helpers::get_balance(&src_account);
-        if balance < amount + fee {
-            return Err(TransactionResult::TecUnfundedPayment);
+        if !ctx.rules.enabled(&feature_id("DepositAuth")) && dst_flags & LSF_DISALLOW_XRP != 0 {
+            return Err(TransactionResult::TecNoTarget);
+        }
+        if super::escrow::is_pseudo_account(&dst_account) {
+            return Err(TransactionResult::TecNoPermission);
         }
 
         Ok(())
