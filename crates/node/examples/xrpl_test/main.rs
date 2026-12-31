@@ -33,7 +33,7 @@ pub fn registry() -> TransactorRegistry {
 struct Fixture<'a> {
     env: Option<Value>,
     depends_on: Option<String>,
-    // The largest files are hundreds of MB. Materialize just one step at a time.
+    // Materialize only the current step or a contiguous post-close retry group.
     #[serde(borrow)]
     steps: Vec<&'a RawValue>,
 }
@@ -63,6 +63,14 @@ impl Failure {
 struct Progress {
     step: usize,
     checked: usize,
+}
+
+fn is_retry(raw: &RawValue) -> bool {
+    #[derive(Deserialize)]
+    struct Operation<'a> {
+        op: &'a str,
+    }
+    serde_json::from_str::<Operation<'_>>(raw.get()).is_ok_and(|step| step.op == "retry")
 }
 
 fn replay(
@@ -103,7 +111,8 @@ fn replay(
             .transpose()
             .map_err(Failure::Invalid)?
     };
-    for (index, raw) in fixture.steps.iter().enumerate() {
+    let mut steps = fixture.steps.iter().enumerate().peekable();
+    while let Some((index, raw)) = steps.next() {
         progress.step = index + 1;
         let step: Value =
             serde_json::from_str(raw.get()).map_err(|e| Failure::Invalid(e.to_string()))?;
@@ -124,6 +133,18 @@ fn replay(
             }
             "fund" | "close" | "enable_amendment" | "trust" | "modify_state" => {
                 env.setup(&step).map_err(Failure::Unsupported)?;
+                if op == "close" {
+                    let mut retries = Vec::new();
+                    while let Some((position, raw)) = steps.next_if(|(_, raw)| is_retry(raw)) {
+                        retries.push(serde_json::from_str(raw.get()).map_err(|e| {
+                            progress.step = position + 1;
+                            Failure::Invalid(e.to_string())
+                        })?);
+                    }
+                    if !retries.is_empty() {
+                        transaction::check_retries(engine, env, &retries, progress)?;
+                    }
+                }
             }
             _ => return Err(Failure::Unsupported(format!("unknown op {op}"))),
         }
