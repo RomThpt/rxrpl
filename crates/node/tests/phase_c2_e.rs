@@ -46,12 +46,18 @@ fn setup_funded_account() -> (Ledger, String) {
 
 /// Enable the amendments these transactors are gated on. The bare genesis
 /// seeds no Amendments object, so rules_for_ledger would otherwise leave them
-/// off and DIDSet/Credential*/PermissionedDomain* would return temDISABLED.
+/// off and the integration transactions would return temDISABLED.
 fn seed_dcp_amendments(ledger: &mut Ledger) {
-    let amendment_ids: Vec<String> = ["DID", "fixEmptyDID", "Credentials", "PermissionedDomains"]
-        .iter()
-        .map(|n| hex::encode_upper(feature_id(n).as_bytes()))
-        .collect();
+    let amendment_ids: Vec<String> = [
+        "DID",
+        "fixEmptyDID",
+        "Credentials",
+        "PermissionedDomains",
+        "MPTokensV1",
+    ]
+    .iter()
+    .map(|n| hex::encode_upper(feature_id(n).as_bytes()))
+    .collect();
     let amendments = serde_json::json!({
         "LedgerEntryType": "Amendments",
         "Flags": 0,
