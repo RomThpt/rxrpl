@@ -2,12 +2,38 @@ use std::sync::Arc;
 
 use serde_json::Value;
 
-use rxrpl_primitives::Hash256;
+use rxrpl_codec::address::classic::encode_account_id;
+use rxrpl_primitives::{AccountId, Hash256};
 use rxrpl_protocol::keylet;
+use rxrpl_tx_engine::nftoken::parse_nftoken_id;
 
 use crate::context::ServerContext;
 use crate::error::RpcServerError;
 use crate::handlers::common::{read_state_as_json, require_account_id, resolve_ledger};
+
+fn token_json(nft: &Value, id: &str) -> Result<Value, RpcServerError> {
+    let (flags, fee, issuer_hex, taxon, serial) =
+        parse_nftoken_id(id).map_err(|_| RpcServerError::Internal("invalid NFTokenID".into()))?;
+    let issuer = issuer_hex
+        .parse::<AccountId>()
+        .map_err(|_| RpcServerError::Internal("invalid NFToken issuer".into()))?;
+
+    // The issuer stays encoded in the token ID even when the owner changes.
+    let mut result = nft
+        .as_object()
+        .cloned()
+        .ok_or_else(|| RpcServerError::Internal("invalid NFToken".into()))?;
+    result.insert("Flags".into(), flags.into());
+    result.insert("Issuer".into(), encode_account_id(&issuer).into());
+    result.insert("NFTokenTaxon".into(), taxon.into());
+    result.insert("nft_serial".into(), serial.into());
+    if fee != 0 {
+        result.insert("TransferFee".into(), fee.into());
+    } else {
+        result.remove("TransferFee");
+    }
+    Ok(Value::Object(result))
+}
 
 pub async fn account_nfts(
     params: Value,
@@ -52,10 +78,10 @@ pub async fn account_nfts(
         if let Some(tokens) = page.get("NFTokens").and_then(|v| v.as_array()) {
             for token in tokens {
                 let nft = token.get("NFToken").unwrap_or(token);
-                let id = nft["NFTokenID"]
-                    .as_str()
-                    .and_then(|s| s.parse::<Hash256>().ok())
-                    .ok_or_else(|| RpcServerError::Internal("invalid NFTokenID".into()))?;
+                let id_str = nft["NFTokenID"].as_str().unwrap_or_default();
+                let id = id_str
+                    .parse::<Hash256>()
+                    .map_err(|_| RpcServerError::Internal("invalid NFTokenID".into()))?;
                 if let Some(target) = marker {
                     // Identical low bits are ordered by the full NFTokenID.
                     if (&id.as_bytes()[20..], id) > (&target.as_bytes()[20..], target) {
@@ -66,7 +92,7 @@ pub async fn account_nfts(
                     }
                     continue;
                 }
-                nfts.push(nft.clone());
+                nfts.push(token_json(nft, id_str)?);
                 if nfts.len() == limit {
                     next_marker = Some(id);
                     break 'pages;
@@ -105,9 +131,7 @@ pub async fn account_nfts(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rxrpl_codec::address::classic::encode_account_id;
     use rxrpl_ledger::Ledger;
-    use rxrpl_primitives::AccountId;
     use rxrpl_tx_engine::nftoken::insert_token;
     use rxrpl_tx_engine::view::{LedgerView, Sandbox};
     use serde_json::json;
@@ -142,6 +166,53 @@ mod tests {
         ctx
     }
 
+    fn token_ids(result: &Value) -> Vec<Hash256> {
+        result["account_nfts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|nft| nft["NFTokenID"].as_str().unwrap().parse().unwrap())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn transferred_tokens_keep_their_issuer_uri_and_fee_across_pages() {
+        // Paid token from tx-engine's ledger_105504841_fixture.json. The other
+        // token uses the same issuer and taxon with a different serial and no fee.
+        let paid = "00190BB8C3E4F7A333009F82AD6AC3B730E4F226CB2161222C5EC4720642D5D5";
+        let free = "00190000C3E4F7A333009F82AD6AC3B730E4F226CB2161221028D9E00642D947";
+        let issuer = "rJiohLVy4aX9J3oWpfzaBos7Bks9GUu3UT";
+        let mut ledger = Ledger::genesis();
+        let view = LedgerView::new(&ledger);
+        let mut sandbox = Sandbox::new(&view);
+        for id in [paid, free] {
+            let entry = json!({"NFToken": {"NFTokenID": id, "URI": "697066733A2F2F61"}});
+            insert_token(&mut sandbox, &OWNER, &id.parse().unwrap(), entry).unwrap();
+        }
+        sandbox.into_changes().apply_to_ledger(&mut ledger).unwrap();
+        let ctx = context(ledger);
+        let mut params = json!({"account": encode_account_id(&OWNER), "limit": 1});
+        let first = account_nfts(params.clone(), &ctx).await.unwrap();
+        let mut expected = json!({
+            "NFTokenID": free,
+            "URI": "697066733A2F2F61",
+            "Flags": 25,
+            "Issuer": issuer,
+            "NFTokenTaxon": 2,
+            "nft_serial": 105_044_295
+        });
+        assert_eq!(first["account_nfts"], json!([expected]));
+        assert_eq!(first["marker"], free);
+
+        params["marker"] = first["marker"].clone();
+        let second = account_nfts(params, &ctx).await.unwrap();
+        expected["NFTokenID"] = paid.into();
+        expected["nft_serial"] = json!(105_043_413);
+        expected["TransferFee"] = json!(3000);
+        assert_eq!(second["account_nfts"], json!([expected]));
+        assert_eq!(second["marker"], paid);
+    }
+
     #[tokio::test]
     async fn first_mint_is_on_the_maximum_page() {
         let mut ledger = Ledger::genesis();
@@ -149,7 +220,7 @@ mod tests {
         assert!(ledger.has_state(&keylet::nftoken_page_max(&OWNER)));
         let params = json!({"account": encode_account_id(&OWNER)});
         let result = account_nfts(params, &context(ledger)).await.unwrap();
-        assert_eq!(result["account_nfts"], json!([{"NFTokenID": token_id(1)}]));
+        assert_eq!(token_ids(&result), [token_id(1)]);
         assert!(result.get("marker").is_none());
     }
 
@@ -163,16 +234,14 @@ mod tests {
         let mut params = json!({"account": encode_account_id(&OWNER), "limit": 16});
         for first in [1, 17] {
             let result = account_nfts(params.clone(), &ctx).await.unwrap();
-            let expected: Vec<_> = (first..first + 16)
-                .map(|n| json!({"NFTokenID": token_id(n)}))
-                .collect();
-            assert_eq!(result["account_nfts"], json!(expected));
+            let expected: Vec<_> = (first..first + 16).map(token_id).collect();
+            assert_eq!(token_ids(&result), expected);
             assert_eq!(result["limit"], 16);
             assert_eq!(result["marker"], json!(token_id(first + 15)));
             params["marker"] = result["marker"].clone();
         }
         let result = account_nfts(params, &ctx).await.unwrap();
-        assert_eq!(result["account_nfts"], json!([{"NFTokenID": token_id(33)}]));
+        assert_eq!(token_ids(&result), [token_id(33)]);
         assert!(result.get("marker").is_none());
     }
 
@@ -208,7 +277,7 @@ mod tests {
         let ctx = context(ledger);
         let mut params = json!({"account": encode_account_id(&OWNER), "marker": first, "limit": 1});
         let result = account_nfts(params.clone(), &ctx).await.unwrap();
-        assert_eq!(result["account_nfts"], json!([{"NFTokenID": second}]));
+        assert_eq!(token_ids(&result), [second]);
         assert_eq!(result["marker"], json!(second));
         params["marker"] = result["marker"].clone();
         let end = account_nfts(params, &ctx).await.unwrap();
@@ -251,7 +320,7 @@ mod tests {
                 .unwrap();
             let params = json!({"account": encode_account_id(&OWNER)});
             let result = account_nfts(params, &context(ledger)).await.unwrap();
-            assert_eq!(result["account_nfts"], json!([{"NFTokenID": token_id(1)}]));
+            assert_eq!(token_ids(&result), [token_id(1)]);
         }
     }
 }
