@@ -20,8 +20,8 @@ use super::direct_step::{Cache as DirectCache, Context as DirectContext};
 use super::pay_steps::to_strands;
 use super::payment_sandbox::{DeferredCredits, PaymentSandbox, apply_changes};
 use super::{
-    FlowResult, Issue, QUALITY_ONE, Step, Ter, account_id, amount, cmp, from_number, helpers, min,
-    number, positive, quality, sub, sum,
+    FlowResult, Issue, QUALITY_ONE, Step, Ter, account_id, amount, cmp, from_number, helpers,
+    legal_amount, min, number, positive, quality, sub, sum,
 };
 
 #[derive(Clone, Copy)]
@@ -673,13 +673,14 @@ impl Payment {
 
 pub(super) fn preflight(tx: &Value) -> FlowResult<()> {
     let payment = Payment::read(tx, true)?;
-    const MAX_DROPS: i64 = 100_000_000_000_000_000;
-    let legal =
-        |amount: Amount| positive(amount) && amount.drops().is_none_or(|drops| drops <= MAX_DROPS);
     if payment.destination == Issue::XRP.issuer {
         return Err(Ter::TemDstNeeded);
     }
-    if !legal(payment.requested) || payment.maximum.is_some_and(|maximum| !legal(maximum)) {
+    if !legal_amount(payment.requested)
+        || payment
+            .maximum
+            .is_some_and(|maximum| !legal_amount(maximum))
+    {
         return Err(Ter::TemBadAmount);
     }
     let bad_currency = helpers::currency_to_bytes("XRP");
@@ -693,15 +694,25 @@ pub(super) fn preflight(tx: &Value) -> FlowResult<()> {
         return Err(Ter::TemRedundant);
     }
     if payment.input.native() && payment.output.native() {
-        return Err(if tx.get("SendMax").is_some() {
-            Ter::TemBadSendXrpMax
-        } else {
-            Ter::TemBadSendXrpPaths
-        });
+        if tx.get("SendMax").is_some() {
+            return Err(Ter::TemBadSendXrpMax);
+        }
+        if tx.get("Paths").is_some() {
+            return Err(Ter::TemBadSendXrpPaths);
+        }
+        if payment.partial {
+            return Err(Ter::TemBadSendXrpPartial);
+        }
+        if helpers::get_flags(tx) & TF_LIMIT_QUALITY != 0 {
+            return Err(Ter::TemBadSendXrpLimit);
+        }
+        if !payment.default_path {
+            return Err(Ter::TemBadSendXrpNoDir);
+        }
     }
     if let Some(minimum) = payment.minimum
         && (!payment.partial
-            || !legal(minimum)
+            || !legal_amount(minimum)
             || Issue::parse(&tx["DeliverMin"])? != payment.output
             || cmp(minimum, payment.requested).is_gt())
     {
