@@ -94,6 +94,11 @@ pub struct AccountSetTransactor;
 
 impl Transactor for AccountSetTransactor {
     fn preflight(&self, ctx: &PreflightContext<'_>) -> Result<(), TransactionResult> {
+        // SetAccount calls preflight1 before its flag checks in xrpld 2.6.2.
+        if ctx.tx.get("TicketSequence").is_some() && !ctx.rules.enabled(&feature_id("TicketBatch"))
+        {
+            return Err(TransactionResult::TemMalformed);
+        }
         let flags = helpers::get_flags(ctx.tx);
         let set_flag = helpers::get_u32_field(ctx.tx, "SetFlag").unwrap_or(0);
         let clear_flag = helpers::get_u32_field(ctx.tx, "ClearFlag").unwrap_or(0);
@@ -330,6 +335,33 @@ mod tests {
             .put_state(key, serde_json::to_vec(&obj).unwrap())
             .unwrap();
         key
+    }
+
+    #[test]
+    fn ticket_sequence_requires_ticket_batch_before_account_flags() {
+        let tx = serde_json::json!({
+            "TransactionType": "AccountSet", "Account": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
+            "Fee": "10", "Sequence": 0, "TicketSequence": 1, "Flags": 1,
+        });
+        let fees = crate::FeeSettings::default();
+        let disabled = Rules::new();
+        assert_eq!(
+            AccountSetTransactor.preflight(&PreflightContext {
+                tx: &tx,
+                rules: &disabled,
+                fees: &fees,
+            }),
+            Err(TransactionResult::TemMalformed)
+        );
+        let enabled = Rules::from_enabled([feature_id("TicketBatch")]);
+        assert_eq!(
+            AccountSetTransactor.preflight(&PreflightContext {
+                tx: &tx,
+                rules: &enabled,
+                fees: &fees,
+            }),
+            Err(TransactionResult::TemInvalidFlag)
+        );
     }
 
     #[test]

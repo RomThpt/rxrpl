@@ -113,7 +113,11 @@ fn retain_permanent_offer_deletions(
 /// - `tefPAST_SEQ` if the tx Sequence is below the account's (already used)
 /// - `terPRE_SEQ` if the tx Sequence is above the account's (gap, retry later)
 /// - `terNO_ACCOUNT` if the source account does not exist
-fn check_seq_proxy(tx: &Value, view: &dyn ReadView) -> Result<(), TransactionResult> {
+fn check_seq_proxy(
+    tx: &Value,
+    view: &dyn ReadView,
+    rules: &Rules,
+) -> Result<(), TransactionResult> {
     let account_str = helpers::get_account(tx)?;
     let account_id =
         decode_account_id(account_str).map_err(|_| TransactionResult::TemInvalidAccountId)?;
@@ -133,6 +137,11 @@ fn check_seq_proxy(tx: &Value, view: &dyn ReadView) -> Result<(), TransactionRes
     // (tefNO_TICKET); one at/above the account sequence has not been created
     // yet, so the tx may apply later (terPRE_TICKET, retryable).
     if let Some(ticket_seq) = tx.get("TicketSequence").and_then(|v| v.as_u64()) {
+        if tx.get("Sequence").and_then(|v| v.as_u64()).unwrap_or(0) != 0
+            && rules.enabled(&feature_id("TicketBatch"))
+        {
+            return Err(TransactionResult::TemSeqAndTicket);
+        }
         let ticket_seq = ticket_seq as u32;
         let ticket_key = keylet::ticket(&account_id, ticket_seq);
         if view.read(&ticket_key).is_some() {
@@ -483,7 +492,7 @@ impl TxEngine {
         // exist (else tefNO_TICKET / terPRE_TICKET). Skipped only for
         // pseudo-transactions, which carry neither.
         if !is_pseudo {
-            if let Err(result) = check_seq_proxy(tx, &view) {
+            if let Err(result) = check_seq_proxy(tx, &view, rules) {
                 return Ok(result);
             }
         }
@@ -1118,7 +1127,8 @@ mod tests {
         let addr = "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh";
         let ledger = ledger_with_seq_and_ticket(addr, 5, Some(3));
         let view = LedgerView::with_fees(&ledger, FeeSettings::default());
-        assert_eq!(check_seq_proxy(&ticket_tx(addr, 3), &view), Ok(()));
+        let rules = Rules::from_enabled([feature_id("TicketBatch")]);
+        assert_eq!(check_seq_proxy(&ticket_tx(addr, 3), &view, &rules), Ok(()));
     }
 
     #[test]
@@ -1128,7 +1138,7 @@ mod tests {
         let ledger = ledger_with_seq_and_ticket(addr, 5, None);
         let view = LedgerView::with_fees(&ledger, FeeSettings::default());
         assert_eq!(
-            check_seq_proxy(&ticket_tx(addr, 3), &view),
+            check_seq_proxy(&ticket_tx(addr, 3), &view, &Rules::new()),
             Err(TransactionResult::TefNoTicket)
         );
     }
@@ -1140,8 +1150,22 @@ mod tests {
         let ledger = ledger_with_seq_and_ticket(addr, 5, None);
         let view = LedgerView::with_fees(&ledger, FeeSettings::default());
         assert_eq!(
-            check_seq_proxy(&ticket_tx(addr, 10), &view),
+            check_seq_proxy(&ticket_tx(addr, 10), &view, &Rules::new()),
             Err(TransactionResult::TerPreTicket)
+        );
+    }
+
+    #[test]
+    fn check_seq_proxy_rejects_sequence_and_ticket_when_enabled() {
+        let addr = "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh";
+        let ledger = ledger_with_seq_and_ticket(addr, 5, None);
+        let view = LedgerView::with_fees(&ledger, FeeSettings::default());
+        let mut tx = ticket_tx(addr, 10);
+        tx["Sequence"] = 5.into();
+        let rules = Rules::from_enabled([feature_id("TicketBatch")]);
+        assert_eq!(
+            check_seq_proxy(&tx, &view, &rules),
+            Err(TransactionResult::TemSeqAndTicket)
         );
     }
 

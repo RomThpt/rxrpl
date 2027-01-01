@@ -18,6 +18,12 @@ pub struct TicketCreateTransactor;
 
 impl Transactor for TicketCreateTransactor {
     fn preflight(&self, ctx: &PreflightContext<'_>) -> Result<(), TransactionResult> {
+        if !ctx.rules.enabled(&feature_id("TicketBatch")) {
+            return Err(TransactionResult::TemDisabled);
+        }
+        if helpers::get_flags(ctx.tx) & 0x3fff_ffff != 0 {
+            return Err(TransactionResult::TemInvalidFlag);
+        }
         let count = ctx
             .tx
             .get("TicketCount")
@@ -167,13 +173,17 @@ mod tests {
         })
     }
 
+    fn ticket_rules() -> Rules {
+        Rules::from_enabled([feature_id("TicketBatch")])
+    }
+
     fn read_entry(ledger: &Ledger, key: &Hash256) -> Value {
         rxrpl_ledger::sle_codec::decode_state(ledger.get_state(key).unwrap()).unwrap()
     }
 
     #[test]
     fn preflight_checks_both_ticket_count_bounds() {
-        let rules = Rules::new();
+        let rules = ticket_rules();
         let fees = FeeSettings::default();
         for (count, expected) in [
             (0, Err(TransactionResult::TemInvalidCount)),
@@ -189,6 +199,43 @@ mod tests {
             };
             assert_eq!(TicketCreateTransactor.preflight(&ctx), expected);
         }
+    }
+
+    #[test]
+    fn preflight_checks_amendment_then_flags_then_count() {
+        let fees = FeeSettings::default();
+        let mut tx = create(1, 0);
+        tx["Flags"] = json!(1);
+        let disabled = Rules::new();
+        let ctx = PreflightContext {
+            tx: &tx,
+            rules: &disabled,
+            fees: &fees,
+        };
+        assert_eq!(
+            TicketCreateTransactor.preflight(&ctx),
+            Err(TransactionResult::TemDisabled)
+        );
+
+        let enabled = ticket_rules();
+        let ctx = PreflightContext {
+            tx: &tx,
+            rules: &enabled,
+            fees: &fees,
+        };
+        assert_eq!(
+            TicketCreateTransactor.preflight(&ctx),
+            Err(TransactionResult::TemInvalidFlag)
+        );
+        tx["Flags"] = json!(0x8000_0000u32);
+        assert_eq!(
+            TicketCreateTransactor.preflight(&PreflightContext {
+                tx: &tx,
+                rules: &enabled,
+                fees: &fees,
+            }),
+            Err(TransactionResult::TemInvalidCount)
+        );
     }
 
     #[test]
@@ -215,7 +262,7 @@ mod tests {
         let engine = engine();
         let mut ledger = funded_ledger(1_000_000_000);
         let fees = FeeSettings::default();
-        let rules = Rules::new();
+        let rules = ticket_rules();
         let id = decode_account_id(ACCT).unwrap();
         let account_key = keylet::account(&id);
         let ticket_key = |sequence| keylet::ticket(&id, sequence);
@@ -282,7 +329,7 @@ mod tests {
 
         let engine = engine();
         let fees = FeeSettings::default();
-        let rules = Rules::new();
+        let rules = ticket_rules();
         let id = decode_account_id(ACCT).unwrap();
         let reserve = fees.account_reserve(1);
         for (balance, initial_result) in [
@@ -338,9 +385,9 @@ mod tests {
         });
 
         for (rules, result) in [
-            (Rules::new(), TransactionResult::TecDirFull),
+            (ticket_rules(), TransactionResult::TecDirFull),
             (
-                Rules::from_enabled([feature_id("fixDirectoryLimit")]),
+                Rules::from_enabled([feature_id("TicketBatch"), feature_id("fixDirectoryLimit")]),
                 TransactionResult::TesSuccess,
             ),
         ] {
