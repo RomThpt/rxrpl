@@ -11,11 +11,15 @@ use rxrpl_amendment::Rules;
 use rxrpl_amendment::feature::feature_id;
 use rxrpl_codec::address::classic::decode_account_id;
 use rxrpl_primitives::{AccountId, Hash256};
+use rxrpl_protocol::flags::account_root::LSF_DEPOSIT_AUTH;
 use rxrpl_protocol::{TransactionResult, keylet};
 use serde_json::Value;
 
+use super::escrow::read_entry;
+use super::payment::{authorized_payment_credentials, payment_credential_ids};
 use crate::helpers;
 use crate::owner_dir::remove_from_owner_dir_page;
+use crate::transactor::ApplyContext;
 use crate::view::apply_view::ApplyView;
 
 /// `lsfAccepted` (0x00010000): set on a credential once its subject accepts it,
@@ -80,6 +84,47 @@ pub fn check_expired(cred: &Value, parent_close_time: u32) -> bool {
         .and_then(|v| v.as_u64())
         .unwrap_or(u64::from(u32::MAX)) as u32;
     parent_close_time > exp
+}
+
+/// Verify a deposit before mutating the payout. Expired credentials must be
+/// removed even for a self-claim or a preauthorized submitter.
+pub(super) fn verify_deposit_preauth(
+    ctx: &mut ApplyContext<'_>,
+    submitter: &AccountId,
+    destination: &AccountId,
+    dest_account: &Value,
+) -> Result<(), TransactionResult> {
+    let credential_ids = payment_credential_ids(ctx.tx, ctx.rules)?;
+    if let Some(ids) = &credential_ids {
+        let now = ctx.view.parent_close_time();
+        let mut found_expired = false;
+        for id in ids {
+            if let Some(credential) = read_entry(ctx.view, id)?
+                && check_expired(&credential, now)
+            {
+                delete_credential(ctx.view, id, &credential)?;
+                found_expired = true;
+            }
+        }
+        if found_expired {
+            return Err(TransactionResult::TecExpired);
+        }
+    }
+
+    if helpers::get_flags(dest_account) & LSF_DEPOSIT_AUTH == 0
+        || submitter == destination
+        || ctx
+            .view
+            .exists(&keylet::deposit_preauth(destination, submitter))
+    {
+        return Ok(());
+    }
+    if let Some(ids) = credential_ids
+        && authorized_payment_credentials(ctx.view, &ids, submitter, destination)?
+    {
+        return Ok(());
+    }
+    Err(TransactionResult::TecNoPermission)
 }
 
 fn node_page(cred: &Value, field: &str) -> u64 {
