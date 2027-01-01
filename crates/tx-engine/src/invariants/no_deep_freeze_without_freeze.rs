@@ -2,11 +2,9 @@ use crate::invariants::InvariantCheck;
 use crate::view::sandbox::SandboxChanges;
 use serde_json::Value;
 
-// RippleState flags (from rippled source).
-const LSF_LOW_FREEZE: u64 = 0x0040_0000;
-const LSF_HIGH_FREEZE: u64 = 0x0080_0000;
-const LSF_LOW_DEEP_FREEZE: u64 = 0x1000_0000;
-const LSF_HIGH_DEEP_FREEZE: u64 = 0x2000_0000;
+use rxrpl_protocol::flags::ripple_state::{
+    LSF_HIGH_DEEP_FREEZE, LSF_HIGH_FREEZE, LSF_LOW_DEEP_FREEZE, LSF_LOW_FREEZE,
+};
 
 /// Invariant: DeepFreeze requires Freeze.
 ///
@@ -35,13 +33,17 @@ impl InvariantCheck for NoDeepFreezeWithoutFreeze {
 
                 let flags = obj.get("Flags").and_then(|v| v.as_u64()).unwrap_or(0);
 
-                if (flags & LSF_LOW_DEEP_FREEZE) != 0 && (flags & LSF_LOW_FREEZE) == 0 {
+                if (flags & u64::from(LSF_LOW_DEEP_FREEZE)) != 0
+                    && (flags & u64::from(LSF_LOW_FREEZE)) == 0
+                {
                     return Err(format!(
                         "RippleState at {key} has lsfLowDeepFreeze without lsfLowFreeze"
                     ));
                 }
 
-                if (flags & LSF_HIGH_DEEP_FREEZE) != 0 && (flags & LSF_HIGH_FREEZE) == 0 {
+                if (flags & u64::from(LSF_HIGH_DEEP_FREEZE)) != 0
+                    && (flags & u64::from(LSF_HIGH_FREEZE)) == 0
+                {
                     return Err(format!(
                         "RippleState at {key} has lsfHighDeepFreeze without lsfHighFreeze"
                     ));
@@ -95,7 +97,7 @@ mod tests {
         let mut changes = empty_changes();
         changes.inserts.insert(
             Hash256::new([0x01; 32]),
-            ripple_state_flags(LSF_LOW_FREEZE | LSF_LOW_DEEP_FREEZE),
+            ripple_state_flags(u64::from(LSF_LOW_FREEZE | LSF_LOW_DEEP_FREEZE)),
         );
         assert!(check.check(&changes, 100, 100, None).is_ok());
     }
@@ -106,7 +108,7 @@ mod tests {
         let mut changes = empty_changes();
         changes.inserts.insert(
             Hash256::new([0x01; 32]),
-            ripple_state_flags(LSF_HIGH_FREEZE | LSF_HIGH_DEEP_FREEZE),
+            ripple_state_flags(u64::from(LSF_HIGH_FREEZE | LSF_HIGH_DEEP_FREEZE)),
         );
         assert!(check.check(&changes, 100, 100, None).is_ok());
     }
@@ -117,7 +119,7 @@ mod tests {
         let mut changes = empty_changes();
         changes.inserts.insert(
             Hash256::new([0x01; 32]),
-            ripple_state_flags(LSF_LOW_DEEP_FREEZE),
+            ripple_state_flags(u64::from(LSF_LOW_DEEP_FREEZE)),
         );
         assert!(check.check(&changes, 100, 100, None).is_err());
     }
@@ -128,7 +130,7 @@ mod tests {
         let mut changes = empty_changes();
         changes.inserts.insert(
             Hash256::new([0x01; 32]),
-            ripple_state_flags(LSF_HIGH_DEEP_FREEZE),
+            ripple_state_flags(u64::from(LSF_HIGH_DEEP_FREEZE)),
         );
         assert!(check.check(&changes, 100, 100, None).is_err());
     }
