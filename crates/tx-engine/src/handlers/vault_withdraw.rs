@@ -1,11 +1,72 @@
 use rxrpl_codec::address::classic::decode_account_id;
-use rxrpl_primitives::Hash256;
+use rxrpl_primitives::{AccountId, Hash256};
+use rxrpl_protocol::flags::account_root::{LSF_DEPOSIT_AUTH, LSF_REQUIRE_DEST_TAG};
 use rxrpl_protocol::{TransactionResult, keylet};
+use serde_json::Value;
 
+use super::escrow::{adjust_owner_count, read_entry, update_entry};
+use crate::amm_helpers::AmmIou;
 use crate::helpers;
 use crate::transactor::{ApplyContext, PreclaimContext, PreflightContext, Transactor};
 
 pub struct VaultWithdrawTransactor;
+
+fn destination(tx: &Value) -> Result<Option<AccountId>, TransactionResult> {
+    match tx.get("Destination") {
+        Some(value) => value
+            .as_str()
+            .and_then(|address| decode_account_id(address).ok())
+            .filter(|id| *id != AccountId::ZERO)
+            .map(Some)
+            .ok_or(TransactionResult::TemMalformed),
+        None if tx.get("DestinationTag").is_some() => Err(TransactionResult::TemMalformed),
+        None => Ok(None),
+    }
+}
+
+fn check_recipient(
+    ctx: &PreclaimContext<'_>,
+    account: &AccountId,
+    iou: Option<&AmmIou>,
+) -> Result<(), TransactionResult> {
+    let dest = destination(ctx.tx)?.unwrap_or(*account);
+    let third_party = dest != *account;
+    if third_party {
+        let recipient =
+            read_entry(ctx.view, &keylet::account(&dest))?.ok_or(TransactionResult::TecNoDst)?;
+        let flags = helpers::get_flags(&recipient);
+        if flags & LSF_REQUIRE_DEST_TAG != 0 && ctx.tx.get("DestinationTag").is_none() {
+            return Err(TransactionResult::TecDstTagNeeded);
+        }
+        // The recipient must preauthorize the share holder.
+        if flags & LSF_DEPOSIT_AUTH != 0
+            && ctx
+                .view
+                .read(&keylet::deposit_preauth(&dest, account))
+                .is_none()
+        {
+            return Err(TransactionResult::TecNoPermission);
+        }
+    }
+
+    if let Some(iou) = iou {
+        // A third party must already have consented to receive the issue.
+        if third_party
+            && dest != iou.issuer
+            && ctx
+                .view
+                .read(&keylet::trust_line(&dest, &iou.issuer, &iou.currency))
+                .is_none()
+        {
+            return Err(TransactionResult::TecNoLine);
+        }
+        iou.require_auth(ctx.view, &dest)?;
+        if iou.globally_frozen() || iou.individually_frozen(ctx.view, &dest) {
+            return Err(TransactionResult::TecFrozen);
+        }
+    }
+    Ok(())
+}
 
 /// Parse the 32-byte `VaultID` (the vault keylet itself).
 fn vault_id(tx: &serde_json::Value) -> Result<Hash256, TransactionResult> {
@@ -56,19 +117,36 @@ impl Transactor for VaultWithdrawTransactor {
                 return Err(TransactionResult::TemBadAmount);
             }
         }
+        destination(ctx.tx)?;
         Ok(())
     }
 
     fn preclaim(&self, ctx: &PreclaimContext<'_>) -> Result<(), TransactionResult> {
         let account_str = helpers::get_account(ctx.tx)?;
-        helpers::read_account_by_address(ctx.view, account_str)?;
-
-        let vault_key = vault_id(ctx.tx)?;
-        if ctx.view.read(&vault_key).is_none() {
-            return Err(TransactionResult::TecNoEntry);
+        let account =
+            decode_account_id(account_str).map_err(|_| TransactionResult::TemInvalidAccountId)?;
+        if ctx.view.read(&keylet::account(&account)).is_none() {
+            return Err(TransactionResult::TerNoAccount);
         }
-
-        Ok(())
+        let vault =
+            read_entry(ctx.view, &vault_id(ctx.tx)?)?.ok_or(TransactionResult::TecNoEntry)?;
+        // Apply the destination checks to the same issue that will be paid.
+        let asset = &vault["Asset"];
+        let amount = &ctx.tx["Amount"];
+        let iou = if asset.get("issuer").is_some() {
+            if amount.get("issuer") != asset.get("issuer")
+                || amount.get("currency") != asset.get("currency")
+            {
+                return Err(TransactionResult::TecWrongAsset);
+            }
+            AmmIou::read(ctx.view, asset)?
+        } else {
+            if amount.get("issuer").is_some() {
+                return Err(TransactionResult::TecWrongAsset);
+            }
+            None
+        };
+        check_recipient(ctx, &account, iou.as_ref())
     }
 
     fn apply(&self, ctx: &mut ApplyContext<'_>) -> Result<TransactionResult, TransactionResult> {
@@ -76,8 +154,9 @@ impl Transactor for VaultWithdrawTransactor {
         let account_id =
             decode_account_id(account_str).map_err(|_| TransactionResult::TemInvalidAccountId)?;
 
+        let dest = destination(ctx.tx)?.unwrap_or(account_id);
         if ctx.tx.get("Amount").map(|a| a.is_object()).unwrap_or(false) {
-            return apply_iou_withdraw(ctx, account_str, &account_id);
+            return apply_iou_withdraw(ctx, account_str, &account_id, &dest);
         }
 
         let amount = helpers::get_u64_str_field(ctx.tx, "Amount")
@@ -193,7 +272,7 @@ impl Transactor for VaultWithdrawTransactor {
             )
             .map_err(|_| TransactionResult::TefInternal)?;
 
-        // Move the withdrawn XRP from the pseudo-account back to the account.
+        // The holder burns shares even when the XRP goes to a different account.
         let pseudo_key = keylet::account(&pseudo_id);
         let pseudo_bytes = ctx
             .view
@@ -214,24 +293,16 @@ impl Transactor for VaultWithdrawTransactor {
             )
             .map_err(|_| TransactionResult::TefInternal)?;
 
-        let acct_key = keylet::account(&account_id);
-        let acct_bytes = ctx
-            .view
-            .read(&acct_key)
-            .ok_or(TransactionResult::TerNoAccount)?;
-        let mut account: serde_json::Value =
-            serde_json::from_slice(&acct_bytes).map_err(|_| TransactionResult::TefInternal)?;
-        let bal = helpers::get_balance(&account);
-        helpers::set_balance(&mut account, bal + assets_out as u64);
+        let dest_key = keylet::account(&dest);
+        let mut recipient = read_entry(ctx.view, &dest_key)?.ok_or(TransactionResult::TecNoDst)?;
+        let balance = helpers::get_balance(&recipient)
+            .checked_add(assets_out as u64)
+            .ok_or(TransactionResult::TefInternal)?;
+        helpers::set_balance(&mut recipient, balance);
+        update_entry(ctx.view, dest_key, &recipient)?;
         if remove_mptoken {
-            helpers::adjust_owner_count(&mut account, -1);
+            adjust_owner_count(ctx.view, &account_id, -1)?;
         }
-        ctx.view
-            .update(
-                acct_key,
-                serde_json::to_vec(&account).map_err(|_| TransactionResult::TefInternal)?,
-            )
-            .map_err(|_| TransactionResult::TefInternal)?;
 
         Ok(TransactionResult::TesSuccess)
     }
@@ -278,7 +349,8 @@ fn num_round_even(n: &Number) -> u128 {
 fn apply_iou_withdraw(
     ctx: &mut ApplyContext<'_>,
     account_str: &str,
-    account_id: &rxrpl_primitives::AccountId,
+    account_id: &AccountId,
+    dest: &AccountId,
 ) -> Result<TransactionResult, TransactionResult> {
     let amount = ctx
         .tx
@@ -417,7 +489,7 @@ fn apply_iou_withdraw(
         )
         .map_err(|_| TransactionResult::TefInternal)?;
 
-    // Move the withdrawn IOU from the pseudo's holding back to the account.
+    // Returning the asset to its issuer redeems it without an issuer-to-self line.
     let pseudo_hold =
         crate::amm_helpers::iou_holding_number(ctx.view, &pseudo_id, &issuer, &currency);
     crate::amm_helpers::set_iou_holding(
@@ -427,36 +499,25 @@ fn apply_iou_withdraw(
         &currency,
         &pseudo_hold.sub(&assets_out),
     )?;
-    let acct_hold =
-        crate::amm_helpers::iou_holding_number(ctx.view, account_id, &issuer, &currency);
-    crate::amm_helpers::set_iou_holding(
-        ctx.view,
-        account_id,
-        &issuer,
-        &currency,
-        &acct_hold.add(&assets_out),
-    )?;
-
-    // Bump the account's sequence (and owner count if its MPToken was removed).
-    let acct_key = keylet::account(account_id);
-    let acct_bytes = ctx
-        .view
-        .read(&acct_key)
-        .ok_or(TransactionResult::TerNoAccount)?;
-    let mut account: serde_json::Value =
-        serde_json::from_slice(&acct_bytes).map_err(|_| TransactionResult::TefInternal)?;
-    if remove_mptoken {
-        helpers::adjust_owner_count(&mut account, -1);
+    if *dest != issuer {
+        let dest_hold = crate::amm_helpers::iou_holding_number(ctx.view, dest, &issuer, &currency);
+        crate::amm_helpers::set_iou_holding(
+            ctx.view,
+            dest,
+            &issuer,
+            &currency,
+            &dest_hold.add(&assets_out),
+        )?;
     }
-    ctx.view
-        .update(
-            acct_key,
-            serde_json::to_vec(&account).map_err(|_| TransactionResult::TefInternal)?,
-        )
-        .map_err(|_| TransactionResult::TefInternal)?;
+    if remove_mptoken {
+        adjust_owner_count(ctx.view, account_id, -1)?;
+    }
 
     Ok(TransactionResult::TesSuccess)
 }
+
+#[cfg(test)]
+mod recipient_tests;
 
 #[cfg(test)]
 mod tests {
@@ -469,11 +530,11 @@ mod tests {
     use rxrpl_amendment::Rules;
     use rxrpl_ledger::Ledger;
 
-    const OWNER: &str = "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh";
-    const PSEUDO: &str = "rG9ckJcta51jT4iYdBiGo7du8MsKh7fzXp";
+    pub(super) const OWNER: &str = "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh";
+    pub(super) const PSEUDO: &str = "rG9ckJcta51jT4iYdBiGo7du8MsKh7fzXp";
     const SHARE_ID: &str = "00000001A62B0DE19DFAF4D7C4E59DF8927BFF79FE146246";
 
-    fn setup() -> (Ledger, Hash256) {
+    pub(super) fn setup() -> (Ledger, Hash256) {
         let mut ledger = Ledger::genesis();
         let owner_id = decode_account_id(OWNER).unwrap();
         ledger
