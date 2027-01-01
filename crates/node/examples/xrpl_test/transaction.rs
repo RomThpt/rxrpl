@@ -36,9 +36,11 @@ pub fn check(engine: &TxEngine, env: &mut Env, step: &Value) -> Result<(), Failu
         return Err(Failure::Invalid("trailing bytes in tx_blob".into()));
     }
     let kind = tx["TransactionType"].as_str().unwrap_or("unknown");
+    env.begin_signed_tx();
     let result = engine
         .apply(&tx, &mut env.ledger, &env.rules, &env.fees)
         .map_err(|e| Failure::Diverged(format!("{kind} expected {expected}, engine error {e}")))?;
+    env.record_signed_tx(bytes, kind, result);
     if result.as_str() != expected {
         return Err(Failure::Diverged(format!(
             "{kind} expected {expected}, got {}",
