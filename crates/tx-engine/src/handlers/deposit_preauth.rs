@@ -135,14 +135,15 @@ impl Transactor for DepositPreauthTransactor {
         helpers::read_account_by_address(ctx.view, account_str)?;
 
         if let Some(authorize) = helpers::get_str_field(ctx.tx, "Authorize") {
-            // Target account must exist
-            helpers::read_account_by_address(ctx.view, authorize)?;
+            let auth_id =
+                decode_account_id(authorize).map_err(|_| TransactionResult::TemInvalidAccountId)?;
+            if !ctx.view.exists(&keylet::account(&auth_id)) {
+                return Err(TransactionResult::TecNoTarget);
+            }
 
             // Check for duplicate preauth
             let owner_id = decode_account_id(account_str)
                 .map_err(|_| TransactionResult::TemInvalidAccountId)?;
-            let auth_id =
-                decode_account_id(authorize).map_err(|_| TransactionResult::TemInvalidAccountId)?;
             let dp_key = keylet::deposit_preauth(&owner_id, &auth_id);
             if ctx.view.exists(&dp_key) {
                 return Err(TransactionResult::TecDuplicate);
@@ -334,6 +335,31 @@ mod tests {
                 .unwrap();
         }
         ledger
+    }
+
+    #[test]
+    fn missing_authorize_target_claims_tec_no_target() {
+        let mut ledger = setup_two_accounts();
+        let target_id = decode_account_id(TARGET).unwrap();
+        ledger.delete_state(&keylet::account(&target_id)).unwrap();
+        let fees = FeeSettings::default();
+        let view = LedgerView::with_fees(&ledger, fees);
+        let rules = Rules::from_enabled([feature_id("DepositPreauth")]);
+        let tx = serde_json::json!({
+            "TransactionType": "DepositPreauth",
+            "Account": OWNER,
+            "Authorize": TARGET,
+            "Fee": "10",
+        });
+        let ctx = PreclaimContext {
+            tx: &tx,
+            view: &view,
+            rules: &rules,
+        };
+        assert_eq!(
+            DepositPreauthTransactor.preclaim(&ctx),
+            Err(TransactionResult::TecNoTarget)
+        );
     }
 
     #[test]
