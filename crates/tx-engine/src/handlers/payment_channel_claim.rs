@@ -5,12 +5,17 @@ use rxrpl_protocol::flags::account_root::LSF_DISALLOW_XRP;
 use rxrpl_protocol::{TransactionResult, keylet};
 use serde_json::Value;
 
+use super::credentials::verify_deposit_preauth;
+use super::escrow::account_field;
+use super::payment::{authorized_payment_credentials, payment_credential_ids};
 use crate::helpers;
 use crate::owner_dir::{dir_remove_page_checked, read_u64_field};
 use crate::transactor::{ApplyContext, PreclaimContext, PreflightContext, Transactor};
 
 pub struct PaymentChannelClaimTransactor;
 
+#[cfg(test)]
+mod deposit_tests;
 #[cfg(test)]
 mod field_tests;
 
@@ -144,6 +149,9 @@ pub(super) fn close_channel(
 
 impl Transactor for PaymentChannelClaimTransactor {
     fn preflight(&self, ctx: &PreflightContext<'_>) -> Result<(), TransactionResult> {
+        if ctx.tx.get("CredentialIDs").is_some() && !ctx.rules.enabled(&feature_id("Credentials")) {
+            return Err(TransactionResult::TemDisabled);
+        }
         let channel = parse_channel(ctx.tx)?;
         let balance = claim_drops(ctx.tx, "Balance")?;
         let amount = claim_drops(ctx.tx, "Amount")?;
@@ -161,10 +169,17 @@ impl Transactor for PaymentChannelClaimTransactor {
             let balance = balance.ok_or(TransactionResult::TemMalformed)?;
             check_authorization(ctx.tx, &channel, amount.unwrap_or(balance))?;
         }
+        payment_credential_ids(ctx.tx, ctx.rules)?;
         Ok(())
     }
 
     fn preclaim(&self, ctx: &PreclaimContext<'_>) -> Result<(), TransactionResult> {
+        if let Some(ids) = payment_credential_ids(ctx.tx, ctx.rules)? {
+            // Validate the submitter before looking up the channel. The actual
+            // recipient's preauthorization only matters when paying out.
+            let submitter = account_field(ctx.tx, "Account")?;
+            authorized_payment_credentials(ctx.view, &ids, &submitter, &submitter)?;
+        }
         let channel_key = parse_channel(ctx.tx)?;
 
         let ch_bytes = ctx
@@ -246,9 +261,7 @@ impl Transactor for PaymentChannelClaimTransactor {
             if new_balance > ch_amount || new_balance <= ch_balance {
                 return Err(TransactionResult::TecUnfundedPayment);
             }
-            let delta = new_balance - ch_balance;
-            channel["Balance"] = serde_json::Value::String(new_balance.to_string());
-            delta
+            new_balance - ch_balance
         } else {
             0
         };
@@ -261,12 +274,15 @@ impl Transactor for PaymentChannelClaimTransactor {
             let dst_bytes = ctx.view.read(&dst_key).ok_or(TransactionResult::TecNoDst)?;
             let mut dst_account: serde_json::Value =
                 serde_json::from_slice(&dst_bytes).map_err(|_| TransactionResult::TefInternal)?;
-            if !ctx.rules.enabled(&feature_id("DepositAuth"))
-                && account_str == ch_src_str
+            if ctx.rules.enabled(&feature_id("DepositAuth")) {
+                let submitter = account_field(ctx.tx, "Account")?;
+                verify_deposit_preauth(ctx, &submitter, &dst_id, &dst_account)?;
+            } else if account_str == ch_src_str
                 && helpers::get_flags(&dst_account) & LSF_DISALLOW_XRP != 0
             {
                 return Err(TransactionResult::TecNoTarget);
             }
+            channel["Balance"] = Value::String((ch_balance + claim_amount).to_string());
             let dst_balance = helpers::get_balance(&dst_account);
             helpers::set_balance(&mut dst_account, dst_balance + claim_amount);
             let dst_data =

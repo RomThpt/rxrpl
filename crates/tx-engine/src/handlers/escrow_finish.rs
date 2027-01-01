@@ -1,7 +1,7 @@
 use rxrpl_amendment::feature::feature_id;
-use rxrpl_protocol::flags::account_root::LSF_DEPOSIT_AUTH;
 use rxrpl_protocol::{TransactionResult, keylet};
 
+use super::credentials::verify_deposit_preauth;
 use super::escrow::{
     self, IouAmount, account_field, adjust_owner_count, apply_escrow, escrow_key, read_entry,
     token_escrow, unlink_escrow, unlink_issuer, update_entry,
@@ -65,33 +65,7 @@ impl Transactor for EscrowFinishTransactor {
         let mut dest_account =
             read_entry(ctx.view, &dest_key)?.ok_or(TransactionResult::TecNoDst)?;
         let finisher = account_field(ctx.tx, "Account")?;
-        let credential_ids = payment_credential_ids(ctx.tx, ctx.rules)?;
-        if let Some(ids) = &credential_ids {
-            let mut found_expired = false;
-            for id in ids {
-                if let Some(credential) = read_entry(ctx.view, id)? {
-                    if super::credentials::check_expired(&credential, now) {
-                        super::credentials::delete_credential(ctx.view, id, &credential)?;
-                        found_expired = true;
-                    }
-                }
-            }
-            if found_expired {
-                return Ok(TransactionResult::TecExpired);
-            }
-        }
-        if helpers::get_flags(&dest_account) & LSF_DEPOSIT_AUTH != 0
-            && finisher != dest
-            && !ctx.view.exists(&keylet::deposit_preauth(&dest, &finisher))
-        {
-            let authorized = match &credential_ids {
-                Some(ids) => authorized_payment_credentials(ctx.view, ids, &finisher, &dest)?,
-                None => false,
-            };
-            if !authorized {
-                return Err(TransactionResult::TecNoPermission);
-            }
-        }
+        verify_deposit_preauth(ctx, &finisher, &dest, &dest_account)?;
 
         let owner = account_field(&entry, "Account")?;
         unlink_escrow(ctx.view, &key, &entry, &owner, &dest)?;

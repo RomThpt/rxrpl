@@ -629,7 +629,9 @@ impl TxEngine {
                         && result == TransactionResult::TecExpired;
                     let expired_credentials = matches!(
                         tx_type,
-                        TransactionType::EscrowFinish | TransactionType::AccountDelete
+                        TransactionType::EscrowFinish
+                            | TransactionType::AccountDelete
+                            | TransactionType::PaymentChannelClaim
                     ) && result == TransactionResult::TecExpired;
                     // Handler `Ok(tec)` (e.g. OfferCreate tecUNFUNDED_OFFER) must
                     // not merge doApply mutations or consume Sequence under
