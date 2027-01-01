@@ -439,7 +439,7 @@ fn iou_finish_checks_condition_before_deposit_preauthorization() {
     let mut create = create(RECEIVER);
     create["Condition"] = condition.clone().into();
     let mut ledger = setup(Some("500"), PARITY_RATE);
-    let rules = rules(&[]);
+    let rules = rules(&["DepositAuth"]);
     assert_eq!(
         apply(&mut ledger, &create, &rules),
         TransactionResult::TesSuccess
@@ -525,7 +525,7 @@ fn iou_cancel_recreates_a_removed_line_under_the_cleanup_amendments() {
 
 #[test]
 fn iou_finish_keeps_credential_expiration_but_leaves_the_escrow_pending() {
-    let rules = rules(&["Credentials"]);
+    let rules = rules(&["Credentials", "DepositAuth"]);
     let mut ledger = setup(Some("500"), PARITY_RATE);
     assert_eq!(
         apply(&mut ledger, &create(RECEIVER), &rules),

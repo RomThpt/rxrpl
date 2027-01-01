@@ -65,7 +65,9 @@ impl Transactor for EscrowFinishTransactor {
         let mut dest_account =
             read_entry(ctx.view, &dest_key)?.ok_or(TransactionResult::TecNoDst)?;
         let finisher = account_field(ctx.tx, "Account")?;
-        verify_deposit_preauth(ctx, &finisher, &dest, &dest_account)?;
+        if ctx.rules.enabled(&feature_id("DepositAuth")) {
+            verify_deposit_preauth(ctx, &finisher, &dest, &dest_account)?;
+        }
 
         let owner = account_field(&entry, "Account")?;
         unlink_escrow(ctx.view, &key, &entry, &owner, &dest)?;
@@ -291,7 +293,7 @@ mod tests {
             "Balance": "5000000",
             "Sequence": 1,
             "OwnerCount": 0,
-            "Flags": 0,
+            "Flags": rxrpl_protocol::flags::account_root::LSF_DEPOSIT_AUTH,
         });
         ledger
             .put_state(dst_key, serde_json::to_vec(&dst_account).unwrap())
@@ -332,5 +334,48 @@ mod tests {
         let src_id = decode_account_id(SRC).unwrap();
         let escrow_key = keylet::escrow(&src_id, 1);
         assert!(!sandbox.exists(&escrow_key));
+    }
+
+    #[test]
+    fn active_deposit_auth_requires_preapproval_for_escrow_finish() {
+        let mut ledger = setup_with_escrow(SRC, DST, 10_000_000, 1);
+        let dst_id = decode_account_id(DST).unwrap();
+        let dst_key = keylet::account(&dst_id);
+        ledger
+            .put_state(
+                dst_key,
+                serde_json::to_vec(&serde_json::json!({
+                    "LedgerEntryType":"AccountRoot","Account":DST,
+                    "Balance":"5000000","Sequence":1,"OwnerCount":0,
+                    "Flags":rxrpl_protocol::flags::account_root::LSF_DEPOSIT_AUTH
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        ledger.header.parent_close_time = 200;
+        let fees = FeeSettings::default();
+        let view = LedgerView::with_fees(&ledger, fees.clone());
+        let mut sandbox = Sandbox::new(&view);
+        let rules = Rules::from_enabled([feature_id("DepositAuth")]);
+        let tx = serde_json::json!({
+            "TransactionType":"EscrowFinish","Account":SRC,
+            "Owner":SRC,"OfferSequence":1,"Fee":"12","Sequence":2
+        });
+        let mut ctx = ApplyContext {
+            tx: &tx,
+            view: &mut sandbox,
+            rules: &rules,
+            fees: &fees,
+        };
+        assert_eq!(
+            EscrowFinishTransactor.apply(&mut ctx),
+            Err(TransactionResult::TecNoPermission)
+        );
+        assert_eq!(
+            sandbox.read(&dst_key).unwrap(),
+            ledger.get_state(&dst_key).unwrap()
+        );
+        let src_id = decode_account_id(SRC).unwrap();
+        assert!(sandbox.exists(&keylet::escrow(&src_id, 1)));
     }
 }
