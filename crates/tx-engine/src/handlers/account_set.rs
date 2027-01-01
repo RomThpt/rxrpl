@@ -1,4 +1,5 @@
 use super::escrow::{LSF_ALLOW_TRUST_LINE_LOCKING, token_escrow};
+use rxrpl_amendment::feature_id;
 use rxrpl_codec::address::classic::decode_account_id;
 use rxrpl_protocol::TransactionResult;
 use rxrpl_protocol::flags::account_set::TF_REQUIRE_DEST_TAG;
@@ -207,14 +208,18 @@ impl Transactor for AccountSetTransactor {
 
         // Apply SetFlag
         if let Some(asf) = set_flag {
-            if let Some(lsf) = asf_to_lsf(asf, token_escrow(ctx.rules)) {
+            if (asf != ASF_DEPOSIT_AUTH || ctx.rules.enabled(&feature_id("DepositAuth")))
+                && let Some(lsf) = asf_to_lsf(asf, token_escrow(ctx.rules))
+            {
                 flags |= lsf;
             }
         }
 
         // Apply ClearFlag
         if let Some(asf) = clear_flag {
-            if let Some(lsf) = asf_to_lsf(asf, token_escrow(ctx.rules)) {
+            if (asf != ASF_DEPOSIT_AUTH || ctx.rules.enabled(&feature_id("DepositAuth")))
+                && let Some(lsf) = asf_to_lsf(asf, token_escrow(ctx.rules))
+            {
                 flags &= !lsf;
             }
         }
@@ -325,6 +330,48 @@ mod tests {
             .put_state(key, serde_json::to_vec(&obj).unwrap())
             .unwrap();
         key
+    }
+
+    #[test]
+    fn deposit_auth_flag_changes_only_when_amendment_is_enabled() {
+        let address = "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh";
+        let fees = crate::FeeSettings::default();
+        let mut registry = crate::TransactorRegistry::new();
+        crate::handlers::register_phase_a(&mut registry);
+        let engine = crate::TxEngine::new_without_sig_check(registry);
+        for enabled in [false, true] {
+            let rules = if enabled {
+                Rules::from_enabled([feature_id("DepositAuth")])
+            } else {
+                Rules::new()
+            };
+            let mut ledger = Ledger::genesis();
+            let key = setup_account(&mut ledger, address);
+            for (sequence, field, expected_set) in
+                [(1, "SetFlag", enabled), (2, "ClearFlag", false)]
+            {
+                let mut tx = serde_json::json!({
+                    "TransactionType":"AccountSet","Account":address,
+                    "Fee":"10","Sequence":sequence
+                });
+                tx[field] = ASF_DEPOSIT_AUTH.into();
+                assert_eq!(
+                    engine.apply(&tx, &mut ledger, &rules, &fees).unwrap(),
+                    TransactionResult::TesSuccess
+                );
+                let account: Value =
+                    rxrpl_ledger::sle_codec::decode_state(ledger.get_state(&key).unwrap()).unwrap();
+                assert_eq!(
+                    helpers::get_flags(&account) & LSF_DEPOSIT_AUTH != 0,
+                    expected_set
+                );
+                assert_eq!(helpers::get_sequence(&account), sequence + 1);
+                assert_eq!(
+                    helpers::get_balance(&account),
+                    100_000_000_000 - u64::from(sequence) * 10
+                );
+            }
+        }
     }
 
     #[test]
