@@ -72,6 +72,9 @@ fn credential_preauth_key(owner: &AccountId, pairs: &[CredentialPair]) -> Hash25
 
 impl Transactor for DepositPreauthTransactor {
     fn preflight(&self, ctx: &PreflightContext<'_>) -> Result<(), TransactionResult> {
+        if !ctx.rules.enabled(&feature_id("DepositPreauth")) {
+            return Err(TransactionResult::TemDisabled);
+        }
         let has_authorize = helpers::get_str_field(ctx.tx, "Authorize").is_some();
         let has_unauthorize = helpers::get_str_field(ctx.tx, "Unauthorize").is_some();
         let has_authorize_credentials = ctx.tx.get("AuthorizeCredentials").is_some();
@@ -81,6 +84,13 @@ impl Transactor for DepositPreauthTransactor {
             && !ctx.rules.enabled(&feature_id("Credentials"))
         {
             return Err(TransactionResult::TemDisabled);
+        }
+        let flags = helpers::get_flags(ctx.tx);
+        if flags & 0x4000_0000 != 0 && !ctx.rules.enabled(&feature_id("Batch")) {
+            return Err(TransactionResult::TemInvalidFlag);
+        }
+        if flags & !0xc000_0000 != 0 {
+            return Err(TransactionResult::TemInvalidFlag);
         }
         // Exactly one of the four supported authorization operations.
         if [
@@ -107,7 +117,12 @@ impl Transactor for DepositPreauthTransactor {
             } else {
                 helpers::get_str_field(ctx.tx, "Unauthorize").unwrap()
             };
-            if account == target {
+            let target_id =
+                decode_account_id(target).map_err(|_| TransactionResult::TemInvalidAccountId)?;
+            if target_id == rxrpl_primitives::AccountId::ZERO {
+                return Err(TransactionResult::TemInvalidAccountId);
+            }
+            if has_authorize && account == target {
                 return Err(TransactionResult::TemCannotPreAuthSelf);
             }
         }
@@ -342,7 +357,7 @@ mod tests {
         let fees = FeeSettings::default();
         let view = LedgerView::with_fees(&ledger, fees.clone());
         let mut sandbox = Sandbox::new(&view);
-        let rules = Rules::from_enabled([rxrpl_amendment::feature::feature_id("Credentials")]);
+        let rules = Rules::from_enabled(["DepositPreauth", "Credentials"].map(feature_id));
         let credentials = serde_json::json!([{"Credential": {
             "CredentialType": CREDENTIAL_TYPE, "Issuer": ACCOUNT,
         }}]);
@@ -431,7 +446,7 @@ mod tests {
     fn authorize_reserve_uses_pre_fee_balance_for_both_variants() {
         let fees = FeeSettings::default();
         let reserve = fees.account_reserve(1);
-        let rules = Rules::from_enabled([feature_id("Credentials")]);
+        let rules = Rules::from_enabled(["DepositPreauth", "Credentials"].map(feature_id));
         for credentials in [false, true] {
             for (starting_balance, expected) in [
                 (reserve - 1, TransactionResult::TecInsufficientReserve),
@@ -493,6 +508,45 @@ mod tests {
     }
 
     #[test]
+    fn historical_amendment_flags_and_zero_target_precede_state_lookup() {
+        let fees = FeeSettings::default();
+        let mut tx = serde_json::json!({
+            "TransactionType":"DepositPreauth","Account":OWNER,
+            "Authorize":TARGET,"Fee":"10","Flags":0x80000
+        });
+        let disabled = Rules::new();
+        let active = Rules::from_enabled([feature_id("DepositPreauth")]);
+        let check = |tx: &Value, rules: &Rules| {
+            DepositPreauthTransactor.preflight(&PreflightContext {
+                tx,
+                rules,
+                fees: &fees,
+            })
+        };
+        assert_eq!(check(&tx, &disabled), Err(TransactionResult::TemDisabled));
+        assert_eq!(check(&tx, &active), Err(TransactionResult::TemInvalidFlag));
+        tx["Flags"] = 0x4000_0000u32.into();
+        assert_eq!(check(&tx, &active), Err(TransactionResult::TemInvalidFlag));
+        tx["Flags"] = 0x8000_0000u32.into();
+        assert_eq!(check(&tx, &active), Ok(()));
+        let batch = Rules::from_enabled(["DepositPreauth", "Batch"].map(feature_id));
+        tx["Flags"] = 0xc000_0000u32.into();
+        assert_eq!(check(&tx, &batch), Ok(()));
+        tx["Flags"] = 0.into();
+        tx["Authorize"] = encode_account_id(&AccountId::ZERO).into();
+        assert_eq!(
+            check(&tx, &active),
+            Err(TransactionResult::TemInvalidAccountId)
+        );
+        tx.as_object_mut().unwrap().remove("Authorize");
+        tx["Unauthorize"] = encode_account_id(&AccountId::ZERO).into();
+        assert_eq!(
+            check(&tx, &active),
+            Err(TransactionResult::TemInvalidAccountId)
+        );
+    }
+
+    #[test]
     fn preflight_both_authorize_and_unauthorize() {
         let tx = serde_json::json!({
             "TransactionType": "DepositPreauth",
@@ -501,7 +555,7 @@ mod tests {
             "Unauthorize": TARGET,
             "Fee": "12",
         });
-        let rules = Rules::new();
+        let rules = Rules::from_enabled([feature_id("DepositPreauth")]);
         let fees = FeeSettings::default();
         let ctx = PreflightContext {
             tx: &tx,
@@ -516,13 +570,13 @@ mod tests {
 
     #[test]
     fn preflight_self_preauth() {
-        let tx = serde_json::json!({
+        let mut tx = serde_json::json!({
             "TransactionType": "DepositPreauth",
             "Account": OWNER,
             "Authorize": OWNER,
             "Fee": "12",
         });
-        let rules = Rules::new();
+        let rules = Rules::from_enabled([feature_id("DepositPreauth")]);
         let fees = FeeSettings::default();
         let ctx = PreflightContext {
             tx: &tx,
@@ -533,6 +587,14 @@ mod tests {
             DepositPreauthTransactor.preflight(&ctx),
             Err(TransactionResult::TemCannotPreAuthSelf)
         );
+        tx.as_object_mut().unwrap().remove("Authorize");
+        tx["Unauthorize"] = OWNER.into();
+        let ctx = PreflightContext {
+            tx: &tx,
+            rules: &rules,
+            fees: &fees,
+        };
+        assert_eq!(DepositPreauthTransactor.preflight(&ctx), Ok(()));
     }
 
     #[test]
