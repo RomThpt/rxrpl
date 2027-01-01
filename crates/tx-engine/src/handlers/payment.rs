@@ -299,19 +299,25 @@ impl Transactor for PaymentTransactor {
         if account_str != destination_str {
             let dst_id = decode_account_id(destination_str)
                 .map_err(|_| TransactionResult::TemInvalidAccountId)?;
-            if Self::read_account(ctx.view, &dst_id)
-                .is_some_and(|dst| helpers::get_flags(&dst) & LSF_DEPOSIT_AUTH != 0)
+            if let Some(dst) = Self::read_account(ctx.view, &dst_id)
+                .filter(|dst| helpers::get_flags(dst) & LSF_DEPOSIT_AUTH != 0)
             {
                 let src_id = decode_account_id(account_str)
                     .map_err(|_| TransactionResult::TemInvalidAccountId)?;
+                let reserve = ctx.fees.account_reserve(0);
+                let small_direct_xrp = ctx.tx.get("SendMax").is_none()
+                    && ctx.tx.get("Paths").is_none()
+                    && helpers::get_xrp_amount(ctx.tx).is_some_and(|amount| amount <= reserve)
+                    && helpers::get_balance(&dst) <= reserve;
                 let preauth_key = keylet::deposit_preauth(&dst_id, &src_id);
-                let authorized = if ctx.view.exists(&preauth_key) {
-                    true
-                } else if let Some(ids) = &credential_ids {
-                    authorized_payment_credentials(ctx.view, ids, &src_id, &dst_id)?
-                } else {
-                    false
-                };
+                let authorized =
+                    if src_id == dst_id || small_direct_xrp || ctx.view.exists(&preauth_key) {
+                        true
+                    } else if let Some(ids) = &credential_ids {
+                        authorized_payment_credentials(ctx.view, ids, &src_id, &dst_id)?
+                    } else {
+                        false
+                    };
                 if !authorized {
                     return Err(TransactionResult::TecNoPermission);
                 }

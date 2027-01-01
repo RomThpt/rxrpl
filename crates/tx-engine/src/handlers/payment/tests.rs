@@ -1495,6 +1495,64 @@ fn preclaim_xrp_below_reserve_fails_to_create_destination() {
 }
 
 #[test]
+fn small_direct_xrp_deposits_can_restore_a_deposit_auth_account() {
+    let fees = FeeSettings::default();
+    let reserve = fees.account_reserve(0);
+    let rules = Rules::from_enabled([feature_id("DepositAuth"), feature_id("DepositPreauth")]);
+    for (balance, amount, path, expected) in [
+        (reserve, reserve, false, TransactionResult::TesSuccess),
+        (
+            reserve + 1,
+            reserve,
+            false,
+            TransactionResult::TecNoPermission,
+        ),
+        (
+            reserve,
+            reserve + 1,
+            false,
+            TransactionResult::TecNoPermission,
+        ),
+        (reserve, reserve, true, TransactionResult::TecNoPermission),
+    ] {
+        let mut ledger = setup_ledger_with_account(SRC_ADDRESS, 100_000_000);
+        let dest = decode_account_id(DST_ADDRESS).unwrap();
+        let dest_key = keylet::account(&dest);
+        ledger
+            .put_state(
+                dest_key,
+                serde_json::to_vec(&serde_json::json!({
+                    "LedgerEntryType":"AccountRoot","Account":DST_ADDRESS,
+                    "Balance":balance.to_string(),"Sequence":1,"OwnerCount":0,
+                    "Flags":LSF_DEPOSIT_AUTH
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        let mut tx = make_payment_tx(SRC_ADDRESS, DST_ADDRESS, &amount.to_string(), "10");
+        tx["Sequence"] = 1.into();
+        if path {
+            tx["Paths"] = serde_json::json!([]);
+        }
+        let mut registry = crate::registry::TransactorRegistry::new();
+        crate::handlers::register_phase_a(&mut registry);
+        let result = crate::engine::TxEngine::new_without_sig_check(registry)
+            .apply(&tx, &mut ledger, &rules, &fees)
+            .unwrap();
+        assert_eq!(
+            result, expected,
+            "balance={balance} amount={amount} path={path}"
+        );
+        let actual: Value =
+            rxrpl_ledger::sle_codec::decode_state(ledger.get_state(&dest_key).unwrap()).unwrap();
+        assert_eq!(
+            helpers::get_balance(&actual),
+            balance + if expected.is_success() { amount } else { 0 }
+        );
+    }
+}
+
+#[test]
 fn destination_tag_precedes_deposit_authorization() {
     let mut ledger = setup_ledger_with_account(SRC_ADDRESS, 50_000_000);
     let destination = serde_json::json!({
