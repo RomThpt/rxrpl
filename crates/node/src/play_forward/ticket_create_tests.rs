@@ -160,6 +160,7 @@ fn assert_ticket_create_fixture(fixture: &str) {
             "SortedDirectories",
             "fixPreviousTxnID",
             "fixDirectoryLimit",
+            "TicketBatch",
             "NFTokenMintOffer",
         ]
         .map(feature_id),

@@ -427,6 +427,10 @@ fn ticket_creation_cannot_count_a_delegate_fee_toward_owner_reserve() {
     let tx = json!({"Account":OWNER,"Delegate":DELEGATE,"Fee":"10","TransactionType":"TicketCreate",
         "Sequence":5,"TicketCount":1});
     let key = keylet::ticket(&decode_account_id(OWNER).unwrap(), 6);
+    let rules = Rules::from_enabled([
+        feature_id("PermissionDelegationV1_1"),
+        feature_id("TicketBatch"),
+    ]);
     for (balance, expected) in [
         (fees.account_reserve(2) - 1, Ter::TecInsufficientReserve),
         (fees.account_reserve(2), Ter::TesSuccess),
@@ -436,7 +440,7 @@ fn ticket_creation_cannot_count_a_delegate_fee_toward_owner_reserve() {
             crate::helpers::set_balance(root, balance)
         });
         assert_eq!(
-            engine.apply(&tx, &mut ledger, &modern(), &fees).unwrap(),
+            engine.apply(&tx, &mut ledger, &rules, &fees).unwrap(),
             expected
         );
         assert_eq!(state(&ledger, DELEGATE), (99_999_990, 4));
